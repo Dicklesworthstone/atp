@@ -88,7 +88,10 @@ Pin a version with `bash -s -- --version vX.Y.Z` / `-Version vX.Y.Z`;
 present the list and let the user choose all or some (never assume), then
 `scripts/fleet-install.sh <picks…>` (or `--all`). BatchMode ssh (no
 password hangs), idempotent, per-host `HOST/STATUS/version` verdicts,
-non-POSIX remotes reported for manual install.ps1. A fresh peer machine
+Windows remotes reported for manual install.ps1. To roll out one release
+across selected hosts, use `scripts/fleet-install.sh --version v0.3.8 host1 host2`.
+Each host downloads the tagged installer completely, runs its verification, and
+checks the version at the installed path before reporting success. A fresh peer machine
 becoming reachable is a natural moment to offer this.
 
 ## Boundary Card (v0.3.7, 2026-07-10)
