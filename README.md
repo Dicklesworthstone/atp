@@ -409,12 +409,10 @@ latest GitHub release, checks its SHA-256 against the published `SHA256SUMS`, an
 installs to `~/.local/bin` on Linux/macOS or `%USERPROFILE%\.local\bin` on
 Windows. The PowerShell installer supports native Windows x64 on PowerShell 5.1+.
 
-Every release archive is also signed with
-[Minisign](https://jedisct1.github.io/minisign/). If you already have `minisign`
-on your `PATH`, the installer verifies that signature too; if you don't, it just
-installs — the signature check is an optional bonus, never a requirement.
-Offline installs work from a pre-downloaded archive plus its checksum. Useful
-variants:
+The Unix installer also checks the archive’s Minisign signature when the
+verifier and signature are available. For an offline install, place the
+`.minisig` beside the tarball. The Windows installer checks the published
+SHA-256. Both installers accept a local archive and its checksum.
 
 ```bash
 # Auto-add ~/.local/bin to your PATH
@@ -441,6 +439,22 @@ bash install.sh --offline "$ARCHIVE" --checksum "$ARCHIVE_SHA256"
 #  --uninstall-skill removes installer-managed copies later)
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.sh | bash -s -- --skill
 ```
+
+### Verify an installation with a real transfer
+
+From a checkout of this repository, run the following command against the
+installed binary. It sends a 3 MiB file over loopback on each transport,
+checks the sender and receiver reports, and compares the received file with
+the original. The report checks use Python 3. The QUIC check uses OpenSSL
+to create a temporary CA and checks the receiver’s localhost certificate.
+
+```bash
+skills/atp/scripts/smoke.sh --transport all "$HOME/.local/bin/atp"
+```
+
+For a single transport, use `--transport tcp`, `--transport rq`, or
+`--transport quic`. Running the script without flags tests authenticated RQ.
+A failed tier gives the full run a nonzero exit status.
 
 ### Prebuilt binaries
 

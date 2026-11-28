@@ -11,7 +11,7 @@ dependencies:
 
 # atp — fountain-coded file transfer
 
-<!-- TOC: Dispatch | One Rule | Transport Policy | Peer Profiles | Update/Install | Boundary Card | Choose a Transport | Canonical Invocations | Exit Codes & Report | Gotchas | Failure→Fix | Anti-Patterns | Reference Index -->
+<!-- TOC: Dispatch | One Rule | Transport Policy | Peer Profiles | Update/Install | Release compatibility | Choose a Transport | Canonical Invocations | Exit Codes & Report | Gotchas | Failure→Fix | Anti-Patterns | Reference Index -->
 
 ## Dispatch (start here)
 
@@ -20,7 +20,7 @@ dependencies:
 | Install or update atp (either end) | Update section below — one-liner, safe to re-run, keeps both ends on the same version |
 | Roll atp out across the user's ssh machines | `scripts/fleet-install.sh --list`, ASK the user which hosts (all or some), then run it with their picks |
 | Send to a machine you've sent to before | `~/.config/atp/peers/<host>.md` — reuse the saved command verbatim; do NOT rediscover transport/certs/data-host |
-| Verify atp works in this environment | `scripts/smoke.sh` (real loopback transfer, exit 0 = healthy) |
+| Verify atp works in this environment | `scripts/smoke.sh` for authenticated RQ, or `scripts/smoke.sh --transport all` for TCP, RQ, and QUIC |
 | Send/receive a file or tree | Canonical Invocations below — pick the row from Choose a Transport first |
 | Judge whether a transfer succeeded | exit code 0, or pipe the report into `scripts/check-report.sh` |
 | Decode an error message | Failure→Fix table, then [TROUBLESHOOTING.md](references/TROUBLESHOOTING.md) |
@@ -64,7 +64,7 @@ convenience.
 
 ## Update / Install (do this when versions lag or differ)
 
-When `atp --version` on either end is older than this skill's boundary card
+When `atp --version` on either end is older than the release covered below
 — or the two ends differ — update BEFORE debugging flag or behavior
 mismatches; explicit tuning flags must match across the pair and defaults
 evolve. The installer is idempotent and safe to re-run:
@@ -94,19 +94,16 @@ Each host downloads the tagged installer completely, runs its verification, and
 checks the version at the installed path before reporting success. A fresh peer machine
 becoming reachable is a natural moment to offer this.
 
-## Boundary Card (v0.3.7, 2026-07-10)
+## Release compatibility
 
-- Latest release: **v0.3.7** (5 platform binaries + SHA256SUMS), built from
-  asupersync `64ebd17d3`. Older binaries on PATH behave differently — check
-  `atp --version` before trusting flag semantics below.
+- The v0.3.8 release packages seven platform binaries. Check `atp --version`
+  on each peer when choosing commands.
 - Since v0.3.7 `--symbol-size` is **automatic per transport** (1400 on rq,
   1144 on quic). Pre-0.3.7 binaries require `--symbol-size 1144` by hand on
   QUIC or they fail closed at startup.
 - `--rq-auth-key-hex` on `--transport quic` is ignored (QUIC's TLS 1.3 AEAD
   already authenticates datagrams); ≥0.3.7 prints a notice saying so.
-- Multi-donor bonding has a full CLI trio (`bond-donate` / `bond-recv` /
-  `bond-pull`) on main and in binaries **after** v0.3.7 — a v0.3.7-or-older
-  `atp --help` has no `bond-` subcommands; update both ends first.
+- Bonded transfers require v0.3.8 or newer on each peer.
 - Honest losing cells (do not oversell): encrypted single huge files on
   pristine fast links (rsync-over-ssh ~1.5×, trees ~2.5×); sender RSS can
   peak ~10× rsync's on 2–10% loss links (receiver stays ≤ 18 MB).

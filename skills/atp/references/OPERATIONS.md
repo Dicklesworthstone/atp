@@ -84,8 +84,6 @@ non-Linux targets have not been through the same benchmark gauntlet.
 
 `install.sh` and `install.ps1` download the right prebuilt archive for the host
 and verify it against the release `SHA256SUMS` — automatically, with nothing to
-install first. Every release archive is also signed with Minisign; if `minisign`
-happens to be on `PATH` the installer verifies that signature too, but it is a
-best-effort bonus, never a requirement — no Minisign just means the install
-proceeds on the checksum. Offline installs work from a pre-downloaded archive
-plus its checksum.
+install first. The Unix installer also verifies a Minisign signature when the
+verifier and signature are available. For an offline Unix install, place the
+`.minisig` beside the tarball. Windows uses the archive checksum.
