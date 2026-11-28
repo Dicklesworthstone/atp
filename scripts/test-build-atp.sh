@@ -91,6 +91,14 @@ if [ "${1:-}" = "init" ]; then
     *) printf 'fake git init escaped test root: %s\n' "$destination" >&2; exit 91 ;;
   esac
   mkdir -p "$destination/.git"
+  if [ -n "${FAKE_CARGO_CONFIG:-}" ]; then
+    mkdir -p "$destination/.cargo"
+    cp "$FAKE_CARGO_CONFIG" "$destination/.cargo/config.toml"
+  fi
+  # A stale binary must never win over the artifact from this build.
+  mkdir -p "$destination/target/release"
+  printf '%s\n' '#!/bin/sh' 'echo "atp 0.0.1"' > "$destination/target/release/atp"
+  chmod 0755 "$destination/target/release/atp"
   exit 0
 fi
 if [ "${1:-}" = "-C" ]; then
@@ -119,25 +127,33 @@ case "$PWD" in
 esac
 driver=${0##*/}
 printf '%s\n' "$*" >> "${FAKE_LOG_DIR:?}/$driver.log"
-target=""
+config_target=""
+config_target_dir=""
+if [ -f .cargo/config.toml ]; then
+  config_target=$(sed -n 's/^target = "\(.*\)"$/\1/p' .cargo/config.toml)
+  config_target_dir=$(sed -n 's/^target-dir = "\(.*\)"$/\1/p' .cargo/config.toml)
+fi
+target="${CARGO_BUILD_TARGET:-$config_target}"
+target_dir="${CARGO_TARGET_DIR:-${config_target_dir:-target}}"
 previous=""
 for argument in "$@"; do
-  if [ "$previous" = "--target" ]; then
-    target="$argument"
-    previous=""
-    continue
-  fi
+  case "$previous" in
+    --target) target="$argument"; previous=""; continue ;;
+    --target-dir) target_dir="$argument"; previous=""; continue ;;
+  esac
   previous="$argument"
 done
+printf '%s\n' "$target" > "${FAKE_LOG_DIR:?}/built-target"
+printf '%s\n' "$target_dir" > "${FAKE_LOG_DIR:?}/built-target-dir"
 if [ -n "$target" ]; then
   case "$target" in
-    *-windows-*) binary="target/$target/release/atp.exe" ;;
-    *) binary="target/$target/release/atp" ;;
+    *-windows-*) binary="$target_dir/$target/release/atp.exe" ;;
+    *) binary="$target_dir/$target/release/atp" ;;
   esac
 else
   case "${FAKE_HOST_TARGET:-x86_64-unknown-linux-gnu}" in
-    *-windows-*) binary="target/release/atp.exe" ;;
-    *) binary="target/release/atp" ;;
+    *-windows-*) binary="$target_dir/release/atp.exe" ;;
+    *) binary="$target_dir/release/atp" ;;
   esac
 fi
 mkdir -p "$(dirname "$binary")"
@@ -202,6 +218,9 @@ RUN_EXEC_MARKER=""
 RUN_HOST_TARGET="x86_64-unknown-linux-gnu"
 RUN_MV_RACE_DIR=""
 RUN_CROSS_DRIVER="$FAKE_BIN/cross"
+RUN_CARGO_TARGET_DIR=""
+RUN_CARGO_BUILD_TARGET=""
+RUN_CARGO_CONFIG=""
 LAST_RC=0
 LAST_OUTPUT=""
 LAST_LOG_DIR=""
@@ -229,6 +248,9 @@ run_build() {
     FAKE_EXEC_MARKER="$RUN_EXEC_MARKER" \
     FAKE_HOST_TARGET="$RUN_HOST_TARGET" \
     FAKE_MV_RACE_DIR="$RUN_MV_RACE_DIR" \
+    FAKE_CARGO_CONFIG="$RUN_CARGO_CONFIG" \
+    CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
+    CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
     ATP_CROSS_DRIVER="$RUN_CROSS_DRIVER" \
     REAL_MV="$REAL_MV" \
     "$BASH_BIN" "$BUILD_HELPER" --pinned "$@" > "$LAST_OUTPUT" 2>&1
@@ -241,6 +263,9 @@ run_build() {
   RUN_HOST_TARGET="x86_64-unknown-linux-gnu"
   RUN_MV_RACE_DIR=""
   RUN_CROSS_DRIVER="$FAKE_BIN/cross"
+  RUN_CARGO_TARGET_DIR=""
+  RUN_CARGO_BUILD_TARGET=""
+  RUN_CARGO_CONFIG=""
 }
 
 out_dir="$TEST_TMP/out-native-failure"
@@ -273,6 +298,34 @@ assert_contains "/.atp-build." "$LAST_LOG_DIR/mv.log"
 assert_contains "$out_dir/atp" "$LAST_LOG_DIR/mv.log"
 assert_no_stage_files "$out_dir"
 pass "successful native smoke atomically replaces the output"
+
+for defaults in environment config; do
+  out_dir="$TEST_TMP/out-$defaults-defaults"
+  redirected_dir="$TEST_TMP/redirected $defaults artifacts"
+  if [ "$defaults" = environment ]; then
+    RUN_CARGO_TARGET_DIR="$redirected_dir"
+    RUN_CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu"
+  else
+    RUN_CARGO_CONFIG="$TEST_TMP/cargo-defaults.toml"
+    cat > "$RUN_CARGO_CONFIG" <<EOF
+[build]
+target = "aarch64-unknown-linux-gnu"
+target-dir = "$redirected_dir"
+EOF
+  fi
+  run_build "$defaults-defaults" --out "$out_dir"
+  expect_rc 0 "$defaults Cargo defaults"
+  [ "$("$out_dir/atp" --version)" = "atp 9.9.9" ] || fail "$defaults defaults installed a stale binary"
+  [ "$(cat "$LAST_LOG_DIR/built-target")" = x86_64-unknown-linux-gnu ] || \
+    fail "$defaults defaults redirected the native target"
+  case "$(cat "$LAST_LOG_DIR/built-target-dir")" in
+    "$TEST_TMP"/run-*/tmp/atp-upstream.*/asupersync/target) : ;;
+    *) fail "$defaults defaults redirected the output directory" ;;
+  esac
+  [ ! -e "$redirected_dir" ] || fail "$defaults defaults wrote outside the source build directory"
+  assert_no_stage_files "$out_dir"
+  pass "$defaults Cargo defaults cannot redirect native builds or select stale artifacts"
+done
 
 out_dir="$TEST_TMP/out-native-explicit-target"
 mkdir -p "$out_dir"
@@ -346,6 +399,8 @@ do
   RUN_VERSION_STATUS=97
   RUN_VERSION_TEXT="atp 8.8.8-$cross_label"
   RUN_EXEC_MARKER="$cross_marker"
+  RUN_CARGO_TARGET_DIR="$TEST_TMP/redirected-cross-$cross_label"
+  RUN_CARGO_BUILD_TARGET="x86_64-pc-windows-msvc"
   run_build "cross-$cross_label" --out "$out_dir" --target "$cross_target"
   expect_rc 0 "$cross_target build"
   assert_contains "runtime smoke test skipped" "$LAST_OUTPUT"
@@ -353,6 +408,8 @@ do
   [ -x "$out_dir/atp" ] || fail "$cross_target binary was not installed"
   assert_contains "atp 8.8.8-$cross_label" "$out_dir/atp"
   assert_contains "--target $cross_target" "$LAST_LOG_DIR/cross.log"
+  [ "$(cat "$LAST_LOG_DIR/built-target")" = "$cross_target" ] || fail "explicit target was overridden"
+  [ ! -e "$TEST_TMP/redirected-cross-$cross_label" ] || fail "cross build used inherited output directory"
   assert_empty_or_missing "$LAST_LOG_DIR/cargo.log"
   assert_empty_or_missing "$LAST_LOG_DIR/rustup.log"
   assert_contains "/.atp-build." "$LAST_LOG_DIR/mv.log"

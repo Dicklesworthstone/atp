@@ -112,10 +112,11 @@ BIN_NAME="atp"
 if [[ "$BUILT_TARGET" == *-windows-* ]]; then
   BIN_NAME="atp.exe"
 fi
-BIN_SUBPATH="release/$BIN_NAME"
+# Fix the artifact location and target explicitly: inherited Cargo settings
+# must not redirect a successful build or make us install a stale local binary.
+BUILD_ARGS+=(--target-dir "$SRC/target" --target "$BUILT_TARGET")
+BIN_SUBPATH="$BUILT_TARGET/release/$BIN_NAME"
 if [ -n "$TARGET" ]; then
-  BUILD_ARGS+=(--target "$TARGET")
-  BIN_SUBPATH="$TARGET/release/$BIN_NAME"
   if [ "$BUILD_DRIVER" = "cargo" ]; then
     # Run inside the source tree so the target lands on the toolchain pinned by
     # its rust-toolchain.toml, not whatever toolchain is active in this repo.

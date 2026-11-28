@@ -949,12 +949,14 @@ configure_path() {
 
 resolve_upstream_rev() {
   UPSTREAM_REV=""
-  # If running from a checkout of the atp repo, prefer the local pin.
+  # A concrete release version must use that release's pin, even when this
+  # installer is run from a different checkout. Unversioned checkout installs
+  # keep using their adjacent pin; piped installs resolve main's pin.
   local script_dir=""
   if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   fi
-  if [ -n "$script_dir" ] && [ -f "$script_dir/UPSTREAM_REV" ]; then
+  if [ -z "$VERSION" ] && [ -n "$script_dir" ] && [ -f "$script_dir/UPSTREAM_REV" ]; then
     UPSTREAM_REV=$(tr -d '[:space:]' < "$script_dir/UPSTREAM_REV")
   fi
   if [ -z "$UPSTREAM_REV" ]; then
@@ -1008,9 +1010,18 @@ build_from_source() {
     git -C "$src" fetch -q --depth 1 origin "$UPSTREAM_REV"
   git -C "$src" checkout -q FETCH_HEAD
 
+  local host_target
+  host_target=$(cd "$src" && rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+  if [ -z "$host_target" ]; then
+    err "Could not determine the active Rust host target"
+    exit 1
+  fi
   info "Compiling atp (release, --features atp-cli)..."
-  (cd "$src" && cargo build --release --locked --bin atp --features atp-cli)
-  BIN="$src/target/release/atp"
+  # Override inherited build.target and target-dir settings so a successful
+  # source build always produces the native executable we validate and install.
+  (cd "$src" && cargo build --release --locked --bin atp --features atp-cli \
+    --target-dir "$src/target" --target "$host_target")
+  BIN="$src/target/$host_target/release/atp"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────

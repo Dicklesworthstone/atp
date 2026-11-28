@@ -89,9 +89,14 @@ RUN_HOME=""
 RUN_PATH=""
 RUN_ARTIFACT_URL=""
 RUN_FALLBACK_ARCHIVE=""
+RUN_SOURCE_PIN=""
+RUN_SOURCE_CONFIG=""
+RUN_CARGO_TARGET_DIR=""
+RUN_CARGO_BUILD_TARGET=""
 LAST_RC=0
 LAST_OUTPUT=""
 LAST_NETWORK_LOG=""
+LAST_SOURCE_LOG=""
 
 run_installer() {
   local name="$1"
@@ -102,7 +107,9 @@ run_installer() {
   mkdir -p "$home" "$run_tmp"
   LAST_OUTPUT="$TEST_TMP/$name.out"
   LAST_NETWORK_LOG="$TEST_TMP/$name.network"
+  LAST_SOURCE_LOG="$TEST_TMP/$name.source"
   : > "$LAST_NETWORK_LOG"
+  : > "$LAST_SOURCE_LOG"
 
   set +e
   env \
@@ -111,6 +118,12 @@ run_installer() {
     PATH="$run_path" \
     NETWORK_LOG="$LAST_NETWORK_LOG" \
     FALLBACK_ARCHIVE="$RUN_FALLBACK_ARCHIVE" \
+    SOURCE_LOG="$LAST_SOURCE_LOG" \
+    SOURCE_PIN="$RUN_SOURCE_PIN" \
+    SOURCE_CONFIG="$RUN_SOURCE_CONFIG" \
+    SOURCE_TEST_ROOT="$TEST_TMP" \
+    CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
+    CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
     VERSION="" CHECKSUM="" ARTIFACT_URL="$RUN_ARTIFACT_URL" \
     HTTPS_PROXY="" HTTP_PROXY="" \
     "$BASH_BIN" "$INSTALLER" --no-gum "$@" > "$LAST_OUTPUT" 2>&1
@@ -121,6 +134,10 @@ run_installer() {
   RUN_PATH=""
   RUN_ARTIFACT_URL=""
   RUN_FALLBACK_ARCHIVE=""
+  RUN_SOURCE_PIN=""
+  RUN_SOURCE_CONFIG=""
+  RUN_CARGO_TARGET_DIR=""
+  RUN_CARGO_BUILD_TARGET=""
 }
 
 FIXTURES="$TEST_TMP/fixtures"
@@ -526,5 +543,137 @@ assert_contains "aarch64-unknown-linux-gnu" "$LAST_OUTPUT"
 assert_contains "aarch64-unknown-linux-musl.tar.gz" "$LAST_NETWORK_LOG"
 assert_contains "aarch64-unknown-linux-gnu.tar.gz" "$LAST_NETWORK_LOG"
 pass "Linux aarch64 falls back from a missing musl asset to GNU"
+
+SOURCE_BIN="$TEST_TMP/source-bin"
+mkdir -p "$SOURCE_BIN"
+cat > "$SOURCE_BIN/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${NETWORK_LOG:?}"
+case "$*" in
+  *https://raw.githubusercontent.com/Dicklesworthstone/atp/v1.2.3/UPSTREAM_REV*)
+    [ -n "${SOURCE_PIN:-}" ] || exit 22
+    printf '%s\n' "$SOURCE_PIN"
+    ;;
+  *) exit 22 ;;
+esac
+EOF
+cat > "$SOURCE_BIN/git" <<'EOF'
+#!/bin/sh
+printf 'git %s\n' "$*" >> "${SOURCE_LOG:?}"
+if [ "${1:-}" = init ]; then
+  destination="${3:?}"
+  case "$destination" in
+    "${SOURCE_TEST_ROOT:?}"/*) : ;;
+    *) exit 91 ;;
+  esac
+  mkdir -p "$destination/.git"
+  if [ -n "${SOURCE_CONFIG:-}" ]; then
+    mkdir -p "$destination/.cargo"
+    cp "$SOURCE_CONFIG" "$destination/.cargo/config.toml"
+  fi
+  mkdir -p "$destination/target/release"
+  printf '%s\n' '#!/bin/sh' 'echo "atp 0.0.1"' > "$destination/target/release/atp"
+  chmod 0755 "$destination/target/release/atp"
+elif [ "${1:-}" != -C ]; then
+  exit 92
+fi
+EOF
+cat > "$SOURCE_BIN/rustup" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$SOURCE_BIN/rustc" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'rustc 1.99.0 (fake)' 'host: x86_64-unknown-linux-gnu'
+EOF
+cat > "$SOURCE_BIN/cargo" <<'EOF'
+#!/bin/sh
+case "$PWD" in
+  "${SOURCE_TEST_ROOT:?}"/*) : ;;
+  *) exit 93 ;;
+esac
+printf 'cargo %s\n' "$*" >> "${SOURCE_LOG:?}"
+config_target=""
+config_target_dir=""
+if [ -f .cargo/config.toml ]; then
+  config_target=$(sed -n 's/^target = "\(.*\)"$/\1/p' .cargo/config.toml)
+  config_target_dir=$(sed -n 's/^target-dir = "\(.*\)"$/\1/p' .cargo/config.toml)
+fi
+target="${CARGO_BUILD_TARGET:-$config_target}"
+target_dir="${CARGO_TARGET_DIR:-${config_target_dir:-target}}"
+previous=""
+for argument in "$@"; do
+  case "$previous" in
+    --target) target="$argument"; previous=""; continue ;;
+    --target-dir) target_dir="$argument"; previous=""; continue ;;
+  esac
+  previous="$argument"
+done
+binary="$target_dir/${target:+$target/}release/atp"
+mkdir -p "$(dirname "$binary")"
+cat > "$binary" <<'SCRIPT'
+#!/bin/sh
+case "${1:-}" in
+  --version) printf '%s\n' 'atp 1.2.3' ;;
+  rq-keygen) exit 0 ;;
+esac
+SCRIPT
+chmod 0755 "$binary"
+EOF
+chmod 0755 "$SOURCE_BIN/curl" "$SOURCE_BIN/git" "$SOURCE_BIN/rustup" \
+  "$SOURCE_BIN/rustc" "$SOURCE_BIN/cargo"
+
+SOURCE_RELEASE_PIN="1111111111111111111111111111111111111111"
+LOCAL_SOURCE_PIN=$(tr -d '[:space:]' < "$REPO_ROOT/UPSTREAM_REV")
+[ "$SOURCE_RELEASE_PIN" != "$LOCAL_SOURCE_PIN" ] || fail "release pin fixture must differ from local pin"
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+RUN_CARGO_TARGET_DIR="$TEST_TMP/redirected source artifacts"
+RUN_CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu"
+dest="$TEST_TMP/dest-source-versioned"
+run_installer source-versioned --from-source --version v1.2.3 --dest "$dest" --verify --no-skill --force
+expect_rc 0 "versioned source install"
+[ "$("$dest/atp" --version)" = "atp 1.2.3" ] || fail "source install selected a stale artifact"
+assert_contains "/v1.2.3/UPSTREAM_REV" "$LAST_NETWORK_LOG"
+assert_contains "fetch -q --depth 1 origin $SOURCE_RELEASE_PIN" "$LAST_SOURCE_LOG"
+assert_contains "--target x86_64-unknown-linux-gnu" "$LAST_SOURCE_LOG"
+assert_contains "--target-dir $TEST_TMP/tmp-source-versioned/" "$LAST_SOURCE_LOG"
+[ ! -e "$TEST_TMP/redirected source artifacts" ] || fail "source build used inherited output directory"
+if grep -F "$LOCAL_SOURCE_PIN" "$LAST_SOURCE_LOG" >/dev/null 2>&1; then
+  fail "versioned source install fetched the unrelated local pin"
+fi
+pass "versioned source install uses the release pin and overrides inherited Cargo defaults"
+
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_CONFIG="$TEST_TMP/source-cargo-config.toml"
+cat > "$RUN_SOURCE_CONFIG" <<EOF
+[build]
+target = "aarch64-unknown-linux-gnu"
+target-dir = "$TEST_TMP/redirected-config-artifacts"
+EOF
+dest="$TEST_TMP/dest-source-local"
+run_installer source-local --from-source --dest "$dest" --verify --no-skill --force
+expect_rc 0 "unversioned local source install"
+[ "$("$dest/atp" --version)" = "atp 1.2.3" ] || fail "source config selected a stale artifact"
+assert_contains "fetch -q --depth 1 origin $LOCAL_SOURCE_PIN" "$LAST_SOURCE_LOG"
+assert_contains "--target x86_64-unknown-linux-gnu" "$LAST_SOURCE_LOG"
+[ ! -e "$TEST_TMP/redirected-config-artifacts" ] || fail "source config redirected build output"
+assert_no_network
+pass "unversioned checkout install uses its local pin and overrides Cargo configuration"
+
+for pin_failure in missing malformed; do
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  if [ "$pin_failure" = malformed ]; then RUN_SOURCE_PIN="not-a-commit"; fi
+  dest="$TEST_TMP/dest-source-$pin_failure-pin"
+  mkdir -p "$dest"
+  make_binary "$dest/atp" "0.1.0" 0
+  before=$(sha256_file "$dest/atp")
+  run_installer "source-$pin_failure-pin" --from-source --version v1.2.3 --dest "$dest" --no-skill --force
+  expect_rc 1 "$pin_failure release pin"
+  [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "$pin_failure pin replaced the existing binary"
+  [ ! -s "$LAST_SOURCE_LOG" ] || fail "$pin_failure pin reached git or cargo"
+  assert_contains "/v1.2.3/UPSTREAM_REV" "$LAST_NETWORK_LOG"
+  pass "$pin_failure release pin fails before fetching or building and preserves the installation"
+done
 
 printf 'PASS: %d installer regression groups\n' "$PASS_COUNT"
