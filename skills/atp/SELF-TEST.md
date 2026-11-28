@@ -34,3 +34,19 @@ validate-skill.py skills/atp/
 bash -n skills/atp/scripts/smoke.sh && bash -n skills/atp/scripts/check-report.sh
 skills/atp/scripts/smoke.sh          # real loopback transfer must pass
 ```
+
+The default exercises authenticated RQ. To diagnose a particular transport or
+check all three after an install, run:
+
+```bash
+skills/atp/scripts/smoke.sh --transport tcp
+skills/atp/scripts/smoke.sh --transport quic /path/to/atp
+skills/atp/scripts/smoke.sh --transport all
+```
+
+Each transport sends 3 MiB to its own one-shot receiver on `127.0.0.1`,
+checks both JSON receipts, and compares the delivered bytes. The QUIC check
+requires OpenSSL to create a temporary CA and localhost certificate. The
+sender trusts that CA for this transfer. A matrix run attempts every transport
+and exits nonzero if any fails. `ATP_SMOKE_TIMEOUT` sets the startup and
+transfer deadline in seconds for each receiver (default 60).
