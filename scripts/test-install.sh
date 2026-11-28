@@ -69,7 +69,7 @@ make_binary() {
 #!/bin/sh
 case "\${1:-}" in
   --version) printf '%s\n' 'atp $version' ;;
-  rq-keygen) exit $rq_status ;;
+  rq-keygen) printf '%064d\n' 1; exit $rq_status ;;
   *) exit 0 ;;
 esac
 EOF
@@ -435,6 +435,26 @@ fi
 assert_no_network
 pass "requested self-test fails nonzero and preserves existing binary"
 
+mkdir -p "$FIXTURES/bad-key"
+for key_output in '' 'unexpected-output' "$(printf '%064d' 2)z"; do
+  cat > "$FIXTURES/bad-key/atp" <<EOF
+#!/bin/sh
+case "\${1:-}" in
+  --version) printf '%s\n' 'atp 1.2.3' ;;
+  rq-keygen) printf '%s\n' '$key_output' ;;
+esac
+EOF
+  chmod 0755 "$FIXTURES/bad-key/atp"
+  tar -C "$FIXTURES/bad-key" -czf "$FIXTURES/bad-key.tar.gz" atp
+  run_installer invalid-key --offline "$FIXTURES/bad-key.tar.gz" \
+    --checksum "$(sha256_file "$FIXTURES/bad-key.tar.gz")" --version v1.2.3 --dest "$dest" --verify --force
+  expect_rc 1 "invalid rq-keygen output"
+  assert_contains "64-digit hexadecimal key" "$LAST_OUTPUT"
+  cmp "$dest/atp" "$TEST_TMP/old-self-test-binary" >/dev/null || fail "invalid key replaced existing binary"
+  assert_no_network
+done
+pass "zero-exit key generators must produce exactly one 64-digit hex key"
+
 FAIL_MV_BIN="$TEST_TMP/fail-mv-bin"
 mkdir -p "$FAIL_MV_BIN"
 cat > "$FAIL_MV_BIN/mv" <<'EOF'
@@ -663,7 +683,7 @@ cat > "$binary" <<'SCRIPT'
 #!/bin/sh
 case "${1:-}" in
   --version) printf '%s\n' 'atp 1.2.3' ;;
-  rq-keygen) exit 0 ;;
+  rq-keygen) printf '%064d\n' 1 ;;
 esac
 SCRIPT
 chmod 0755 "$binary"

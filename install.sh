@@ -615,7 +615,7 @@ sha256_of() {
   fi
 }
 
-is_sha256() {
+is_hex_64() {
   local value="$1"
   [ "${#value}" -eq 64 ] || return 1
   case "$value" in
@@ -678,7 +678,7 @@ verify_checksum() {
     return 1
   fi
 
-  if ! is_sha256 "$expected"; then
+  if ! is_hex_64 "$expected"; then
     err "Invalid SHA-256 checksum for $TAR (expected exactly 64 hexadecimal characters)"
     return 1
   fi
@@ -690,7 +690,7 @@ verify_checksum() {
     err "No SHA-256 tool found (need sha256sum or shasum); refusing an unverified install"
     return 1
   fi
-  if ! is_sha256 "$actual"; then
+  if ! is_hex_64 "$actual"; then
     err "SHA-256 tool returned malformed output; refusing to install"
     return 1
   fi
@@ -853,18 +853,18 @@ validate_binary() {
 }
 
 run_requested_self_test() {
-  local binary="$1"
+  local binary="$1" key
   [ "$VERIFY" -eq 1 ] || return 0
 
   info "Running post-install self-test"
-  if "$binary" rq-keygen >/dev/null 2>&1; then
+  if key=$("$binary" rq-keygen 2>/dev/null) && is_hex_64 "$key"; then
     SELF_TEST="passed"
     ok "Self-test passed (--version + rq-keygen)"
     return 0
   fi
 
   SELF_TEST="FAILED"
-  err "Self-test failed; the existing installation was not replaced"
+  err "Self-test failed: rq-keygen must return a 64-digit hexadecimal key; the existing installation was not replaced"
   return 1
 }
 
@@ -1038,7 +1038,7 @@ build_from_source() {
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
 
-if [ "$NO_CHECKSUM" -eq 0 ] && [ -n "$CHECKSUM" ] && ! is_sha256 "$CHECKSUM"; then
+if [ "$NO_CHECKSUM" -eq 0 ] && [ -n "$CHECKSUM" ] && ! is_hex_64 "$CHECKSUM"; then
   err "--checksum requires exactly 64 hexadecimal characters"
   exit 2
 fi
