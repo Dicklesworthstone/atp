@@ -114,6 +114,7 @@ run_installer() {
   set +e
   env \
     HOME="$home" \
+    CODEX_HOME="$home/.codex" \
     TMPDIR="$run_tmp" \
     PATH="$run_path" \
     NETWORK_LOG="$LAST_NETWORK_LOG" \
@@ -253,6 +254,53 @@ expect_rc 0 "valid install"
 assert_contains "Self-test passed" "$LAST_OUTPUT"
 assert_no_network
 pass "checksummed archive validates and installs successfully"
+
+signed="$FIXTURES/signed.tar.gz"
+cp "$FIXTURES/valid.tar.gz" "$signed"
+printf '%s\n' valid > "$signed.minisig"
+mkdir -p "$TEST_TMP/minisign-bin"
+cat > "$TEST_TMP/minisign-bin/minisign" <<'EOF'
+#!/bin/sh
+[ "$1" = -Vm ] && [ -s "$2" ] && [ "$3" = -x ] &&
+  [ "$5" = -P ] && [ "$6" = RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70 ] &&
+  grep -Fxq valid "$4"
+EOF
+chmod 0755 "$TEST_TMP/minisign-bin/minisign"
+dest="$TEST_TMP/dest-signed"
+RUN_PATH="$TEST_TMP/minisign-bin:$NO_NETWORK_BIN:$ORIGINAL_PATH"
+run_installer valid-offline-signature --offline "$signed" --checksum "$VALID_SUM" --dest "$dest" --force
+expect_rc 0 "valid offline signature"
+assert_contains "minisign signature verified" "$LAST_OUTPUT"
+assert_no_network
+make_binary "$dest/atp" "0.9.0" 0
+before=$(sha256_file "$dest/atp")
+printf '%s\n' invalid > "$signed.minisig"
+RUN_PATH="$TEST_TMP/minisign-bin:$NO_NETWORK_BIN:$ORIGINAL_PATH"
+run_installer invalid-offline-signature --offline "$signed" --checksum "$VALID_SUM" --dest "$dest" --force
+expect_rc 1 "invalid offline signature"
+assert_contains "minisign signature verification FAILED" "$LAST_OUTPUT"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "invalid signature replaced existing binary"
+[ -f "$signed" ] || fail "failed verification removed supplied archive"
+assert_no_network
+pass "offline installs verify an available Minisign sidecar before replacing the binary"
+
+# A standalone installer, like a piped installer, has no adjacent skills/atp.
+mkdir -p "$TEST_TMP/standalone"
+cp "$INSTALLER" "$TEST_TMP/standalone/install.sh"
+dest="$TEST_TMP/dest-offline-skill"
+INSTALLER="$TEST_TMP/standalone/install.sh" run_installer offline-missing-skill \
+  --offline "$FIXTURES/valid.tar.gz" --checksum "$VALID_SUM" --dest "$dest" --skill
+expect_rc 0 "offline install without bundled skill"
+assert_contains "skipping skill install" "$LAST_OUTPUT"
+[ -x "$dest/atp" ] || fail "offline skill request prevented binary installation"
+assert_no_network
+RUN_HOME="$TEST_TMP/home-offline-bundled-skill"
+run_installer offline-bundled-skill --offline "$FIXTURES/valid.tar.gz" --checksum "$VALID_SUM" --dest "$dest" --skill
+expect_rc 0 "offline install with bundled skill"
+[ -f "$TEST_TMP/home-offline-bundled-skill/.claude/skills/atp/SKILL.md" ] || fail "missing bundled skill"
+[ -f "$TEST_TMP/home-offline-bundled-skill/.codex/skills/atp/SKILL.md" ] || fail "missing bundled Codex skill"
+assert_no_network
+pass "offline skill requests copy a bundled skill or skip it without contacting the network"
 
 dest="$TEST_TMP/dest-broken-existing"
 mkdir -p "$dest"

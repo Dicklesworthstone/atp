@@ -208,6 +208,8 @@ locate_skill_source() {
       return 0
     fi
   fi
+  # Air-gapped installs may copy a bundled skill, but must never fetch one.
+  [ -z "$OFFLINE_TARBALL" ] || return 1
   # Piped install (curl | bash): fetch the repo tarball — tiny, no Rust source.
   # Pin the skill to the resolved release tag when we have one so the skill
   # always matches the binary being installed; fall back to main for tags that
@@ -717,16 +719,24 @@ verify_minisign() {
   local file="$1"
 
   [ "$NO_CHECKSUM" -eq 1 ] && return 0
-  [ -z "$URL" ] && return 0
   if ! command -v minisign >/dev/null 2>&1; then
     return 0
   fi
 
   local sig_file
-  sig_file="$TMP/$(basename "$file").minisig"
-  if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "${URL}.minisig" -o "$sig_file" 2>/dev/null; then
-    info "No minisign signature published for $TAR; relying on SHA-256 verification"
-    return 0
+  if [ -n "$OFFLINE_TARBALL" ]; then
+    sig_file="${OFFLINE_TARBALL}.minisig"
+    if [ ! -e "$sig_file" ] && [ ! -L "$sig_file" ]; then return 0; fi
+    if [ ! -f "$sig_file" ]; then
+      err "Offline minisign signature is not a regular file: $sig_file"
+      return 1
+    fi
+  else
+    sig_file="$TMP/$(basename "$file").minisig"
+    if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "${URL}.minisig" -o "$sig_file" 2>/dev/null; then
+      info "No minisign signature published for $TAR; relying on SHA-256 verification"
+      return 0
+    fi
   fi
 
   if minisign -Vm "$file" -x "$sig_file" -P "$MINISIGN_PUBKEY" >/dev/null 2>&1; then
@@ -1089,6 +1099,7 @@ else
     info "Installing from offline tarball: $OFFLINE_TARBALL"
     cp "$OFFLINE_TARBALL" "$TMP/$TAR"
     verify_checksum "$TMP/$TAR" || exit 1
+    verify_minisign "$TMP/$TAR" || exit 1
     extract_atp_archive "$TMP/$TAR" || exit 1
   elif [ "$FROM_SOURCE" -eq 1 ]; then
     build_from_source
