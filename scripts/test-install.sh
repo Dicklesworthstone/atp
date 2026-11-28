@@ -222,6 +222,66 @@ assert_contains "Checksum verification FAILED" "$LAST_OUTPUT"
 assert_not_exists "$dest/atp"
 assert_no_network
 pass "well-formed checksum mismatch is rejected"
+bundle="$TEST_TMP/offline bundle"
+mkdir -p "$bundle"
+bundle_name="arch with spaces.tar.gz"
+bundle_tar="$bundle/$bundle_name"
+cp "$FIXTURES/valid.tar.gz" "$bundle_tar"
+dest="$TEST_TMP/dest-bundle"
+for style in text binary; do
+  marker=' '
+  [ "$style" = text ] || marker='*'
+  printf '%s  other.tar.gz\n%s %s%s\r\n' "$VALID_SUM" "$VALID_SUM" "$marker" "$bundle_name" > "$bundle/SHA256SUMS"
+  run_installer "bundle-$style" --offline "$bundle_tar" --dest "$dest" --force
+  expect_rc 0 "offline $style manifest"
+  assert_no_network
+done
+before=$(sha256_file "$dest/atp")
+printf '%s  %s\n%s *%s\n' "$VALID_SUM" "$bundle_name" "$VALID_SUM" "$bundle_name" > "$bundle/SHA256SUMS"
+run_installer bundle-duplicate --offline "$bundle_tar" --dest "$dest" --force
+expect_rc 1 "duplicate manifest entry"
+assert_contains "Expected exactly one checksum" "$LAST_OUTPUT"
+printf '%s  other.tar.gz\n' "$VALID_SUM" > "$bundle/SHA256SUMS"
+run_installer bundle-missing --offline "$bundle_tar" --dest "$dest" --force
+expect_rc 1 "missing manifest entry"
+assert_contains "Expected exactly one checksum" "$LAST_OUTPUT"
+printf '%s *%s\n' "$VALID_SUM" "$bundle_name" > "$bundle/SHA256SUMS"
+printf '%s *other.tar.gz\n' "$VALID_SUM" > "$bundle_tar.sha256"
+run_installer sidecar-wrong-name --offline "$bundle_tar" --dest "$dest" --force
+expect_rc 1 "sidecar names another archive"
+assert_contains "Expected exactly one checksum" "$LAST_OUTPUT"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "failed bundle verification replaced installed binary"
+for style in bare named; do
+  printf '%s\n' "$VALID_SUM" > "$bundle_tar.sha256"
+  if [ "$style" = named ]; then printf '%s *%s\n' "$VALID_SUM" "$bundle_name" > "$bundle_tar.sha256"; fi
+  run_installer "sidecar-$style" --offline "$bundle_tar" --dest "$dest" --force
+  expect_rc 0 "offline $style sidecar"
+  assert_no_network
+done
+pass "offline bundles verify exactly one named archive against SHA256SUMS or its sidecar"
+
+run_installer same-version-wrong-checksum --offline "$bundle_tar" \
+  --checksum 0000000000000000000000000000000000000000000000000000000000000000 \
+  --version v1.2.3 --dest "$dest" --verify
+expect_rc 1 "explicit offline checksum on same-version install"
+assert_contains "Checksum verification FAILED" "$LAST_OUTPUT"
+[ -f "$bundle_tar" ] || fail "digest mismatch deleted supplied archive"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "same-version digest mismatch changed installed binary"
+assert_no_network
+run_installer same-version-no-archive --offline "$bundle/nonexistent.tar.gz" --version v1.2.3 --dest "$dest" --verify
+expect_rc 0 "same-version shortcut without explicit checksum"
+assert_contains "Self-test passed" "$LAST_OUTPUT"
+assert_no_network
+pass "same-version installs honor an explicit offline digest and verify the existing executable"
+
+RUN_ARTIFACT_URL="https://example.invalid/archive.tar.gz"
+run_installer pinned-download-failure --dest "$dest" --checksum "$VALID_SUM" --force
+expect_rc 1 "download failure with explicit digest"
+assert_contains "Cannot satisfy an explicit archive checksum with a source build" "$LAST_OUTPUT"
+[ ! -s "$LAST_SOURCE_LOG" ] || fail "pinned download failure attempted a source build"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "failed pinned download changed installed binary"
+pass "failed prebuilt download cannot substitute a source build for an explicit archive digest"
+
 
 colon_dest="$TEST_TMP/bin:split"
 run_installer colon-destination --offline "$FIXTURES/valid.tar.gz" --checksum "$VALID_SUM" \
@@ -282,7 +342,17 @@ assert_contains "minisign signature verification FAILED" "$LAST_OUTPUT"
 [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "invalid signature replaced existing binary"
 [ -f "$signed" ] || fail "failed verification removed supplied archive"
 assert_no_network
-pass "offline installs verify an available Minisign sidecar before replacing the binary"
+make_binary "$dest/atp" "1.2.3" 0
+before=$(sha256_file "$dest/atp")
+RUN_PATH="$TEST_TMP/minisign-bin:$NO_NETWORK_BIN:$ORIGINAL_PATH"
+run_installer same-version-invalid-signature --offline "$signed" --checksum "$VALID_SUM" \
+  --version v1.2.3 --dest "$dest" --verify
+expect_rc 1 "invalid signature with matching installed version"
+assert_contains "minisign signature verification FAILED" "$LAST_OUTPUT"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "signature mismatch changed installed binary"
+[ "$(sha256_file "$signed")" = "$VALID_SUM" ] || fail "signature mismatch changed supplied archive"
+assert_no_network
+pass "offline installs verify an available Minisign sidecar before replacing or reusing the binary"
 
 # A standalone installer, like a piped installer, has no adjacent skills/atp.
 mkdir -p "$TEST_TMP/standalone"

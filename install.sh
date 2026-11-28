@@ -633,6 +633,40 @@ is_commit_sha() {
   esac
 }
 
+# Parse sha256sum's text ("  ") and binary (" *") records without splitting
+# the filename on spaces. A per-archive sidecar may also contain a bare hash.
+offline_checksum_from() {
+  local manifest="$1" kind="$2"
+  if [ ! -f "$manifest" ]; then
+    err "Offline checksum file is not a regular file: $manifest" >&2
+    return 1
+  fi
+  if ! ATP_ARCHIVE_NAME="$TAR" awk -v kind="$kind" '
+    { sub(/\r$/, "") }
+    NF {
+      lines++
+      if (kind == "sidecar" && NF == 1) {
+        matches++
+        hash = $1
+      } else {
+        suffix = substr($0, length($1) + 1)
+        if (substr(suffix, 1, 2) ~ /^ [ *]$/ &&
+            substr(suffix, 3) == ENVIRON["ATP_ARCHIVE_NAME"]) {
+          matches++
+          hash = $1
+        }
+      }
+    }
+    END {
+      if (matches != 1 || (kind == "sidecar" && lines != 1)) exit 1
+      print hash
+    }
+  ' < "$manifest"; then
+    err "Expected exactly one checksum for $TAR in $manifest" >&2
+    return 1
+  fi
+}
+
 verify_checksum() {
   local file="$1"
 
@@ -642,9 +676,14 @@ verify_checksum() {
   fi
 
   local expected="$CHECKSUM"
-  # Offline installs: accept a sibling <tarball>.sha256 file if present.
-  if [ -z "$expected" ] && [ -n "$OFFLINE_TARBALL" ] && [ -f "${OFFLINE_TARBALL}.sha256" ]; then
-    expected=$(awk '{print $1; exit}' "${OFFLINE_TARBALL}.sha256")
+  if [ -z "$expected" ] && [ -n "$OFFLINE_TARBALL" ]; then
+    local sidecar="${OFFLINE_TARBALL}.sha256" manifest
+    manifest="$(dirname "$OFFLINE_TARBALL")/SHA256SUMS"
+    if [ -e "$sidecar" ] || [ -L "$sidecar" ]; then
+      expected=$(offline_checksum_from "$sidecar" sidecar) || return 1
+    elif [ -e "$manifest" ] || [ -L "$manifest" ]; then
+      expected=$(offline_checksum_from "$manifest" manifest) || return 1
+    fi
   fi
   if [ -z "$expected" ] && [ -n "$URL" ]; then
     # Primary: SHA256SUMS from the same release (GitHub-Actions-era releases)
@@ -701,7 +740,6 @@ verify_checksum() {
     err "Expected: $expected"
     err "Got:      $actual"
     err "The downloaded file may be corrupted or tampered with."
-    rm -f "$file"
     return 1
   fi
 
@@ -745,7 +783,6 @@ verify_minisign() {
   fi
   err "minisign signature verification FAILED for $TAR"
   err "The downloaded file may be corrupted or tampered with."
-  rm -f "$file"
   return 1
 }
 
@@ -1004,6 +1041,10 @@ ensure_rust() {
 }
 
 build_from_source() {
+  if [ -n "$CHECKSUM" ] && [ "$NO_CHECKSUM" -eq 0 ]; then
+    err "Cannot satisfy an explicit archive checksum with a source build"
+    exit 1
+  fi
   info "Building atp from source (this compiles the full asupersync runtime; expect 10-40 minutes)"
   if ! command -v git >/dev/null 2>&1; then
     err "git is required for --from-source"
@@ -1088,6 +1129,16 @@ fi
 
 BIN=""
 if [ "$SKIP_INSTALL" -eq 1 ]; then
+  # An explicit local archive digest is still a request to check the bytes.
+  # Keep --verify pointed at the executable the caller will actually run.
+  if [ -n "$OFFLINE_TARBALL" ] && [ -n "$CHECKSUM" ] && [ "$NO_CHECKSUM" -eq 0 ]; then
+    if [ ! -f "$OFFLINE_TARBALL" ]; then
+      err "Offline tarball not found: $OFFLINE_TARBALL"
+      exit 1
+    fi
+    verify_checksum "$OFFLINE_TARBALL" || exit 1
+    verify_minisign "$OFFLINE_TARBALL" || exit 1
+  fi
   validate_binary "$DEST/$BIN_NAME" || exit 1
   run_requested_self_test "$DEST/$BIN_NAME" || exit 1
 else

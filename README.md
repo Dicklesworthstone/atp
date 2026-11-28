@@ -431,8 +431,7 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.
 # On a connected machine, download install.sh, the tarball, and SHA256SUMS,
 # then transfer all three together.
 ARCHIVE=./atp-x86_64-unknown-linux-musl.tar.gz
-ARCHIVE_SHA256=$(awk -v name="$(basename "$ARCHIVE")" '$2 == name { print $1 }' SHA256SUMS)
-bash install.sh --offline "$ARCHIVE" --checksum "$ARCHIVE_SHA256"
+bash install.sh --offline "$ARCHIVE"
 
 # Also install the atp agent skill for Claude Code / Codex without being asked
 # (interactive installs offer it; --no-skill suppresses the prompt;
