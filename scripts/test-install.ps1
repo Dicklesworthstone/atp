@@ -251,6 +251,15 @@ Assert-Contains "Checksum verification failed" $script:LastOutput "wrong checksu
 Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "wrong checksum changed the existing binary"
 Pass-Test "wrong checksum fails closed and preserves the existing binary"
 
+Invoke-InstallerProcess @("-Offline", $validZip, "-Checksum", ("f" * 64), "-Version", "v1.2.3", "-Dest", $installDest, "-Quiet")
+Assert-True ($script:LastExit -ne 0) "same-version install ignored an explicit checksum"
+Assert-Contains "Checksum verification failed" $script:LastOutput "wrong checksum must fail without Force"
+Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "failed checksum replaced the installed executable"
+Invoke-InstallerProcess @("-Version", "v1.2.3", "-Checksum", $validHash, "-Dest", $installDest, "-Quiet")
+Assert-True ($script:LastExit -ne 0) "online install accepted an offline-only checksum"
+Assert-Contains "-Checksum is only accepted with -Offline" $script:LastOutput "same-version online validation error missing"
+Pass-Test "explicit checksums are honored even when the installed version matches"
+
 $badVersionZip = Join-Path $script:TestRoot "bad-version\atp-x86_64-pc-windows-msvc.zip"
 New-Item -ItemType Directory -Path (Split-Path -Parent $badVersionZip) | Out-Null
 New-ValidZip -Path $badVersionZip -Executable $badVersionExe

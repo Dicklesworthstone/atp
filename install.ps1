@@ -597,6 +597,10 @@ function Invoke-AtpInstaller {
     Assert-AtpInstallTarget $targetPath
 
     $offlineMode = -not [string]::IsNullOrWhiteSpace($Offline)
+    $hasChecksum = -not [string]::IsNullOrWhiteSpace($Checksum)
+    if ($hasChecksum -and -not $offlineMode) {
+        throw "-Checksum is only accepted with -Offline"
+    }
     if ($offlineMode -and [string]::Equals($Version, "latest", [StringComparison]::OrdinalIgnoreCase)) {
         throw "-Version latest is not valid with -Offline; provide a concrete tag or omit -Version"
     }
@@ -611,7 +615,7 @@ function Invoke-AtpInstaller {
     $lockPath = Join-Path $destination ".atp-install.lock"
     $tempRoot = ""
     try {
-        if (-not $Force -and -not [string]::IsNullOrWhiteSpace($versionTag) -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+        if (-not $Force -and -not $hasChecksum -and -not [string]::IsNullOrWhiteSpace($versionTag) -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
             try {
                 $existing = Test-AtpExecutable -Path $targetPath -ExpectedVersionTag $versionTag
                 Write-AtpOk "$($existing.VersionLine) is already installed at $targetPath"
@@ -643,9 +647,6 @@ function Invoke-AtpInstaller {
             [IO.File]::Copy($offlinePath, $archivePath, $false)
             Write-AtpInfo "Installing from offline archive $offlinePath"
         } else {
-            if (-not [string]::IsNullOrWhiteSpace($Checksum)) {
-                throw "-Checksum is only accepted with -Offline"
-            }
             $artifactUrl = Get-AtpArtifactUrl $versionTag
             Invoke-AtpDownload -Uri $artifactUrl -OutFile $archivePath
             $manifestUrl = "https://github.com/$($script:AtpOwner)/$($script:AtpRepo)/releases/download/$versionTag/SHA256SUMS"
