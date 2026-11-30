@@ -93,6 +93,7 @@ RUN_SOURCE_PIN=""
 RUN_SOURCE_CONFIG=""
 RUN_CARGO_TARGET_DIR=""
 RUN_CARGO_BUILD_TARGET=""
+RUN_CHECKSUM_FIXTURE_DIR=""
 LAST_RC=0
 LAST_OUTPUT=""
 LAST_NETWORK_LOG=""
@@ -125,6 +126,7 @@ run_installer() {
     SOURCE_TEST_ROOT="$TEST_TMP" \
     CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
     CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
+    CHECKSUM_FIXTURE_DIR="$RUN_CHECKSUM_FIXTURE_DIR" \
     VERSION="" CHECKSUM="" ARTIFACT_URL="$RUN_ARTIFACT_URL" \
     HTTPS_PROXY="" HTTP_PROXY="" \
     "$BASH_BIN" "$INSTALLER" --no-gum "$@" > "$LAST_OUTPUT" 2>&1
@@ -139,6 +141,7 @@ run_installer() {
   RUN_SOURCE_CONFIG=""
   RUN_CARGO_TARGET_DIR=""
   RUN_CARGO_BUILD_TARGET=""
+  RUN_CHECKSUM_FIXTURE_DIR=""
 }
 
 FIXTURES="$TEST_TMP/fixtures"
@@ -259,6 +262,114 @@ for style in bare named; do
   assert_no_network
 done
 pass "offline bundles verify exactly one named archive against SHA256SUMS or its sidecar"
+
+ONLINE_BIN="$TEST_TMP/online-bin"
+mkdir -p "$ONLINE_BIN"
+cat > "$ONLINE_BIN/uname" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  -s) printf '%s\n' Linux ;;
+  -m) printf '%s\n' x86_64 ;;
+  *) exec /usr/bin/uname "$@" ;;
+esac
+EOF
+cat > "$ONLINE_BIN/curl" <<'EOF'
+#!/bin/sh
+output=""
+url=""
+head_only=0
+write_code=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) output="$2"; shift 2 ;;
+    -w) write_code=1; shift 2 ;;
+    -I) head_only=1; shift ;;
+    http://*|https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "${NETWORK_LOG:?}"
+if [ "$head_only" -eq 1 ]; then
+  [ "$write_code" -eq 0 ] || printf '200'
+  exit 0
+fi
+case "$url" in
+  */SHA256SUMS) file="${CHECKSUM_FIXTURE_DIR:?}/SHA256SUMS" ;;
+  */atp-v1.2.3-checksums.sha256) file="${CHECKSUM_FIXTURE_DIR:?}/dsr.sha256" ;;
+  *.tar.gz.sha256) file="${CHECKSUM_FIXTURE_DIR:?}/archive.sha256" ;;
+  *.tar.gz) file="${FALLBACK_ARCHIVE:?}" ;;
+  *) exit 22 ;;
+esac
+[ -f "$file" ] || exit 22
+if [ -n "$output" ]; then cp "$file" "$output"; else cat "$file"; fi
+EOF
+chmod 0755 "$ONLINE_BIN/uname" "$ONLINE_BIN/curl"
+online_asset="atp-x86_64-unknown-linux-musl.tar.gz"
+online_dest="$TEST_TMP/dest-online-checksums"
+
+for metadata in primary dsr sidecar; do
+  for style in text binary; do
+    online_fixture="$TEST_TMP/online-$metadata-$style"
+    mkdir -p "$online_fixture"
+    case "$metadata" in
+      primary) metadata_file="$online_fixture/SHA256SUMS" ;;
+      dsr) metadata_file="$online_fixture/dsr.sha256" ;;
+      sidecar) metadata_file="$online_fixture/archive.sha256" ;;
+    esac
+    marker=' '
+    [ "$style" = text ] || marker='*'
+    printf '%s %s%s\r\n' "$VALID_SUM" "$marker" "$online_asset" > "$metadata_file"
+    RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
+    RUN_FALLBACK_ARCHIVE="$FIXTURES/valid.tar.gz"
+    RUN_CHECKSUM_FIXTURE_DIR="$online_fixture"
+    run_installer "online-$metadata-$style" --version v1.2.3 --dest "$online_dest" --force --no-skill
+    expect_rc 0 "online $metadata $style checksum"
+    [ "$("$online_dest/atp" --version)" = "atp 1.2.3" ] || fail "online archive did not install"
+  done
+  pass "online $metadata checksums support exact text and binary-mode CRLF records"
+done
+
+online_before=$(sha256_file "$online_dest/atp")
+for metadata in primary dsr sidecar; do
+  for corruption in duplicate conflicting malformed wrong-name; do
+    online_fixture="$TEST_TMP/online-$metadata-$corruption"
+    mkdir -p "$online_fixture"
+    # Valid lower-priority metadata must never rescue a malformed file that
+    # was downloaded successfully from a higher-priority source.
+    printf '%s\n' "$VALID_SUM" > "$online_fixture/archive.sha256"
+    case "$metadata" in
+      primary)
+        printf '%s  %s\n' "$VALID_SUM" "$online_asset" > "$online_fixture/dsr.sha256"
+        metadata_file="$online_fixture/SHA256SUMS" ;;
+      dsr) metadata_file="$online_fixture/dsr.sha256" ;;
+      sidecar) metadata_file="$online_fixture/archive.sha256" ;;
+    esac
+    case "$corruption" in
+      duplicate) printf '%s  %s\n%s *%s\n' "$VALID_SUM" "$online_asset" "$VALID_SUM" "$online_asset" > "$metadata_file" ;;
+      conflicting) printf '%s  %s\n%064d  %s\n' "$VALID_SUM" "$online_asset" 0 "$online_asset" > "$metadata_file" ;;
+      malformed) printf '%s  %s\ninvalid  %s\n' "$VALID_SUM" "$online_asset" "$online_asset" > "$metadata_file" ;;
+      wrong-name) printf '%s  unrelated.tar.gz\n' "$VALID_SUM" > "$metadata_file" ;;
+    esac
+    RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
+    RUN_FALLBACK_ARCHIVE="$FIXTURES/valid.tar.gz"
+    RUN_CHECKSUM_FIXTURE_DIR="$online_fixture"
+    run_installer "online-$metadata-$corruption" --version v1.2.3 --dest "$online_dest" --force --no-skill
+    expect_rc 1 "online $metadata $corruption checksum"
+    assert_contains "Expected exactly one checksum" "$LAST_OUTPUT"
+    [ "$(sha256_file "$online_dest/atp")" = "$online_before" ] || fail "invalid online metadata replaced the installation"
+  done
+  pass "online $metadata rejects ambiguous, malformed, and incorrectly named checksums without fallback"
+done
+
+online_fixture="$TEST_TMP/online-bare-sidecar"
+mkdir -p "$online_fixture"
+printf '%s\r\n' "$VALID_SUM" > "$online_fixture/archive.sha256"
+RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
+RUN_FALLBACK_ARCHIVE="$FIXTURES/valid.tar.gz"
+RUN_CHECKSUM_FIXTURE_DIR="$online_fixture"
+run_installer online-bare-sidecar --version v1.2.3 --dest "$online_dest" --force --no-skill
+expect_rc 0 "online bare-hash sidecar"
+pass "online sidecar fallback retains bare SHA-256 support"
 
 run_installer same-version-wrong-checksum --offline "$bundle_tar" \
   --checksum 0000000000000000000000000000000000000000000000000000000000000000 \

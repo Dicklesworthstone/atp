@@ -635,10 +635,10 @@ is_commit_sha() {
 
 # Parse sha256sum's text ("  ") and binary (" *") records without splitting
 # the filename on spaces. A per-archive sidecar may also contain a bare hash.
-offline_checksum_from() {
+checksum_from_file() {
   local manifest="$1" kind="$2"
   if [ ! -f "$manifest" ]; then
-    err "Offline checksum file is not a regular file: $manifest" >&2
+    err "Checksum file is not a regular file: $manifest" >&2
     return 1
   fi
   if ! ATP_ARCHIVE_NAME="$TAR" awk -v kind="$kind" '
@@ -680,9 +680,9 @@ verify_checksum() {
     local sidecar="${OFFLINE_TARBALL}.sha256" manifest
     manifest="$(dirname "$OFFLINE_TARBALL")/SHA256SUMS"
     if [ -e "$sidecar" ] || [ -L "$sidecar" ]; then
-      expected=$(offline_checksum_from "$sidecar" sidecar) || return 1
+      expected=$(checksum_from_file "$sidecar" sidecar) || return 1
     elif [ -e "$manifest" ] || [ -L "$manifest" ]; then
-      expected=$(offline_checksum_from "$manifest" manifest) || return 1
+      expected=$(checksum_from_file "$manifest" manifest) || return 1
     fi
   fi
   if [ -z "$expected" ] && [ -n "$URL" ]; then
@@ -691,7 +691,9 @@ verify_checksum() {
       local sums_url="https://github.com/${OWNER}/${REPO}/releases/download/${VERSION}/SHA256SUMS"
       local sums_file="$TMP/SHA256SUMS"
       if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$sums_url" -o "$sums_file" 2>/dev/null; then
-        expected=$(awk -v t="$TAR" '$2 == t {print $1}' "$sums_file" | head -1)
+        # A successfully downloaded manifest is authoritative. Never hide a
+        # missing, duplicate, or malformed entry by trying another metadata file.
+        expected=$(checksum_from_file "$sums_file" manifest) || return 1
       fi
     fi
     # dsr-built releases publish {tool}-{version}-checksums.sha256 instead
@@ -699,14 +701,14 @@ verify_checksum() {
       local dsr_sums_url="https://github.com/${OWNER}/${REPO}/releases/download/${VERSION}/atp-${VERSION}-checksums.sha256"
       local dsr_sums_file="$TMP/dsr-checksums.sha256"
       if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$dsr_sums_url" -o "$dsr_sums_file" 2>/dev/null; then
-        expected=$(awk -v t="$TAR" '$2 == t {print $1}' "$dsr_sums_file" | head -1)
+        expected=$(checksum_from_file "$dsr_sums_file" manifest) || return 1
       fi
     fi
     # Fallback: per-asset .sha256 file
     if [ -z "$expected" ]; then
-      local asset_sum
-      if asset_sum=$(curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "${URL}.sha256" 2>/dev/null); then
-        expected=$(echo "$asset_sum" | awk '{print $1}' | head -1)
+      local asset_sum_file="$TMP/asset.sha256"
+      if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "${URL}.sha256" -o "$asset_sum_file" 2>/dev/null; then
+        expected=$(checksum_from_file "$asset_sum_file" sidecar) || return 1
       fi
     fi
   fi
