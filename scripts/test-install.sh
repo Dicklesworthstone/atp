@@ -87,10 +87,12 @@ chmod 0755 "$NO_NETWORK_BIN/curl"
 
 RUN_HOME=""
 RUN_PATH=""
+RUN_WORKDIR=""
 RUN_ARTIFACT_URL=""
 RUN_FALLBACK_ARCHIVE=""
 RUN_SOURCE_PIN=""
 RUN_SOURCE_CONFIG=""
+RUN_SOURCE_CARGO_STATUS=0
 RUN_CARGO_TARGET_DIR=""
 RUN_CARGO_BUILD_TARGET=""
 RUN_CHECKSUM_FIXTURE_DIR=""
@@ -105,6 +107,7 @@ run_installer() {
   local home="${RUN_HOME:-$TEST_TMP/home-$name}"
   local run_tmp="$TEST_TMP/tmp-$name"
   local run_path="${RUN_PATH:-$NO_NETWORK_BIN:$ORIGINAL_PATH}"
+  local run_workdir="${RUN_WORKDIR:-$PWD}"
   mkdir -p "$home" "$run_tmp"
   LAST_OUTPUT="$TEST_TMP/$name.out"
   LAST_NETWORK_LOG="$TEST_TMP/$name.network"
@@ -113,7 +116,7 @@ run_installer() {
   : > "$LAST_SOURCE_LOG"
 
   set +e
-  env \
+  (cd "$run_workdir" && env \
     HOME="$home" \
     CODEX_HOME="$home/.codex" \
     TMPDIR="$run_tmp" \
@@ -123,22 +126,25 @@ run_installer() {
     SOURCE_LOG="$LAST_SOURCE_LOG" \
     SOURCE_PIN="$RUN_SOURCE_PIN" \
     SOURCE_CONFIG="$RUN_SOURCE_CONFIG" \
+    SOURCE_CARGO_STATUS="$RUN_SOURCE_CARGO_STATUS" \
     SOURCE_TEST_ROOT="$TEST_TMP" \
     CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
     CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
     CHECKSUM_FIXTURE_DIR="$RUN_CHECKSUM_FIXTURE_DIR" \
     VERSION="" CHECKSUM="" ARTIFACT_URL="$RUN_ARTIFACT_URL" \
     HTTPS_PROXY="" HTTP_PROXY="" \
-    "$BASH_BIN" "$INSTALLER" --no-gum "$@" > "$LAST_OUTPUT" 2>&1
+    "$BASH_BIN" "$INSTALLER" --no-gum "$@") > "$LAST_OUTPUT" 2>&1
   LAST_RC=$?
   set -e
 
   RUN_HOME=""
   RUN_PATH=""
+  RUN_WORKDIR=""
   RUN_ARTIFACT_URL=""
   RUN_FALLBACK_ARCHIVE=""
   RUN_SOURCE_PIN=""
   RUN_SOURCE_CONFIG=""
+  RUN_SOURCE_CARGO_STATUS=0
   RUN_CARGO_TARGET_DIR=""
   RUN_CARGO_BUILD_TARGET=""
   RUN_CHECKSUM_FIXTURE_DIR=""
@@ -659,6 +665,44 @@ fi
 assert_no_network
 pass "atomic rename failure preserves the existing binary"
 
+RACE_MV_BIN="$TEST_TMP/race-mv-bin"
+mkdir -p "$RACE_MV_BIN"
+cat > "$RACE_MV_BIN/mv" <<'EOF'
+#!/bin/sh
+# Replace the destination immediately before the real rename, after the
+# installer's final check. Keep the old binary and unrelated directory data.
+destination="$3"
+case "$destination" in
+  "${SOURCE_TEST_ROOT:?}"/*/atp) : ;;
+  *) exit 95 ;;
+esac
+/bin/mv "$destination" "$destination.before-race" || exit 96
+mkdir "$destination" || exit 97
+printf '%s\n' 'preserve this directory' > "$destination/sentinel"
+exec /bin/mv "$@"
+EOF
+chmod 0755 "$RACE_MV_BIN/mv"
+dest="$TEST_TMP/dest-directory-race"
+mkdir -p "$dest"
+make_binary "$dest/atp" "0.9.0" 0
+before=$(sha256_file "$dest/atp")
+RUN_PATH="$RACE_MV_BIN:$NO_NETWORK_BIN:$ORIGINAL_PATH"
+run_installer directory-race --offline "$FIXTURES/valid.tar.gz" --checksum "$VALID_SUM" \
+  --version v1.2.3 --dest "$dest" --verify --no-skill --force
+expect_rc 1 "directory created during atomic rename"
+assert_contains "Install target became a directory during replacement" "$LAST_OUTPUT"
+[ -d "$dest/atp" ] || fail "concurrent directory was removed"
+[ "$(cat "$dest/atp/sentinel")" = 'preserve this directory' ] || fail "concurrent directory data was changed"
+[ "$(sha256_file "$dest/atp.before-race")" = "$before" ] || fail "old binary changed during the rename race"
+if compgen -G "$dest/atp/.atp.install.*" >/dev/null || compgen -G "$dest/.atp.install.*" >/dev/null; then
+  fail "directory race leaked the staged executable"
+fi
+if grep -F 'atp installed' "$LAST_OUTPUT" >/dev/null; then
+  fail "directory race reported a successful installation"
+fi
+assert_no_network
+pass "concurrent directory replacement fails and cleans only the staged executable"
+
 profile_home="$TEST_TMP/profile-home"
 dest="$TEST_TMP/bin with space and 'quote' \$literal"
 mkdir -p "$profile_home" "$dest"
@@ -692,6 +736,25 @@ expect_rc 0 "same-version integration repeat"
 [ "$(grep -Fxc -- "$path_line" "$profile_home/.zshrc")" -eq 1 ] || fail "zsh PATH line is not idempotent"
 assert_no_network
 pass "same-version path still verifies and adds one exact shell-quoted PATH line"
+
+relative_origin="$TEST_TMP/relative-origin"
+profile_home="$TEST_TMP/relative-profile-home"
+mkdir -p "$relative_origin" "$profile_home"
+cp "$FIXTURES/valid.tar.gz" "$relative_origin/archive.tar.gz"
+: > "$profile_home/.bashrc"
+RUN_HOME="$profile_home"
+RUN_WORKDIR="$relative_origin"
+run_installer relative-destination --offline archive.tar.gz --checksum "$VALID_SUM" \
+  --version v1.2.3 --dest 'bin with spaces' --verify --easy-mode --no-skill --force
+expect_rc 0 "relative destination and offline archive"
+dest="$relative_origin/bin with spaces"
+assert_contains "Binary:    $dest/atp" "$LAST_OUTPUT"
+HOME="$profile_home" PATH=/usr/bin:/bin "$BASH_BIN" --noprofile --norc -c \
+  'cd "$1"; . "$2"; test "$(command -v atp)" = "$3/atp" && test "$(atp --version)" = "atp 1.2.3"' \
+  _ "$TEST_TMP" "$profile_home/.bashrc" "$dest" || \
+  fail "relative destination cannot be used from a different working directory"
+assert_no_network
+pass "relative install destinations and offline paths survive a fresh shell in another directory"
 
 RUN_PATH="$NO_NETWORK_BIN:/usr/local/bin:/usr/bin:/bin"
 RUN_ARTIFACT_URL="https://invalid.test/atp.tar.gz"
@@ -842,6 +905,7 @@ case "$PWD" in
   *) exit 93 ;;
 esac
 printf 'cargo %s\n' "$*" >> "${SOURCE_LOG:?}"
+[ "${SOURCE_CARGO_STATUS:-0}" -eq 0 ] || exit "$SOURCE_CARGO_STATUS"
 config_target=""
 config_target_dir=""
 if [ -f .cargo/config.toml ]; then
@@ -909,6 +973,47 @@ assert_contains "--target x86_64-unknown-linux-gnu" "$LAST_SOURCE_LOG"
 [ ! -e "$TEST_TMP/redirected-config-artifacts" ] || fail "source config redirected build output"
 assert_no_network
 pass "unversioned checkout install uses its local pin and overrides Cargo configuration"
+
+for source_mode in explicit fallback; do
+  dest="$TEST_TMP/dest-source-$source_mode-failure"
+  mkdir -p "$dest"
+  make_binary "$dest/atp" "0.1.0" 0
+  before=$(sha256_file "$dest/atp")
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+  RUN_SOURCE_CARGO_STATUS=17
+  source_args=(--from-source)
+  if [ "$source_mode" = fallback ]; then
+    RUN_ARTIFACT_URL="https://invalid.test/atp.tar.gz"
+    source_args=()
+  fi
+  run_installer "source-$source_mode-failure" ${source_args[@]+"${source_args[@]}"} \
+    --version v1.2.3 --dest "$dest" --verify --no-skill --force
+  expect_rc 17 "$source_mode compilation failure"
+  [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "$source_mode compilation failure replaced the existing binary"
+  assert_contains "cargo build" "$LAST_SOURCE_LOG"
+  if [ "$source_mode" = fallback ]; then
+    assert_contains "falling back to build-from-source" "$LAST_OUTPUT"
+  fi
+  if compgen -G "$dest/.atp.install.*" >/dev/null; then
+    fail "$source_mode compilation failure left an install staging file"
+  fi
+  pass "$source_mode source compilation failure preserves the existing executable"
+done
+
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+RUN_ARTIFACT_URL="https://invalid.test/atp.tar.gz"
+dest="$TEST_TMP/dest-source-fallback-success"
+mkdir -p "$dest"
+make_binary "$dest/atp" "0.1.0" 0
+run_installer source-fallback-success --version v1.2.3 --dest "$dest" --verify --no-skill --force
+expect_rc 0 "successful source fallback"
+[ "$("$dest/atp" --version)" = "atp 1.2.3" ] || fail "source fallback did not install the built executable"
+assert_contains "falling back to build-from-source" "$LAST_OUTPUT"
+assert_contains "Self-test passed" "$LAST_OUTPUT"
+assert_contains "fetch -q --depth 1 origin $SOURCE_RELEASE_PIN" "$LAST_SOURCE_LOG"
+pass "download failure can install and verify a successfully built pinned source fallback"
 
 for pin_failure in missing malformed; do
   RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"

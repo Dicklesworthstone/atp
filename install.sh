@@ -343,6 +343,13 @@ if [ -z "${HOME:-}" ] && { [ "$EASY" -eq 1 ] || [ "$FROM_SOURCE" -eq 1 ]; }; the
   err "HOME is required by --easy-mode and --from-source"
   exit 2
 fi
+# Keep relative destinations tied to the directory where the installer was
+# invoked, including the PATH entry persisted for future shells. Do not change
+# cwd: relative offline archive paths must keep the same meaning as well.
+case "$DEST" in
+  /*) : ;;
+  *) DEST="$PWD/$DEST" ;;
+esac
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Proxy support — passed to every curl call. NOTE: expanded everywhere with the
@@ -930,8 +937,17 @@ atomic_install() {
     err "Install target became a directory before replacement: $final_binary"
     return 1
   fi
+  local staged_name="${STAGED_INSTALL##*/}"
   if ! mv -f "$STAGED_INSTALL" "$final_binary"; then
     err "Could not atomically replace $final_binary"
+    return 1
+  fi
+  # POSIX mv succeeds by placing its source inside an existing directory. A
+  # concurrent process can create that directory after the check above; do
+  # not leave our staged executable there or report a successful installation.
+  if [ -d "$final_binary" ]; then
+    STAGED_INSTALL="$final_binary/$staged_name"
+    err "Install target became a directory during replacement: $final_binary"
     return 1
   fi
   STAGED_INSTALL=""
