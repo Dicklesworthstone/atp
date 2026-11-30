@@ -16,8 +16,8 @@
 #
 # Requires: git, rustup (the asupersync tree pins its own nightly toolchain via
 # rust-toolchain.toml, which rustup installs automatically on first build).
-# The x86_64-musl and both aarch64 Linux targets additionally require `cross`
-# (override its executable with ATP_CROSS_DRIVER when testing or provisioning).
+# Cross-compiling to x86_64-musl or either aarch64 Linux target also requires
+# `cross` (override its executable with ATP_CROSS_DRIVER). Native builds use cargo.
 #
 set -euo pipefail
 
@@ -103,11 +103,15 @@ if [ -z "$HOST_TARGET" ]; then
 fi
 BUILT_TARGET="${TARGET:-$HOST_TARGET}"
 BUILD_DRIVER="cargo"
-case "$BUILT_TARGET" in
-  x86_64-unknown-linux-musl|aarch64-unknown-linux-gnu|aarch64-unknown-linux-musl)
-    BUILD_DRIVER="${ATP_CROSS_DRIVER:-cross}"
-    ;;
-esac
+# ARM and musl are native targets on their own hosts. Do not require cross's
+# container toolchain there merely because our x86_64 GNU release host needs it.
+if [ "$BUILT_TARGET" != "$HOST_TARGET" ]; then
+  case "$BUILT_TARGET" in
+    x86_64-unknown-linux-musl|aarch64-unknown-linux-gnu|aarch64-unknown-linux-musl)
+      BUILD_DRIVER="${ATP_CROSS_DRIVER:-cross}"
+      ;;
+  esac
+fi
 BIN_NAME="atp"
 if [[ "$BUILT_TARGET" == *-windows-* ]]; then
   BIN_NAME="atp.exe"

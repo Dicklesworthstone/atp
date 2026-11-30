@@ -344,6 +344,42 @@ assert_not_contains "runtime smoke test skipped" "$LAST_OUTPUT"
 assert_no_stage_files "$out_dir"
 pass "explicit host target stays on cargo and runs native smoke"
 
+for native_target in \
+  aarch64-unknown-linux-gnu \
+  aarch64-unknown-linux-musl \
+  x86_64-unknown-linux-musl
+do
+  for target_mode in default explicit; do
+    out_dir="$TEST_TMP/out-native-$native_target-$target_mode"
+    mkdir -p "$out_dir"
+    make_existing_binary "$out_dir/atp" "0.1.0"
+    native_marker="$TEST_TMP/native-$native_target-$target_mode-executed"
+    RUN_HOST_TARGET="$native_target"
+    RUN_CROSS_DRIVER="missing-atp-cross-driver"
+    RUN_EXEC_MARKER="$native_marker"
+    RUN_VERSION_TEXT="atp 9.9.8"
+    if [ "$target_mode" = explicit ]; then
+      run_build "native-$native_target-$target_mode" --out "$out_dir" --target "$native_target"
+    else
+      run_build "native-$native_target-$target_mode" --out "$out_dir"
+    fi
+    expect_rc 0 "$native_target $target_mode host build without cross"
+    [ -f "$native_marker" ] || fail "$native_target $target_mode build skipped native smoke"
+    [ "$("$out_dir/atp" --version)" = "atp 9.9.8" ] || fail "$native_target native binary was not installed"
+    [ "$(cat "$LAST_LOG_DIR/built-target")" = "$native_target" ] || fail "native target was overridden"
+    assert_contains "--target $native_target" "$LAST_LOG_DIR/cargo.log"
+    assert_empty_or_missing "$LAST_LOG_DIR/cross.log"
+    assert_not_contains "runtime smoke test skipped" "$LAST_OUTPUT"
+    if [ "$target_mode" = explicit ]; then
+      assert_contains "target add $native_target" "$LAST_LOG_DIR/rustup.log"
+    else
+      assert_empty_or_missing "$LAST_LOG_DIR/rustup.log"
+    fi
+    assert_no_stage_files "$out_dir"
+    pass "$native_target $target_mode host build uses cargo without requiring cross"
+  done
+done
+
 out_dir="$TEST_TMP/out-directory-target"
 mkdir -p "$out_dir/atp"
 printf '%s\n' keep > "$out_dir/atp/sentinel"
