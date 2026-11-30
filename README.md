@@ -519,11 +519,18 @@ asupersync runtime).
 ### Pinned source and prebuilt release versions
 
 The current `UPSTREAM_REV` selects the **0.7.0 source line**, including newer
-receiver hardening and an RQ repair-path change that skips staging-file reads
-when no new source symbols need to enter the decoder. The published ATP
-prebuilt release is still **v0.3.8**. Updating the source pin does not publish
-new binaries; the newly pinned snapshot still needs its RCH compilation and
-transfer checks before a standalone ATP release.
+receiver hardening, RQ repair retries that skip redundant staging-file reads,
+and native QUIC failure receipts for staging, source-stream, and fountain-data
+intake errors, with repair sprays stopping promptly on receiver refusal.
+QUIC send startup also avoids allocating a per-symbol fan-out schedule solely
+for diagnostics, while retaining the existing validation and trace counts.
+The same upstream snapshot includes supervised `atpd` transfer listeners and
+compact shared journals with crash recovery in `atpd-live`; these are separate
+upstream daemon binaries, while this repository builds and distributes `atp`.
+
+The published ATP prebuilt release is still **v0.3.8**. Updating the source pin
+does not publish new binaries; the newly pinned snapshot still needs its RCH
+compilation and transfer checks before a standalone ATP release.
 
 The command reference and limitations below describe the v0.3.8 prebuilt
 release. Source builds have several deliberate behavior changes:
