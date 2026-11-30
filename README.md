@@ -524,6 +524,9 @@ and native QUIC failure receipts for staging, source-stream, and fountain-data
 intake errors, with repair sprays stopping promptly on receiver refusal.
 QUIC send startup also avoids allocating a per-symbol fan-out schedule solely
 for diagnostics, while retaining the existing validation and trace counts.
+Post-handshake native QUIC packets from foreign UDP addresses are dropped before
+AEAD integrity accounting: live connection migration is **not yet supported**, so
+an established transfer stays bound to its handshake peer address.
 The same upstream snapshot includes supervised `atpd` transfer listeners and
 compact shared journals with crash recovery in `atpd-live`; these are separate
 upstream daemon binaries, while this repository builds and distributes `atp`.
