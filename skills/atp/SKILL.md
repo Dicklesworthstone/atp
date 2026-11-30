@@ -88,7 +88,9 @@ Pin a version with `bash -s -- --version vX.Y.Z` / `-Version vX.Y.Z`;
 present the list and let the user choose all or some (never assume), then
 `scripts/fleet-install.sh <picks…>` (or `--all`). BatchMode ssh (no
 password hangs), idempotent, per-host `HOST/STATUS/version` verdicts,
-Windows remotes reported for manual install.ps1. To roll out one release
+with automatic installation on Linux, macOS, and native Windows x64 remotes.
+Windows hosts use `install.ps1` through Windows PowerShell; the local machine
+needs `iconv` and `base64` to encode that command. To roll out one release
 across selected hosts, use `scripts/fleet-install.sh --version v0.3.8 host1 host2`.
 Each host downloads the tagged installer completely, runs its verification, and
 checks the version at the installed path before reporting success. A fresh peer machine

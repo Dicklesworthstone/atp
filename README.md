@@ -439,6 +439,28 @@ bash install.sh --offline "$ARCHIVE"
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.sh | bash -s -- --skill
 ```
 
+### Install across SSH hosts
+
+From this checkout, use the fleet installer to update selected Linux, macOS,
+and native Windows x64 hosts. SSH must already work without an interactive
+password prompt. Windows remotes use Windows PowerShell 5.1+; the local machine
+needs Bash, `iconv`, and `base64`.
+
+```bash
+# List concrete aliases from ~/.ssh/config, then choose the hosts to update
+skills/atp/scripts/fleet-install.sh --list
+skills/atp/scripts/fleet-install.sh --version v0.3.8 linux-box mac-box windows-box
+
+# Install the latest release on selected hosts
+skills/atp/scripts/fleet-install.sh linux-box windows-box
+```
+
+Each host downloads its complete platform installer, verifies the installation,
+and checks the installed executable's version before reporting `OK`. Output is
+one tab-separated `HOST`, `STATUS`, and detail row per host. A failed or
+unreachable host makes the overall command exit nonzero after processing the
+remaining hosts. Unsupported operating systems are reported as `SKIPPED`.
+
 ### Verify an installation with a real transfer
 
 From a checkout of this repository, run the following command against the

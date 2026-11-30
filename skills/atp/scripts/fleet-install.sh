@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install or update ATP on selected SSH hosts. Output is HOST<TAB>STATUS<TAB>DETAIL.
-set -u
+set -uo pipefail
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 usage() {
@@ -45,11 +45,71 @@ for h in "${HOSTS[@]}"; do
   [[ -n "$h" && "$h" != -* && "$h" != *[[:space:]]* ]] || usage
 done
 
+install_windows() {
+  local host=$1 tag=$2 encoded
+  command -v iconv >/dev/null && command -v base64 >/dev/null || {
+    echo 'Windows fleet installs require iconv and base64 on the local machine' >&2
+    return 1
+  }
+  # The tag is validated above. Everything else is literal PowerShell source;
+  # UTF-16LE/Base64 survives either cmd.exe or PowerShell as the SSH shell.
+  encoded=$({
+    printf "\$tag = '%s'\n" "$tag"
+    cat <<'REMOTE_PS'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version Latest
+$installer = ''
+try {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $atpProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ([string]::IsNullOrWhiteSpace($atpProfile)) { $atpProfile = $env:USERPROFILE }
+    if ([string]::IsNullOrWhiteSpace($atpProfile)) { throw 'Cannot resolve the remote user profile' }
+    $destination = Join-Path $atpProfile '.local\bin'
+    $ref = if ($tag -eq 'latest') { 'main' } else { $tag }
+    $arguments = @{ Dest = $destination; Quiet = $true; Verify = $true }
+    if ($tag -ne 'latest') { $arguments.Version = $tag }
+    $installer = [IO.Path]::GetTempFileName()
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop `
+        -Uri "https://raw.githubusercontent.com/Dicklesworthstone/atp/$ref/install.ps1" `
+        -OutFile $installer | Out-Null
+    $content = [IO.File]::ReadAllText($installer)
+    if ([string]::IsNullOrWhiteSpace($content)) { throw 'Downloaded installer is empty' }
+    $global:LASTEXITCODE = 0
+    & ([scriptblock]::Create($content)) @arguments
+    if ($LASTEXITCODE -ne 0) { throw "Installer failed with exit $LASTEXITCODE" }
+    $binary = Join-Path $destination 'atp.exe'
+    $versionOutput = @(& $binary --version 2>&1)
+    $versionExit = $LASTEXITCODE
+    $actual = (($versionOutput | ForEach-Object { [string]$_ }) -join "`n").Trim()
+    if ($versionExit -ne 0 -or $actual -cnotmatch '^atp [0-9]+\.[0-9]+\.[0-9]+$') {
+        throw 'Invalid installed ATP version'
+    }
+    if ($tag -ne 'latest' -and $actual -cne "atp $($tag.Substring(1))") {
+        throw "Requested $tag but installed $actual"
+    }
+    [Console]::Out.WriteLine($actual)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+} finally {
+    if ($installer -ne '' -and [IO.File]::Exists($installer)) { [IO.File]::Delete($installer) }
+}
+REMOTE_PS
+  } | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n') || return 1
+  ssh -n "${SSH_OPTS[@]}" -- "$host" \
+    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+}
+
 FAILED=0
 for h in "${HOSTS[@]}"; do
+  platform=unix
   if os=$(ssh -n "${SSH_OPTS[@]}" -- "$h" 'uname -s' 2>/dev/null); then
+    os=${os//$'\r'/}
     case "$os" in
       Linux|Darwin) ;;
+      MINGW*|MSYS*|CYGWIN*) platform=windows ;;
       *) printf '%s\tSKIPPED\tunsupported remote OS (%s)\n' "$h" "$os"; continue ;;
     esac
   else
@@ -57,12 +117,21 @@ for h in "${HOSTS[@]}"; do
     if [ "$status" -eq 255 ]; then
       printf '%s\tUNREACHABLE\tssh BatchMode connect failed\n' "$h"
     elif os=$(ssh -n "${SSH_OPTS[@]}" -- "$h" 'cmd.exe /c ver' 2>/dev/null) && [[ $os == *Windows* ]]; then
-      printf '%s\tSKIPPED\tWindows remote (use install.ps1)\n' "$h"
-      continue
+      platform=windows
     else
       printf '%s\tFAILED\tcannot identify remote OS\n' "$h"
     fi
-    FAILED=1
+    if [[ $platform != windows ]]; then FAILED=1; continue; fi
+  fi
+
+  if [[ $platform == windows ]]; then
+    if out=$(install_windows "$h" "${version:-latest}" 2>&1); then
+      printf '%s\tOK\t%s\n' "$h" "$(printf '%s\n' "$out" | tr -d '\r' | tail -1)"
+    else
+      detail=$(printf '%s\n' "$out" | tr -d '\r' | tail -1)
+      printf '%s\tFAILED\t%s\n' "$h" "${detail:-remote installation failed}"
+      FAILED=1
+    fi
     continue
   fi
 
