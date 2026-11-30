@@ -516,6 +516,29 @@ scripts/build-atp.sh --pinned          # → dist/atp
 encrypted QUIC tier requires. Expect a substantial compile (it builds the full
 asupersync runtime).
 
+### Pinned source and prebuilt release versions
+
+The current `UPSTREAM_REV` selects the **0.7.0 source line**, including newer
+receiver hardening and an RQ repair-path change that skips staging-file reads
+when no new source symbols need to enter the decoder. The published ATP
+prebuilt release is still **v0.3.8**. Updating the source pin does not publish
+new binaries; the newly pinned snapshot still needs its RCH compilation and
+transfer checks before a standalone ATP release.
+
+The command reference and limitations below describe the v0.3.8 prebuilt
+release. Source builds have several deliberate behavior changes:
+
+| Operation | Current pinned source |
+|-----------|-----------------------|
+| Plain TCP outside loopback | Requires `--allow-plaintext` on the sender and receiver, including a receiver bound to `0.0.0.0` |
+| `--transport auto` | Keeps encrypted QUIC unless `--allow-plaintext-fallback` explicitly permits a downgrade; `--no-delta` alone does not permit it |
+| RQ authentication key input | Supports `--rq-auth-key-stdin`, keeping the key out of command arguments |
+| RQ delta negotiation | Uses authenticated framed control; the legacy plaintext delta sidecar opt-in is rejected |
+
+Use matching source versions on both peers and inspect `atp send --help` and
+`atp recv --help` from the built binary when choosing flags. The loopback
+verification command above checks all three transport tiers after a build.
+
 ---
 
 ## Command Reference
