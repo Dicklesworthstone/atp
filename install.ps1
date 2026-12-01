@@ -22,6 +22,8 @@ param(
     [string]$Offline = "",
     [string]$Checksum = "",
     [switch]$FromSource,
+    [ValidateScript({ $_.Length -eq 40 -and $_ -cmatch '^[0-9a-f]{40}$' })]
+    [string]$SourceRevision = "",
     [switch]$WithZstd,
     [switch]$EasyMode,
     [switch]$Verify,
@@ -72,7 +74,7 @@ atp installer for native Windows x64
 Usage:
   install.ps1 [-Version vX.Y.Z] [-Dest DIR] [-EasyMode] [-Verify] [-Force]
   install.ps1 -Offline ZIP [-Checksum SHA256] [-Version vX.Y.Z] [-Dest DIR]
-  install.ps1 -FromSource [-WithZstd] [-Version vX.Y.Z] [-Dest DIR]
+  install.ps1 -FromSource [-SourceRevision SHA] [-WithZstd] [-Version vX.Y.Z] [-Dest DIR]
 
 Options:
   -Version TAG     Install a stable release tag (default: latest release)
@@ -81,6 +83,9 @@ Options:
   -Checksum HEX    Expected archive SHA-256 (required unless a sibling checksum exists)
   -FromSource      Build the upstream commit pinned by this checkout or main.
                    With -Version, use that release's UPSTREAM_REV.
+  -SourceRevision SHA
+                   Build one exact lowercase 40-hex upstream commit.
+                   Implies -FromSource; -Version checks the built version.
   -WithZstd        Build from source with negotiated Zstandard compression
   -EasyMode        Add the destination to the persistent User PATH
   -Verify          Run an additional post-install version and rq-keygen self-test
@@ -229,7 +234,14 @@ function Get-AtpRemoteText {
 }
 
 function Get-AtpSourceRevision {
-    param([string]$VersionTag = "")
+    param([string]$VersionTag = "", [string]$SourceRevision = "")
+
+    if ($SourceRevision) {
+        if ($SourceRevision.Length -ne 40 -or $SourceRevision -cnotmatch '^[0-9a-f]{40}$') {
+            throw "SourceRevision must be one lowercase 40-hex commit SHA"
+        }
+        return $SourceRevision
+    }
 
     $pinPath = ""
     if (-not $VersionTag -and $script:AtpInstallerDirectory) {
@@ -263,6 +275,23 @@ function Build-AtpFromSource {
     $target = "x86_64-pc-windows-msvc"
     $targetDir = Join-Path $WorkDir "target"
     $features = if ($WithZstd) { "atp-cli,zstd" } else { "atp-cli" }
+    $buildCargoHome = $env:ATP_BUILD_CARGO_HOME
+    if ([string]::IsNullOrWhiteSpace($buildCargoHome)) {
+        $cacheRoot = $env:LOCALAPPDATA
+        if ([string]::IsNullOrWhiteSpace($cacheRoot)) {
+            $cacheRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+        }
+        if ([string]::IsNullOrWhiteSpace($cacheRoot)) {
+            throw "Cannot resolve the source-build cache; set ATP_BUILD_CARGO_HOME"
+        }
+        $buildCargoHome = Join-Path $cacheRoot "atp-build-cargo-home"
+    }
+    if (-not [IO.Path]::IsPathRooted($buildCargoHome)) {
+        $buildCargoHome = Join-Path (Get-Location).Path $buildCargoHome
+    }
+    $buildCargoHome = [IO.Path]::GetFullPath($buildCargoHome)
+    $hadCargoHome = Test-Path Env:CARGO_HOME
+    $previousCargoHome = [Environment]::GetEnvironmentVariable("CARGO_HOME", "Process")
     New-Item -ItemType Directory -Path $source | Out-Null
     Push-Location -LiteralPath $source
     try {
@@ -274,6 +303,12 @@ function Build-AtpFromSource {
         $head = Invoke-AtpBuildCommand git @("rev-parse", "HEAD")
         if (($head -join "`n").Trim() -cne $Revision) { throw "Checked-out source does not match UPSTREAM_REV" }
 
+        # Reuse registry downloads without inheriting user Cargo patches or
+        # source replacements. Restore the caller's environment on every exit.
+        [IO.Directory]::CreateDirectory($buildCargoHome) | Out-Null
+        $env:CARGO_HOME = $buildCargoHome
+        Write-AtpInfo "Build Cargo home: $buildCargoHome"
+
         # Run rustup and Cargo inside the pinned tree so its toolchain file is
         # honored. The explicit target and scratch directory select this build's
         # executable even when the user has set Cargo target/output defaults.
@@ -282,6 +317,11 @@ function Build-AtpFromSource {
         Invoke-AtpBuildCommand cargo @("build", "--release", "--locked", "--bin", "atp",
             "--features", $features, "--target", $target, "--target-dir", $targetDir) | Out-Host
     } finally {
+        if ($hadCargoHome) {
+            [Environment]::SetEnvironmentVariable("CARGO_HOME", $previousCargoHome, "Process")
+        } else {
+            Remove-Item Env:CARGO_HOME -ErrorAction SilentlyContinue
+        }
         Pop-Location
     }
     return Join-Path $targetDir "$target/release/atp.exe"
@@ -640,7 +680,7 @@ function Invoke-AtpInstaller {
     if (-not (Test-AtpWindows)) { throw "install.ps1 is for native Windows; use install.sh on Linux, macOS, or WSL" }
     $targetTriple = Get-AtpWindowsTarget
     if ($targetTriple -cne "x86_64-pc-windows-msvc") { throw "Unsupported release target: $targetTriple" }
-    $sourceMode = $FromSource -or $WithZstd
+    $sourceMode = $FromSource -or $WithZstd -or (-not [string]::IsNullOrWhiteSpace($SourceRevision))
     $offlineMode = -not [string]::IsNullOrWhiteSpace($Offline)
     $hasChecksum = -not [string]::IsNullOrWhiteSpace($Checksum)
     if ($sourceMode -and ($offlineMode -or $hasChecksum)) {
@@ -706,7 +746,7 @@ function Invoke-AtpInstaller {
         $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("atp-install-{0}" -f [Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $tempRoot | Out-Null
         if ($sourceMode) {
-            $revision = Get-AtpSourceRevision -VersionTag $versionTag
+            $revision = Get-AtpSourceRevision -VersionTag $versionTag -SourceRevision $SourceRevision
             $binaryPath = Build-AtpFromSource -WorkDir $tempRoot -Revision $revision -WithZstd:$WithZstd
         } else {
             $archivePath = Join-Path $tempRoot $script:AtpAsset

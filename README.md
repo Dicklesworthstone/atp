@@ -591,6 +591,26 @@ from a downloaded script block, it reads the pin from ATP's `main`.
 Source installs rebuild on every invocation and verify the staged executable
 before replacing an existing installation.
 
+To select an exact upstream commit independently of the release lookup, use
+`--source-rev SHA` on Unix or `-SourceRevision SHA` on Windows. Both imply a
+source build and require a lowercase, 40-character commit ID. They combine
+with the Zstandard option; an optional version still checks the executable's
+reported version before replacement:
+
+```bash
+bash install.sh --source-rev "$(cat UPSTREAM_REV)" --with-zstd --verify
+```
+
+```powershell
+.\install.ps1 -SourceRevision (Get-Content .\UPSTREAM_REV -Raw).Trim() -WithZstd -Verify
+```
+
+Source builds use a separate Cargo home by default, keeping the user's usual
+Cargo configuration out of the dependency graph. The cache persists between
+builds; set `ATP_BUILD_CARGO_HOME` to choose its location. The installers check
+the fetched Git commit before compilation, and an explicit source install
+rebuilds even when the installed executable has the same version string.
+
 The default build includes TLS for QUIC. To enable negotiated Zstandard
 compression on the current source pin, build both endpoints with the codec:
 

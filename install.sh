@@ -16,6 +16,7 @@
 #   --verify           Run a post-install self-test
 #   --from-source      Build from the pinned asupersync source instead of
 #                      downloading a prebuilt binary (slow: full Rust build)
+#   --source-rev SHA   Build one exact upstream commit (implies --from-source)
 #   --with-zstd        Build from source with negotiated zstd transfer compression
 #   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
 #   --checksum SHA256  Expected archive SHA-256 (required for offline/custom
@@ -45,6 +46,7 @@ QUIET=0
 VERIFY=0
 FROM_SOURCE=0
 FROM_SOURCE_EXPLICIT=0
+SOURCE_REVISION=""
 BUILD_FEATURES=atp-cli
 SYSTEM=0
 NO_GUM=0
@@ -162,6 +164,8 @@ Options:
   --easy-mode        Auto-update PATH in shell rc files
   --verify           Run a post-install self-test
   --from-source      Build from pinned asupersync source (slow: full Rust build)
+  --source-rev SHA   Build an exact lowercase 40-hex upstream commit
+                     (implies --from-source; --version checks the built version)
   --with-zstd        Build from source with negotiated zstd transfer compression
   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
   --checksum SHA256  Expected archive SHA-256 (offline/custom artifacts)
@@ -316,6 +320,9 @@ while [ $# -gt 0 ]; do
     --easy-mode) EASY=1; shift ;;
     --verify) VERIFY=1; shift ;;
     --from-source) FROM_SOURCE=1; FROM_SOURCE_EXPLICIT=1; shift ;;
+    --source-rev)
+      require_option_value "$1" $# "${2:-}"
+      SOURCE_REVISION="$2"; FROM_SOURCE=1; FROM_SOURCE_EXPLICIT=1; shift 2 ;;
     --with-zstd) BUILD_FEATURES=atp-cli,zstd; shift ;;
     --offline) require_option_value "$1" $# "${2:-}"; OFFLINE_TARBALL="$2"; shift 2 ;;
     --checksum) require_option_value "$1" $# "${2:-}"; CHECKSUM="$2"; shift 2 ;;
@@ -334,6 +341,17 @@ done
 if [ "$UNINSTALL_SKILL" -eq 1 ]; then
   uninstall_skill_copies
   exit 0
+fi
+
+if [ -n "$SOURCE_REVISION" ]; then
+  if [[ ! "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+    err "--source-rev requires one lowercase 40-hex commit SHA"
+    exit 2
+  fi
+  if [ -n "$OFFLINE_TARBALL" ] || [ -n "$ARTIFACT_URL" ] || [ -n "$CHECKSUM" ]; then
+    err "--source-rev cannot be combined with --offline, ARTIFACT_URL, or an archive --checksum"
+    exit 2
+  fi
 fi
 
 if [ "$BUILD_FEATURES" = atp-cli,zstd ]; then
@@ -1026,7 +1044,10 @@ configure_path() {
 # ─────────────────────────────────────────────────────────────────────────────
 
 resolve_upstream_rev() {
-  UPSTREAM_REV=""
+  UPSTREAM_REV="$SOURCE_REVISION"
+  # Fleet installs resolve the pin once on the controller. A supplied revision
+  # remains authoritative even when --version validates the resulting binary.
+  if [ -n "$UPSTREAM_REV" ]; then return 0; fi
   # A concrete release version must use that release's pin, even when this
   # installer is run from a different checkout. Unversioned checkout installs
   # keep using their adjacent pin; piped installs resolve main's pin.
@@ -1092,6 +1113,22 @@ build_from_source() {
     git -C "$src" fetch -q --depth 1 origin "$UPSTREAM_REV"
   git -C "$src" checkout -q FETCH_HEAD
 
+  local actual_rev
+  actual_rev=$(git -C "$src" rev-parse HEAD)
+  if [ "$actual_rev" != "$UPSTREAM_REV" ]; then
+    err "Upstream checkout mismatch: expected $UPSTREAM_REV, got $actual_rev"
+    exit 1
+  fi
+
+  # Match the pinned build helper: ambient Cargo config can replace locked
+  # dependencies through [patch]. Keep a reusable cache without that config.
+  local build_cargo_home
+  build_cargo_home="${ATP_BUILD_CARGO_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/atp-build-cargo-home}"
+  mkdir -p "$build_cargo_home"
+  CARGO_HOME=$(cd "$build_cargo_home" && pwd -P)
+  export CARGO_HOME
+  info "Build Cargo home: $CARGO_HOME"
+
   local host_target
   host_target=$(cd "$src" && rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
   if [ -z "$host_target" ]; then
@@ -1145,7 +1182,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/atp-install.XXXXXX")
 # Same-version installs skip acquisition, but still honor --verify and
 # --easy-mode below. A version string cannot identify optional compiled codecs.
 SKIP_INSTALL=0
-if [ "$FORCE_INSTALL" -eq 0 ] && [ "$BUILD_FEATURES" = atp-cli ] &&
+if [ "$FORCE_INSTALL" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ] && [ "$BUILD_FEATURES" = atp-cli ] &&
    [ -n "$VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
   installed_ver=""
   case "$INSTALLED_VERSION" in

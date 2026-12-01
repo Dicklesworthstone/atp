@@ -91,8 +91,12 @@ RUN_WORKDIR=""
 RUN_ARTIFACT_URL=""
 RUN_FALLBACK_ARCHIVE=""
 RUN_SOURCE_PIN=""
+RUN_SOURCE_HEAD=""
 RUN_SOURCE_CONFIG=""
 RUN_SOURCE_CARGO_STATUS=0
+RUN_CARGO_HOME=""
+RUN_ATP_BUILD_CARGO_HOME=""
+RUN_XDG_CACHE_HOME=""
 RUN_CARGO_TARGET_DIR=""
 RUN_CARGO_BUILD_TARGET=""
 RUN_CHECKSUM_FIXTURE_DIR=""
@@ -125,9 +129,13 @@ run_installer() {
     FALLBACK_ARCHIVE="$RUN_FALLBACK_ARCHIVE" \
     SOURCE_LOG="$LAST_SOURCE_LOG" \
     SOURCE_PIN="$RUN_SOURCE_PIN" \
+    SOURCE_HEAD="$RUN_SOURCE_HEAD" \
     SOURCE_CONFIG="$RUN_SOURCE_CONFIG" \
     SOURCE_CARGO_STATUS="$RUN_SOURCE_CARGO_STATUS" \
     SOURCE_TEST_ROOT="$TEST_TMP" \
+    CARGO_HOME="$RUN_CARGO_HOME" \
+    ATP_BUILD_CARGO_HOME="$RUN_ATP_BUILD_CARGO_HOME" \
+    XDG_CACHE_HOME="$RUN_XDG_CACHE_HOME" \
     CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
     CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
     CHECKSUM_FIXTURE_DIR="$RUN_CHECKSUM_FIXTURE_DIR" \
@@ -143,8 +151,12 @@ run_installer() {
   RUN_ARTIFACT_URL=""
   RUN_FALLBACK_ARCHIVE=""
   RUN_SOURCE_PIN=""
+  RUN_SOURCE_HEAD=""
   RUN_SOURCE_CONFIG=""
   RUN_SOURCE_CARGO_STATUS=0
+  RUN_CARGO_HOME=""
+  RUN_ATP_BUILD_CARGO_HOME=""
+  RUN_XDG_CACHE_HOME=""
   RUN_CARGO_TARGET_DIR=""
   RUN_CARGO_BUILD_TARGET=""
   RUN_CHECKSUM_FIXTURE_DIR=""
@@ -886,7 +898,24 @@ if [ "${1:-}" = init ]; then
   mkdir -p "$destination/target/release"
   printf '%s\n' '#!/bin/sh' 'echo "atp 0.0.1"' > "$destination/target/release/atp"
   chmod 0755 "$destination/target/release/atp"
-elif [ "${1:-}" != -C ]; then
+elif [ "${1:-}" = -C ]; then
+  source_dir="$2"
+  case "${3:-}" in
+    fetch)
+      for argument in "$@"; do revision="$argument"; done
+      printf '%s\n' "$revision" > "$source_dir/.git/fetched-rev"
+      ;;
+    rev-parse)
+      if [ -n "${SOURCE_HEAD:-}" ]; then
+        printf '%s\n' "$SOURCE_HEAD"
+      else
+        cat "$source_dir/.git/fetched-rev"
+      fi
+      ;;
+    remote|checkout) : ;;
+    *) exit 92 ;;
+  esac
+else
   exit 92
 fi
 EOF
@@ -896,6 +925,7 @@ exit 0
 EOF
 cat > "$SOURCE_BIN/rustc" <<'EOF'
 #!/bin/sh
+printf 'rustc %s\n' "$*" >> "${SOURCE_LOG:?}"
 printf '%s\n' 'rustc 1.99.0 (fake)' 'host: x86_64-unknown-linux-gnu'
 EOF
 cat > "$SOURCE_BIN/cargo" <<'EOF'
@@ -905,6 +935,12 @@ case "$PWD" in
   *) exit 93 ;;
 esac
 printf 'cargo %s\n' "$*" >> "${SOURCE_LOG:?}"
+build_home="${CARGO_HOME:-$HOME/.cargo}"
+printf 'cargo-home %s\n' "$build_home" >> "${SOURCE_LOG:?}"
+if [ -f "$build_home/config.toml" ] && grep -F 'missing-source-test-dependency' "$build_home/config.toml" >/dev/null; then
+  echo 'ambient Cargo patch selected a missing dependency' >&2
+  exit 96
+fi
 [ "${SOURCE_CARGO_STATUS:-0}" -eq 0 ] || exit "$SOURCE_CARGO_STATUS"
 config_target=""
 config_target_dir=""
@@ -943,6 +979,10 @@ RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
 RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
 RUN_CARGO_TARGET_DIR="$TEST_TMP/redirected source artifacts"
 RUN_CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu"
+RUN_CARGO_HOME="$TEST_TMP/ambient-cargo-home"
+mkdir -p "$RUN_CARGO_HOME"
+printf '[patch.crates-io]\nserde = { path = "missing-source-test-dependency" }\n' > "$RUN_CARGO_HOME/config.toml"
+ambient_config_sha=$(sha256_file "$RUN_CARGO_HOME/config.toml")
 dest="$TEST_TMP/dest-source-versioned"
 run_installer source-versioned --from-source --version v1.2.3 --dest "$dest" --verify --no-skill --force
 expect_rc 0 "versioned source install"
@@ -956,7 +996,100 @@ if grep -F "$LOCAL_SOURCE_PIN" "$LAST_SOURCE_LOG" >/dev/null 2>&1; then
   fail "versioned source install fetched the unrelated local pin"
 fi
 assert_contains "--features atp-cli --target-dir" "$LAST_SOURCE_LOG"
-pass "versioned source install uses the release pin and overrides inherited Cargo defaults"
+assert_contains "cargo-home $TEST_TMP/home-source-versioned/.cache/atp-build-cargo-home" "$LAST_SOURCE_LOG"
+[ "$(sha256_file "$TEST_TMP/ambient-cargo-home/config.toml")" = "$ambient_config_sha" ] || fail "source install changed the user's Cargo configuration"
+pass "versioned source install uses the release pin and isolates ambient Cargo configuration"
+
+# An explicit source rebuild cannot be satisfied by a same-version executable.
+before=$(sha256_file "$dest/atp")
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+RUN_SOURCE_CARGO_STATUS=17
+run_installer source-same-version-failure --from-source --version v1.2.3 --dest "$dest" --no-skill
+expect_rc 17 "same-version source rebuild failure"
+assert_contains "cargo build" "$LAST_SOURCE_LOG"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "failed same-version rebuild changed the installed binary"
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+run_installer source-same-version --from-source --version v1.2.3 --dest "$dest" --verify --no-skill
+expect_rc 0 "same-version source rebuild"
+assert_contains "--features atp-cli --target-dir" "$LAST_SOURCE_LOG"
+pass "explicit source requests rebuild the same version and preserve it on compilation failure"
+
+for cache_mode in xdg override; do
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  RUN_CARGO_HOME="$TEST_TMP/ambient-cargo-home"
+  RUN_XDG_CACHE_HOME="$TEST_TMP/source cache"
+  expected_cache="$RUN_XDG_CACHE_HOME/atp-build-cargo-home"
+  if [ "$cache_mode" = override ]; then
+    RUN_WORKDIR="$TEST_TMP"
+    RUN_ATP_BUILD_CARGO_HOME="explicit source cache"
+    expected_cache="$TEST_TMP/explicit source cache"
+  fi
+  run_installer "source-cache-$cache_mode" --source-rev "$SOURCE_RELEASE_PIN" \
+    --version v1.2.3 --dest "$TEST_TMP/dest-cache-$cache_mode" --verify --no-skill
+  expect_rc 0 "$cache_mode source cache"
+  assert_contains "cargo-home $expected_cache" "$LAST_SOURCE_LOG"
+  [ -d "$expected_cache" ] || fail "$cache_mode source cache was not created"
+  assert_no_network
+done
+pass "source builds honor XDG cache roots and relative ATP_BUILD_CARGO_HOME overrides"
+
+# The exact revision is authoritative over both an adjacent pin and a release
+# tag. No HTTP pin lookup is needed, while the requested binary version remains
+# a publication requirement.
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+run_installer source-exact-revision --source-rev "$SOURCE_RELEASE_PIN" --with-zstd \
+  --version v1.2.3 --dest "$dest" --verify --no-skill
+expect_rc 0 "explicit source revision"
+assert_no_network
+assert_contains "fetch -q --depth 1 origin $SOURCE_RELEASE_PIN" "$LAST_SOURCE_LOG"
+assert_contains "--features atp-cli,zstd --target-dir" "$LAST_SOURCE_LOG"
+before=$(sha256_file "$dest/atp")
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+run_installer source-exact-version-mismatch --source-rev "$SOURCE_RELEASE_PIN" \
+  --version v9.9.9 --dest "$dest" --no-skill
+expect_rc 1 "explicit source revision with a mismatched version"
+assert_contains "Binary version mismatch" "$LAST_OUTPUT"
+assert_no_network
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "source version mismatch changed the installed binary"
+pass "explicit source revisions bypass pin lookup and validate the built version before replacement"
+
+pin_case=0
+for invalid_pin in main AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "${SOURCE_RELEASE_PIN}0"; do
+  pin_case=$((pin_case + 1))
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  run_installer "source-rev-invalid-$pin_case" --source-rev "$invalid_pin" --dest "$dest" --no-skill
+  expect_rc 2 "invalid explicit source revision"
+  assert_no_network
+  [ ! -s "$LAST_SOURCE_LOG" ] || fail "invalid explicit source revision reached build tools"
+done
+for source_conflict in offline checksum artifact; do
+  conflict_args=()
+  case "$source_conflict" in
+    offline) conflict_args=(--offline "$FIXTURES/valid.tar.gz") ;;
+    checksum) conflict_args=(--checksum "$VALID_SUM") ;;
+    artifact) RUN_ARTIFACT_URL="https://invalid.test/atp.tar.gz" ;;
+  esac
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  run_installer "source-rev-$source_conflict" --source-rev "$SOURCE_RELEASE_PIN" \
+    ${conflict_args[@]+"${conflict_args[@]}"} --dest "$dest" --no-skill
+  expect_rc 2 "explicit source revision conflicts with $source_conflict"
+  assert_no_network
+  [ ! -s "$LAST_SOURCE_LOG" ] || fail "conflicting source revision reached build tools"
+done
+pass "explicit source revisions reject malformed pins and archive conflicts before networking"
+
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_HEAD="2222222222222222222222222222222222222222"
+run_installer source-checkout-mismatch --source-rev "$SOURCE_RELEASE_PIN" --dest "$dest" --no-skill
+expect_rc 1 "checked-out source revision mismatch"
+assert_contains "Upstream checkout mismatch" "$LAST_OUTPUT"
+if grep -E '^(rustc|cargo) ' "$LAST_SOURCE_LOG" >/dev/null; then
+  fail "mismatched source revision reached the Rust toolchain"
+fi
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "checkout mismatch changed the installed binary"
+pass "a mismatched checkout fails before Rust execution and preserves the installation"
 
 # The executable already has the requested version. The version string does
 # not report compiled features, so opting in must still invoke Cargo.
