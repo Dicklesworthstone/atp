@@ -129,7 +129,6 @@ while [[ -n $SEND_PID || -n $RECV_PID ]]; do
   sleep 0.1
 done
 
-"$CHECKER" "$WORK/send.json" || fail 'sender report'
-"$CHECKER" "$WORK/recv.json" || fail 'receiver report'
+"$CHECKER" --pair "$transport" "$WORK/send.json" "$WORK/recv.json" || fail 'endpoint receipts'
 cmp -s "$WORK/in/payload.bin" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
 echo "OK: 3 MiB loopback $transport transfer committed and byte-identical (port $PORT)"

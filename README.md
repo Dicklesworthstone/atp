@@ -474,6 +474,17 @@ to create a temporary CA and checks the receiver’s localhost certificate.
 skills/atp/scripts/smoke.sh --transport all "$HOME/.local/bin/atp"
 ```
 
+To check receipts collected on two machines, copy both JSON reports to one host
+and run the checker with the transport you intended to use:
+
+```bash
+skills/atp/scripts/check-report.sh --pair quic sender.json receiver.json
+```
+
+It checks the endpoint roles, selected transport, matching transfer IDs, and
+commit and integrity flags. The loopback smoke test also compares the delivered
+file with its source.
+
 For a single transport, use `--transport tcp`, `--transport rq`, or
 `--transport quic`. Running the script without flags tests authenticated RQ.
 A failed tier gives the full run a nonzero exit status.

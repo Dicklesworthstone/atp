@@ -28,7 +28,7 @@ case "$1" in
     printf '%s\n' "$2" > "$TEST_DIR/destination"
     echo "atp: $listener listening on 127.0.0.1:6543, dest $2" >&2
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
-    echo '{"event":"atp_receive","committed":true}' ;;
+    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test","committed":true}\n' "$tier" ;;
   send)
     [[ $3 == 127.0.0.1:6543 ]]
     case $tier in
@@ -40,7 +40,7 @@ case "$1" in
     cp "$2" "$(cat "$TEST_DIR/destination")/payload.bin"
     merkle=true
     if [[ $tier == rq && $TEST_MODE == bad_merkle ]]; then merkle=false; fi
-    printf '{"event":"atp_send","committed":true,"sha_ok":true,"merkle_ok":%s}\n' "$merkle" ;;
+    printf '{"event":"atp_send","transport":"%s","transfer_id":"test","committed":true,"sha_ok":true,"merkle_ok":%s}\n' "$tier" "$merkle" ;;
 esac
 MOCK
 chmod +x "$mock"
@@ -48,7 +48,7 @@ chmod +x "$mock"
 if TEST_MODE=bad_merkle "$smoke" "$mock" >"$work/out" 2>&1; then
   echo 'smoke accepted an invalid sender receipt' >&2; exit 1
 fi
-grep -Fq 'FAIL: sender report' "$work/out"
+grep -Fq 'FAIL: endpoint receipts' "$work/out"
 if TEST_MODE=timeout ATP_SMOKE_TIMEOUT=3 "$smoke" "$mock" >"$work/out" 2>&1; then
   echo 'smoke accepted a stalled transfer' >&2; exit 1
 fi
