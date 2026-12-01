@@ -29,6 +29,7 @@ version=""
 if [ "${1:-}" = "--version" ]; then
   [[ "${2:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
   version="v${2#v}"
+  installer_ref=$version
   shift 2
 fi
 case "${1:-}" in
@@ -45,8 +46,25 @@ for h in "${HOSTS[@]}"; do
   [[ -n "$h" && "$h" != -* && "$h" != *[[:space:]]* ]] || usage
 done
 
+# Resolve the release once on the controller so every host receives the same
+# binary even if a new release is published during the rollout.
+if [ -z "$version" ]; then
+  installer_ref=main
+  release_url=https://github.com/Dicklesworthstone/atp/releases
+  if ! resolved=$(curl -fsSL --head --proto '=https' --proto-redir '=https' \
+      --max-time 30 -o /dev/null -w '%{url_effective}' "$release_url/latest"); then
+    echo 'Could not resolve the latest ATP release; retry or use --version vX.Y.Z' >&2
+    exit 1
+  fi
+  version=${resolved#"$release_url/tag/"}
+  if [[ $resolved != "$release_url/tag/$version" || ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo 'Unexpected latest ATP release URL; use --version vX.Y.Z' >&2
+    exit 1
+  fi
+fi
+
 install_windows() {
-  local host=$1 tag=$2 encoded
+  local host=$1 tag=$2 ref=$3 encoded
   command -v iconv >/dev/null && command -v base64 >/dev/null || {
     echo 'Windows fleet installs require iconv and base64 on the local machine' >&2
     return 1
@@ -54,7 +72,7 @@ install_windows() {
   # The tag is validated above. Everything else is literal PowerShell source;
   # UTF-16LE/Base64 survives either cmd.exe or PowerShell as the SSH shell.
   encoded=$({
-    printf "\$tag = '%s'\n" "$tag"
+    printf "\$tag = '%s'\n\$ref = '%s'\n" "$tag" "$ref"
     cat <<'REMOTE_PS'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -67,9 +85,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($atpProfile)) { $atpProfile = $env:USERPROFILE }
     if ([string]::IsNullOrWhiteSpace($atpProfile)) { throw 'Cannot resolve the remote user profile' }
     $destination = Join-Path $atpProfile '.local\bin'
-    $ref = if ($tag -eq 'latest') { 'main' } else { $tag }
-    $arguments = @{ Dest = $destination; Quiet = $true; Verify = $true }
-    if ($tag -ne 'latest') { $arguments.Version = $tag }
+    $arguments = @{ Dest = $destination; Quiet = $true; Verify = $true; Version = $tag }
     $installer = [IO.Path]::GetTempFileName()
     Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop `
         -Uri "https://raw.githubusercontent.com/Dicklesworthstone/atp/$ref/install.ps1" `
@@ -86,7 +102,7 @@ try {
     if ($versionExit -ne 0 -or $actual -cnotmatch '^atp [0-9]+\.[0-9]+\.[0-9]+$') {
         throw 'Invalid installed ATP version'
     }
-    if ($tag -ne 'latest' -and $actual -cne "atp $($tag.Substring(1))") {
+    if ($actual -cne "atp $($tag.Substring(1))") {
         throw "Requested $tag but installed $actual"
     }
     [Console]::Out.WriteLine($actual)
@@ -124,46 +140,40 @@ for h in "${HOSTS[@]}"; do
     if [[ $platform != windows ]]; then FAILED=1; continue; fi
   fi
 
+  status=0
   if [[ $platform == windows ]]; then
-    if out=$(install_windows "$h" "${version:-latest}" 2>&1); then
-      printf '%s\tOK\t%s\n' "$h" "$(printf '%s\n' "$out" | tr -d '\r' | tail -1)"
-    else
-      detail=$(printf '%s\n' "$out" | tr -d '\r' | tail -1)
-      printf '%s\tFAILED\t%s\n' "$h" "${detail:-remote installation failed}"
-      FAILED=1
-    fi
-    continue
-  fi
-
-  # Only the validated tag, or the literal "latest", crosses the SSH shell boundary.
-  if out=$(ssh "${SSH_OPTS[@]}" -- "$h" "bash -s -- ${version:-latest}" 2>&1 <<'REMOTE'
+    out=$(install_windows "$h" "$version" "$installer_ref" 2>&1) || status=$?
+  else
+    # Only the validated tag and controlled installer ref cross the SSH shell boundary.
+    out=$(ssh "${SSH_OPTS[@]}" -- "$h" "bash -s -- $version $installer_ref" 2>&1 <<'REMOTE'
 set -eu
 tag=$1
-ref=main
-args=(--dest "$HOME/.local/bin" --quiet --no-skill --verify)
-if [ "$tag" != latest ]; then
-  ref=$tag
-  args+=(--version "$tag")
-fi
+ref=$2
 installer=$(mktemp)
 trap 'rm -f "$installer"' EXIT
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/atp/$ref/install.sh" -o "$installer"
 [ -s "$installer" ] || { echo 'downloaded installer is empty' >&2; exit 1; }
-bash "$installer" "${args[@]}"
+bash "$installer" --dest "$HOME/.local/bin" --quiet --no-skill --verify --version "$tag"
 actual=$("$HOME/.local/bin/atp" --version)
 [[ "$actual" =~ ^atp\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid installed ATP version' >&2; exit 1; }
-if [ "$tag" != latest ] && [ "$actual" != "atp ${tag#v}" ]; then
+if [ "$actual" != "atp ${tag#v}" ]; then
   echo "requested $tag but installed $actual" >&2
   exit 1
 fi
 printf '%s\n' "$actual"
 REMOTE
-  ); then
-    printf '%s\tOK\t%s\n' "$h" "$(printf '%s\n' "$out" | tail -1)"
-  else
-    detail=$(printf '%s\n' "$out" | tail -1)
+    ) || status=$?
+  fi
+  detail=${out##*$'\n'}
+  detail=${detail%$'\r'}
+  if [ "$status" -ne 0 ]; then
     printf '%s\tFAILED\t%s\n' "$h" "${detail:-remote installation failed}"
     FAILED=1
+  elif [ "$detail" != "atp ${version#v}" ]; then
+    printf '%s\tFAILED\tremote did not confirm atp %s\n' "$h" "${version#v}"
+    FAILED=1
+  else
+    printf '%s\tOK\t%s\n' "$h" "$detail"
   fi
 done
 exit "$FAILED"

@@ -455,7 +455,8 @@ skills/atp/scripts/fleet-install.sh --version v0.3.8 linux-box mac-box windows-b
 skills/atp/scripts/fleet-install.sh linux-box windows-box
 ```
 
-Each host downloads its complete platform installer, verifies the installation,
+For an unversioned rollout, the controller resolves the latest release once before
+contacting any host. Each host downloads its complete platform installer, verifies the installation,
 and checks the installed executable's version before reporting `OK`. Output is
 one tab-separated `HOST`, `STATUS`, and detail row per host. A failed or
 unreachable host makes the overall command exit nonzero after processing the

@@ -19,6 +19,7 @@ set -eu
 while [ "$1" != -- ]; do shift; done
 shift
 host=$1; shift
+printf '%s\n' "$host" >> "$ATP_FLEET_TEST_WORK/ssh.calls"
 case "$host" in
   offline) exit 255 ;;
   bsd) echo FreeBSD; exit 0 ;;
@@ -42,8 +43,8 @@ encoded, destination, host = sys.argv[1:]
 # Windows OpenSSH commonly launches through cmd.exe's 8191-character limit.
 assert len(encoded) + len('powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ') < 8191
 source = base64.b64decode(encoded, validate=True).decode('utf-16-le')
-tag = 'latest' if host == 'win-latest' else 'v0.3.8'
-assert source.startswith("$tag = '" + tag + "'\n")
+ref = 'main' if host == 'win-latest' else 'v0.3.8'
+assert source.startswith("$tag = 'v0.3.8'\n$ref = '" + ref + "'\n")
 assert 'Quiet = $true; Verify = $true' in source
 assert "Join-Path $atpProfile '.local\\bin'" in source
 assert 'https://raw.githubusercontent.com/Dicklesworthstone/atp/$ref/install.ps1' in source
@@ -63,12 +64,24 @@ PY
     printf 'atp 0.3.8\r\n'; exit 0 ;;
 esac
 if [ "$1" = 'uname -s' ]; then echo Linux; exit 0; fi
+if [ "$host" = 'no-confirmation' ]; then exit 0; fi
 ATP_FIXTURE_HOST="$host" bash -c "$1"
 SSH
 cat >"$work/bin/curl" <<'CURL'
 #!/usr/bin/env bash
 set -eu
-[ "$1" = '-fsSL' ] && [ "$3" = '-o' ]
+if [ -z "${ATP_FIXTURE_HOST:-}" ]; then
+  [ "${!#}" = 'https://github.com/Dicklesworthstone/atp/releases/latest' ]
+  echo lookup >> "$ATP_FLEET_TEST_WORK/release.calls"
+  case "${ATP_TEST_RESOLUTION:-tag}" in
+    failure) exit 22 ;;
+    tag) echo 'https://github.com/Dicklesworthstone/atp/releases/tag/v0.3.8' ;;
+    *) echo "$ATP_TEST_RESOLUTION" ;;
+  esac
+  exit 0
+fi
+[ "$1" = '-fsSL' ]
+[ "$3" = '-o' ]
 case "$ATP_FIXTURE_HOST" in
   interrupted) echo 'exit 0' > "$4"; exit 18 ;;
   empty) : > "$4"; exit 0 ;;
@@ -79,7 +92,7 @@ cat > "$4" <<'INSTALL'
 set -eu
 [ "$1" = '--dest' ] && [ "$2" = "$HOME/.local/bin" ]
 [ "$3 $4 $5" = '--quiet --no-skill --verify' ]
-if [ "$ATP_FIXTURE_HOST" = 'beta' ]; then [ "$6 $7" = '--version v0.3.8' ]; fi
+[ "$6 $7" = '--version v0.3.8' ]
 v=0.3.8
 [ "$ATP_FIXTURE_HOST" != 'stale' ] || v=0.3.7
 printf '#!/bin/sh\necho "atp %s"\n' "$v" > "$2/atp"
@@ -112,8 +125,7 @@ cat > "$work/windows-installer.ps1" <<'PS'
 param([string]$Dest, [string]$Version = '', [switch]$Quiet, [switch]$Verify)
 $expectedDest = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) '.local\bin'
 if ($Dest -cne $expectedDest -or -not $Quiet -or -not $Verify) { throw 'Incorrect Windows installer options' }
-$expectedVersion = if ($env:ATP_FIXTURE_HOST -eq 'win-latest') { '' } else { 'v0.3.8' }
-if ($Version -cne $expectedVersion) { throw 'Incorrect Windows installer version' }
+if ($Version -cne 'v0.3.8') { throw 'Incorrect Windows installer version' }
 [IO.File]::WriteAllText((Join-Path $env:ATP_FLEET_TEST_WORK ("invoked-" + $env:ATP_FIXTURE_HOST)), 'yes')
 if ($env:ATP_FIXTURE_HOST -eq 'win-install-exit') { exit 42 }
 if ($env:ATP_FIXTURE_HOST -eq 'win-arm64') { throw "Unsupported Windows architecture 'ARM64'" }
@@ -131,10 +143,25 @@ esac
 EXE
 chmod +x "$HOME/.local/bin/atp.exe"
 test "$(bash "$fleet" --list)" = $'alpha\nbeta'
-test "$(bash "$fleet" alpha)" = $'alpha\tOK\tatp 0.3.8'
 test "$(bash "$fleet" --version 0.3.8 beta)" = $'beta\tOK\tatp 0.3.8'
-test "$(bash "$fleet" win-latest)" = $'win-latest\tOK\tatp 0.3.8'
 test "$(bash "$fleet" --version 0.3.8 win-pin win-msys)" = $'win-pin\tOK\tatp 0.3.8\nwin-msys\tOK\tatp 0.3.8'
+test ! -e "$work/release.calls"
+test "$(bash "$fleet" alpha win-latest)" = $'alpha\tOK\tatp 0.3.8\nwin-latest\tOK\tatp 0.3.8'
+test "$(cat "$work/release.calls")" = 'lookup'
+for resolution in failure 'https://github.com/Dicklesworthstone/atp/releases/tag/main' \
+    'https://example.com/releases/tag/v0.3.8' 'v0.3.8'; do
+  : > "$work/ssh.calls"
+  if ATP_TEST_RESOLUTION="$resolution" bash "$fleet" --all >/dev/null 2>&1; then
+    echo 'invalid latest release lookup incorrectly succeeded' >&2
+    exit 1
+  fi
+  test ! -s "$work/ssh.calls"
+done
+if rows=$(bash "$fleet" stale no-confirmation alpha); then
+  echo 'fleet accepted a stale or unconfirmed latest version' >&2
+  exit 1
+fi
+test "$(printf '%s\n' "$rows" | cut -f1,2)" = $'stale\tFAILED\nno-confirmation\tFAILED\nalpha\tOK'
 if rows=$(bash "$fleet" --version v0.3.8 interrupted empty offline stale win-pin beta bsd); then
   echo "mixed fleet incorrectly succeeded" >&2
   exit 1
