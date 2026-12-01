@@ -962,7 +962,11 @@ pass "versioned source install uses the release pin and overrides inherited Carg
 # not report compiled features, so opting in must still invoke Cargo.
 RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
 RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
-run_installer source-zstd --with-zstd --version v1.2.3 --dest "$dest" --verify --no-skill
+custom_skill="$TEST_TMP/home-source-zstd/.codex/skills/atp"
+mkdir -p "$custom_skill"
+printf 'local skill\n' > "$custom_skill/SKILL.md"
+run_installer source-zstd --with-zstd --version v1.2.3 --dest "$dest" --verify --skill
+[ "$(cat "$custom_skill/SKILL.md")" = "local skill" ] || fail "codec rebuild replaced an unmanaged skill"
 expect_rc 0 "zstd source install"
 assert_contains "--features atp-cli,zstd --target-dir" "$LAST_SOURCE_LOG"
 assert_contains "fetch -q --depth 1 origin $SOURCE_RELEASE_PIN" "$LAST_SOURCE_LOG"

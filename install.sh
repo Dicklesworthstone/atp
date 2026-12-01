@@ -343,8 +343,6 @@ if [ "$BUILD_FEATURES" = atp-cli,zstd ]; then
   fi
   FROM_SOURCE=1
   FROM_SOURCE_EXPLICIT=1
-  # The installed version string does not distinguish compiled feature sets.
-  FORCE_INSTALL=1
 fi
 
 if [ -z "$DEST" ]; then
@@ -1145,9 +1143,10 @@ acquire_lock
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/atp-install.XXXXXX")
 
 # Same-version installs skip acquisition, but still honor --verify and
-# --easy-mode below.
+# --easy-mode below. A version string cannot identify optional compiled codecs.
 SKIP_INSTALL=0
-if [ "$FORCE_INSTALL" -eq 0 ] && [ -n "$VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
+if [ "$FORCE_INSTALL" -eq 0 ] && [ "$BUILD_FEATURES" = atp-cli ] &&
+   [ -n "$VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
   installed_ver=""
   case "$INSTALLED_VERSION" in
     "atp "*) installed_ver="${INSTALLED_VERSION#atp }"; installed_ver="${installed_ver%% *}" ;;
