@@ -630,10 +630,39 @@ release. Source builds have several deliberate behavior changes:
 | `--transport auto` | Keeps encrypted QUIC unless `--allow-plaintext-fallback` explicitly permits a downgrade; `--no-delta` alone does not permit it |
 | RQ authentication key input | Supports `--rq-auth-key-stdin`, keeping the key out of command arguments |
 | RQ delta negotiation | Uses authenticated framed control; the legacy plaintext delta sidecar opt-in is rejected |
+| Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
+| Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
+| RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
 
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
 verification command above checks all three transport tiers after a build.
+
+For example, limit each donor to 8 MiB/s with the pinned source build on the
+receiver and every donor:
+
+```bash
+atp bond-pull /data/big.tar ./inbox \
+  --donors ubuntu@h1,ubuntu@h2,ubuntu@h3 \
+  --advertise 10.0.0.5:8473 --bwlimit 8388608
+```
+
+The three donors can send up to 24 MiB/s in aggregate. Each donor keeps one
+encoded-data budget across its initial spray, every UDP socket, and all repair
+rounds; reconnecting is a new donor session. Control-stream symbol frames
+include their framing bytes in the budget. Enrollment and feedback remain
+unthrottled. A zero limit is rejected, while omitting the flag leaves sends
+unlimited. One bounded write or datagram may burst immediately, and extremely
+low limits must fit the receiver's existing progress deadlines.
+
+Rust embedders can use `transport_rq::BondedSendOptions` with
+`donate_bonded_with_options`, `donate_bonded_over_control_with_options`, or
+the initial-spray-only `donate_path_with_options`. Existing entry points keep
+their unlimited defaults.
+The fluent SDK builder accepts
+`BondedTransfer::donate(source, address).donor_bandwidth_limit(Some(8388608))`;
+passing `None` clears the cap. Receiver builders reject a donor cap instead of
+silently ignoring it.
 
 ---
 

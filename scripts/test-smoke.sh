@@ -52,7 +52,7 @@ case "$1" in
         tcp) [[ $args == *' --allow-plaintext '* ]] ;;
       esac
     fi
-    printf '%s\n' "$" > "$TEST_DIR/sender.pid"
+    printf '%s\n' "$$" > "$TEST_DIR/sender.pid"
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
     cp "$2" "$(cat "$TEST_DIR/destination")/payload.bin"
     if [[ $TEST_MODE == peer* ]]; then
@@ -77,6 +77,9 @@ fi
 grep -Fq 'transfer timed out' "$work/out"
 for role in receiver sender; do
   pid=$(cat "$work/$role.pid")
+  if [[ ! $pid =~ ^[1-9][0-9]*$ ]]; then
+    echo "timed out $role did not record a valid PID" >&2; exit 1
+  fi
   if kill -0 "$pid" 2>/dev/null; then
     echo "timed out $role still running" >&2; exit 1
   fi

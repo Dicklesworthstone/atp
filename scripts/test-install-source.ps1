@@ -83,7 +83,7 @@ try {
     $failed = Join-Path $root "failed fetch"
     New-Item -ItemType Directory -Path $failed | Out-Null
     $originalLocation = (Get-Location).Path
-    Assert-Failure { Build-AtpFromSource $failed ("1" * 40) } "git fetch failed"
+    Assert-Failure { Build-AtpFromSource $failed ("1" * 40) } "failed with exit 128"
     Assert-Equal (Get-Location).Path $originalLocation "working directory after failed checkout"
     Write-Host "PASS: source pin resolution, locked native/Zstandard builds, and failed fetch cleanup"
 } finally {
