@@ -4,7 +4,7 @@ set -uo pipefail
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 usage() {
-  echo 'usage: fleet-install.sh --list | [--version vX.Y.Z] (--all | HOST...)' >&2
+  echo 'usage: fleet-install.sh --list | [--version vX.Y.Z] [--offline DIR] (--all | HOST...)' >&2
   exit 2
 }
 
@@ -26,12 +26,21 @@ if [ "${1:-}" = "--list" ]; then
   exit $?
 fi
 version=""
-if [ "${1:-}" = "--version" ]; then
-  [[ "${2:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
-  version="v${2#v}"
-  installer_ref=$version
-  shift 2
-fi
+bundle=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version)
+      [[ "${2:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+      version="v${2#v}"
+      installer_ref=$version
+      shift 2 ;;
+    --offline)
+      [ -n "${2:-}" ] || usage
+      bundle=$(cd -- "$2" && pwd -P) || exit 2
+      shift 2 ;;
+    *) break ;;
+  esac
+done
 case "${1:-}" in
   --all)
     [ "$#" -eq 1 ] || usage
@@ -45,6 +54,14 @@ esac
 for h in "${HOSTS[@]}"; do
   [[ -n "$h" && "$h" != -* && "$h" != *[[:space:]]* ]] || usage
 done
+
+if [ -n "$bundle" ]; then
+  [ -n "$version" ] || { echo '--offline requires --version vX.Y.Z' >&2; exit 2; }
+  [ -f "$bundle/SHA256SUMS" ] && [ -s "$bundle/SHA256SUMS" ] || {
+    echo "Missing release SHA256SUMS in $bundle" >&2; exit 1
+  }
+  repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P) || exit 1
+fi
 
 # Resolve the release once on the controller so every host receives the same
 # binary even if a new release is published during the rollout.
@@ -118,6 +135,106 @@ REMOTE_PS
     "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
 }
 
+# Installed skill copies can use installers supplied alongside the archives.
+# Prefer the audited installer from this checkout when it is available.
+offline_installer_dir() {
+  local name=$1
+  if [ -f "$repo_root/$name" ] && [ -f "$repo_root/UPSTREAM_REV" ]; then
+    printf '%s\n' "$repo_root"
+  elif [ -f "$bundle/$name" ]; then
+    printf '%s\n' "$bundle"
+  else
+    echo "Missing offline installer $name" >&2
+    return 1
+  fi
+}
+
+offline_unix() {
+  local host=$1 os=$2 arch triple asset dir remote
+  local members=(SHA256SUMS)
+  arch=$(ssh -n "${SSH_OPTS[@]}" -- "$host" 'uname -m') || return 1
+  case "$arch" in
+    amd64|x86_64) arch=x86_64 ;;
+    arm64|aarch64) arch=aarch64 ;;
+    *) echo "No offline release for $os $arch" >&2; return 1 ;;
+  esac
+  if [ "$os" = Darwin ]; then
+    triple=$arch-apple-darwin
+  else
+    triple=$arch-unknown-linux-musl
+    if [ ! -e "$bundle/atp-$triple.tar.gz" ]; then triple=$arch-unknown-linux-gnu; fi
+  fi
+  asset=atp-$triple.tar.gz
+  [ -f "$bundle/$asset" ] || { echo "Missing offline archive $asset" >&2; return 1; }
+  members+=("$asset")
+  if [ -e "$bundle/$asset.minisig" ] || [ -L "$bundle/$asset.minisig" ]; then
+    [ -f "$bundle/$asset.minisig" ] || { echo "Invalid signature for $asset" >&2; return 1; }
+    members+=("$asset.minisig")
+  fi
+  dir=$(offline_installer_dir install.sh) || return 1
+  remote='set -eu
+stage=$(mktemp -d)
+cleanup() { rm -rf -- "$stage"; }
+trap cleanup EXIT
+tar -xf - -C "$stage"
+unset CHECKSUM
+bash "$stage/install.sh" --offline "$stage/$2" --version "$1" --dest "$HOME/.local/bin" --no-skill --force --verify --quiet
+"$HOME/.local/bin/atp" --version'
+  tar -chf - -C "$dir" install.sh -C "$bundle" "${members[@]}" |
+    ssh -T "${SSH_OPTS[@]}" -- "$host" "sh -c '$remote' sh $version $asset"
+}
+
+offline_windows() {
+  local host=$1 asset=atp-x86_64-pc-windows-msvc.zip dir encoded
+  [ -f "$bundle/$asset" ] || { echo "Missing offline archive $asset" >&2; return 1; }
+  dir=$(offline_installer_dir install.ps1) || return 1
+  # Binary stdin survives cmd.exe and PowerShell shell quoting. The outer ZIP
+  # is just a carrier; install.ps1 checks the inner release ZIP against SHA256SUMS.
+  encoded=$({
+    printf "\$tag = '%s'\n" "$version"
+    cat <<'REMOTE_OFFLINE_PS'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$stage = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString("N"))
+try {
+    $null = [IO.Directory]::CreateDirectory($stage)
+    $carrier = Join-Path $stage 'bundle.zip'
+    $file = [IO.File]::Create($carrier)
+    try { [Console]::OpenStandardInput().CopyTo($file) } finally { $file.Dispose() }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($carrier, $stage)
+    $archive = Join-Path $stage 'atp-x86_64-pc-windows-msvc.zip'
+    $atpProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ([string]::IsNullOrWhiteSpace($atpProfile)) { $atpProfile = $env:USERPROFILE }
+    $dest = Join-Path $atpProfile '.local\bin'
+    $installer = [IO.File]::ReadAllText((Join-Path $stage 'install.ps1'))
+    $global:LASTEXITCODE = 0
+    & ([scriptblock]::Create($installer)) -Offline $archive -Version $tag -Dest $dest -Force -Quiet -Verify
+    if ($LASTEXITCODE -ne 0) { throw "Installer failed with exit $LASTEXITCODE" }
+    $line = @(& (Join-Path $dest 'atp.exe') --version 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $line -cne "atp $($tag.Substring(1))") { throw 'Installed version mismatch' }
+    [Console]::Out.WriteLine($line)
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+} finally {
+    if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage, $true) }
+}
+REMOTE_OFFLINE_PS
+  } | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n') || return 1
+  python3 - "$dir" "$bundle" "$asset" <<'PY' | ssh -T "${SSH_OPTS[@]}" -- "$host" "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+import os
+import sys
+import zipfile
+
+directory, bundle, asset = sys.argv[1:]
+with zipfile.ZipFile(sys.stdout.buffer, "w") as carrier:
+    carrier.write(os.path.join(directory, "install.ps1"), "install.ps1")
+    for name in ("SHA256SUMS", asset):
+        carrier.write(os.path.join(bundle, name), name)
+PY
+}
+
 FAILED=0
 for h in "${HOSTS[@]}"; do
   platform=unix
@@ -141,7 +258,13 @@ for h in "${HOSTS[@]}"; do
   fi
 
   status=0
-  if [[ $platform == windows ]]; then
+  if [ -n "$bundle" ]; then
+    if [[ $platform == windows ]]; then
+      out=$(offline_windows "$h" 2>&1) || status=$?
+    else
+      out=$(offline_unix "$h" "$os" 2>&1) || status=$?
+    fi
+  elif [[ $platform == windows ]]; then
     out=$(install_windows "$h" "$version" "$installer_ref" 2>&1) || status=$?
   else
     # Only the validated tag and controlled installer ref cross the SSH shell boundary.

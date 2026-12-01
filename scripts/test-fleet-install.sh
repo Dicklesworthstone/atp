@@ -34,6 +34,37 @@ case "$host" in
     prefix='powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand '
     [[ "$1" == "$prefix"* ]] && [ "$#" -eq 1 ]
     payload="$ATP_FLEET_TEST_WORK/$host.ps1"
+    if [ "$host" = win-bundle-exec ]; then
+      ATP_FIXTURE_HOST="$host" "$ATP_TEST_POWERSHELL" -NoLogo -NoProfile -NonInteractive -EncodedCommand "${1#"$prefix"}"
+      exit $?
+    fi
+    if [ "$host" = win-bundle ]; then
+      carrier="$ATP_FLEET_TEST_WORK/windows-carrier.zip"
+      cat > "$carrier"
+      python3 - "${1#"$prefix"}" "$carrier" "$ATP_FLEET_TEST_WORK/offline bundle" <<'PY'
+import base64
+import hashlib
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+encoded, carrier, directory = sys.argv[1:]
+assert len(encoded) + 66 < 8191
+source = base64.b64decode(encoded, validate=True).decode("utf-16-le")
+assert source.startswith("$tag = 'v0.3.8'\n")
+assert "Invoke-WebRequest" not in source
+assert "[Console]::OpenStandardInput().CopyTo($file)" in source
+assert "-Offline $archive -Version $tag" in source and "-Force -Quiet -Verify" in source
+archive = "atp-x86_64-pc-windows-msvc.zip"
+with ZipFile(carrier) as outer:
+    assert set(outer.namelist()) == {"install.ps1", "SHA256SUMS", archive}
+    assert outer.read("install.ps1").startswith(b"#Requires -Version 5.1")
+    assert outer.read(archive) == (Path(directory) / archive).read_bytes()
+    digest = hashlib.sha256(outer.read(archive)).hexdigest()
+    assert f"{digest}  {archive}\n" in outer.read("SHA256SUMS").decode()
+PY
+      printf 'atp 0.3.8\r\n'; exit 0
+    fi
     python3 - "${1#"$prefix"}" "$payload" "$host" <<'PY'
 import base64
 import pathlib
@@ -63,13 +94,28 @@ PY
     esac
     printf 'atp 0.3.8\r\n'; exit 0 ;;
 esac
-if [ "$1" = 'uname -s' ]; then echo Linux; exit 0; fi
+if [ "$1" = 'uname -s' ]; then
+  if [ "$host" = 'bundle-mac' ]; then echo Darwin; else echo Linux; fi
+  exit 0
+fi
+if [ "$1" = 'uname -m' ]; then
+  case "$host" in
+    bundle-mac) echo arm64 ;;
+    bundle-arm) echo aarch64 ;;
+    *) echo x86_64 ;;
+  esac
+  exit 0
+fi
 if [ "$host" = 'no-confirmation' ]; then exit 0; fi
 ATP_FIXTURE_HOST="$host" bash -c "$1"
 SSH
 cat >"$work/bin/curl" <<'CURL'
 #!/usr/bin/env bash
 set -eu
+if [ -n "${ATP_TEST_NO_NETWORK:-}" ]; then
+  echo called >> "$ATP_FLEET_TEST_WORK/unexpected-network"
+  exit 99
+fi
 if [ -z "${ATP_FIXTURE_HOST:-}" ]; then
   [ "${!#}" = 'https://github.com/Dicklesworthstone/atp/releases/latest' ]
   echo lookup >> "$ATP_FLEET_TEST_WORK/release.calls"
@@ -182,4 +228,77 @@ fi
 if bash "$fleet" --all beta >/dev/null 2>&1; then exit 1; fi
 if bash "$fleet" --version main beta >/dev/null 2>&1; then exit 1; fi
 if bash "$fleet" --version "v0.3.8'; exit 0; '" win-pin >/dev/null 2>&1; then exit 1; fi
+
+# Use the real Unix installer and differently marked executables for each asset.
+# An unavailable preferred musl build may fall back to the GNU archive.
+bundle="$work/offline bundle"
+mkdir -p "$bundle" "$work/fixture"
+windows_zip=atp-x86_64-pc-windows-msvc.zip
+python3 - "$bundle/$windows_zip" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as f:
+    f.writestr("atp.exe", bytes(range(256)))
+PY
+for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+  cat > "$work/fixture/atp" <<'EXE'
+#!/bin/sh
+case "$1" in
+  --version) echo 'atp 0.3.8' ;;
+  rq-keygen) printf '%064d\n' 0 ;;
+  *) exit 1 ;;
+esac
+EXE
+  printf '# %s\n' "$target" >> "$work/fixture/atp"
+  chmod +x "$work/fixture/atp"
+  tar -czf "$bundle/atp-$target.tar.gz" -C "$work/fixture" atp
+done
+python3 - "$bundle" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+with (root / "SHA256SUMS").open("w") as manifest:
+    for asset in sorted(root.glob("atp-*")):
+        manifest.write(f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n")
+PY
+export ATP_TEST_NO_NETWORK=1
+test "$(bash "$fleet" --offline "$bundle" --version 0.3.8 bundle-linux win-bundle)" = $'bundle-linux\tOK\tatp 0.3.8\nwin-bundle\tOK\tatp 0.3.8'
+grep -qx '# x86_64-unknown-linux-musl' "$HOME/.local/bin/atp"
+test "$(bash "$fleet" --version 0.3.8 --offline "$bundle" bundle-arm)" = $'bundle-arm\tOK\tatp 0.3.8'
+grep -qx '# aarch64-unknown-linux-gnu' "$HOME/.local/bin/atp"
+test "$(bash "$fleet" --offline "$bundle" --version 0.3.8 bundle-mac)" = $'bundle-mac\tOK\tatp 0.3.8'
+grep -qx '# aarch64-apple-darwin' "$HOME/.local/bin/atp"
+if [ -n "$ATP_TEST_POWERSHELL" ]; then
+  # Exercise the emitted native payload and binary stdin under PowerShell
+  # using a standalone skill copy and a platform-independent installer double.
+  standalone="$work/standalone/skills/atp/scripts/fleet-install.sh"
+  mkdir -p "$(dirname "$standalone")"
+  cp "$fleet" "$standalone"
+  cat > "$bundle/install.ps1" <<'PS'
+param($Offline, $Version, $Dest, [switch]$Force, [switch]$Quiet, [switch]$Verify)
+if ($Version -cne 'v0.3.8' -or -not $Force -or -not $Quiet -or -not $Verify) { throw 'Incorrect options' }
+$dir = Split-Path -Parent $Offline
+[IO.File]::WriteAllText((Join-Path $env:ATP_FLEET_TEST_WORK 'offline-stage'), $dir)
+$hash = (Get-FileHash -LiteralPath $Offline).Hash.ToLowerInvariant()
+$name = Split-Path -Leaf $Offline
+if ("$hash  $name" -cnotin (Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS'))) { throw 'Incorrect archive hash' }
+PS
+  test "$(bash "$standalone" --offline "$bundle" --version 0.3.8 win-bundle-exec)" = $'win-bundle-exec\tOK\tatp 0.3.8'
+  test -f "$work/offline-stage" && test ! -e "$(cat "$work/offline-stage")"
+  printf 'bad' >> "$bundle/$windows_zip"
+  if bash "$standalone" --offline "$bundle" --version 0.3.8 win-bundle-exec >/dev/null; then exit 1; fi
+  test ! -e "$(cat "$work/offline-stage")"
+fi
+# Same-version installs must verify the selected archive. A corrupt musl
+# archive must fail without replacing the executable or falling back to GNU.
+printf 'bad' >> "$bundle/atp-x86_64-unknown-linux-musl.tar.gz"
+if rows=$(bash "$fleet" --offline "$bundle" --version 0.3.8 bundle-linux); then exit 1; fi
+test "$(printf '%s\n' "$rows" | cut -f1,2)" = $'bundle-linux\tFAILED'
+grep -qx '# aarch64-apple-darwin' "$HOME/.local/bin/atp"
+mv "$bundle/atp-aarch64-apple-darwin.tar.gz" "$work/missing.tar.gz"
+if rows=$(bash "$fleet" --offline "$bundle" --version 0.3.8 bundle-mac bundle-arm); then exit 1; fi
+test "$(printf '%s\n' "$rows" | cut -f1,2)" = $'bundle-mac\tFAILED\nbundle-arm\tOK'
+if bash "$fleet" --offline "$bundle" bundle-mac >/dev/null 2>&1; then exit 1; fi
+mv "$bundle/SHA256SUMS" "$work/missing-manifest"
+if bash "$fleet" --offline "$bundle" --version 0.3.8 bundle-arm >/dev/null 2>&1; then exit 1; fi
+test ! -e "$work/unexpected-network"
+echo 'Offline fleet tests passed for platform selection, byte-preserving Windows packaging and fail-closed archive validation.'
 echo 'Fleet reports passed for Unix/Windows pinned/latest installs, failed downloads and executables, stale versions and mixed hosts.'

@@ -462,6 +462,23 @@ one tab-separated `HOST`, `STATUS`, and detail row per host. A failed or
 unreachable host makes the overall command exit nonzero after processing the
 remaining hosts. Unsupported operating systems are reported as `SKIPPED`.
 
+For targets without outbound internet, put the release's `SHA256SUMS` and
+the archives for the target OSes and architectures in a directory on the
+controller. Run the rollout from this checkout:
+
+```bash
+skills/atp/scripts/fleet-install.sh --offline ./atp-v0.3.8 --version v0.3.8 linux-box windows-box
+```
+
+The controller sends each host its archive, checksum manifest, and installer
+over SSH. Linux prefers the static musl archive and can use the corresponding
+GNU archive if the bundle omits musl. Include any Unix `.minisig` next to its
+archive. Windows targets use the x64 MSVC ZIP and need Python 3 on the
+controller to package the transfer. When running from an installed skill
+outside a checkout, include the trusted `install.sh` or `install.ps1` for the
+target alongside the archives. Each installer verifies the archive and the
+candidate executable before replacing ATP.
+
 ### Verify an installation with a real transfer
 
 From a checkout of this repository, run the following command against the
