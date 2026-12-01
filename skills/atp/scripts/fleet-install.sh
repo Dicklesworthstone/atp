@@ -4,7 +4,7 @@ set -uo pipefail
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 usage() {
-  echo 'usage: fleet-install.sh --list | [--version vX.Y.Z] [--offline DIR] (--all | HOST...)' >&2
+  echo 'usage: fleet-install.sh --list | [--version vX.Y.Z] [--offline DIR | --from-source | --with-zstd] [--source-rev SHA] (--all | HOST...)' >&2
   exit 2
 }
 
@@ -27,6 +27,10 @@ if [ "${1:-}" = "--list" ]; then
 fi
 version=""
 bundle=""
+source_mode=0
+source_features=atp-cli
+source_revision=""
+source_stage=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
@@ -37,6 +41,13 @@ while [ "$#" -gt 0 ]; do
     --offline)
       [ -n "${2:-}" ] || usage
       bundle=$(cd -- "$2" && pwd -P) || exit 2
+      shift 2 ;;
+    --from-source) source_mode=1; shift ;;
+    --with-zstd) source_mode=1; source_features=atp-cli,zstd; shift ;;
+    --source-rev)
+      [[ "${2:-}" =~ ^[0-9a-f]{40}$ ]] || usage
+      source_mode=1
+      source_revision=$2
       shift 2 ;;
     *) break ;;
   esac
@@ -55,17 +66,58 @@ for h in "${HOSTS[@]}"; do
   [[ -n "$h" && "$h" != -* && "$h" != *[[:space:]]* ]] || usage
 done
 
+if [ "$source_mode" -eq 1 ] && [ -n "$bundle" ]; then
+  echo '--offline cannot be combined with a source build' >&2
+  exit 2
+fi
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P) || exit 1
+
 if [ -n "$bundle" ]; then
   [ -n "$version" ] || { echo '--offline requires --version vX.Y.Z' >&2; exit 2; }
   [ -f "$bundle/SHA256SUMS" ] && [ -s "$bundle/SHA256SUMS" ] || {
     echo "Missing release SHA256SUMS in $bundle" >&2; exit 1
   }
-  repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P) || exit 1
+fi
+
+# Resolve the source once and send the same installers to every host. Downloaded
+# skill copies do not carry UPSTREAM_REV or the installers, so use main there.
+# The explicit revision input prevents remote installers from resolving a newer
+# pin halfway through a rollout. A release tag remains an executable-version
+# check as well as the default source-pin selector.
+if [ "$source_mode" -eq 1 ]; then
+  source_stage=$(mktemp -d "${TMPDIR:-/tmp}/atp-fleet-source.XXXXXX") || exit 1
+  trap 'rm -rf -- "$source_stage"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ -z "$source_revision" ]; then
+    if [ -z "$version" ] && [ -f "$repo_root/UPSTREAM_REV" ]; then
+      source_revision=$(cat "$repo_root/UPSTREAM_REV") || exit 1
+    else
+      source_revision=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+        -A 'atp-fleet-install' \
+        "https://raw.githubusercontent.com/Dicklesworthstone/atp/${version:-main}/UPSTREAM_REV") || exit 1
+    fi
+  fi
+  if [[ ! "$source_revision" =~ ^[0-9a-f]{40}$ ]]; then
+    echo 'UPSTREAM_REV must contain one lowercase 40-hex commit SHA' >&2
+    exit 1
+  fi
+  for installer in install.sh install.ps1; do
+    if [ -f "$repo_root/UPSTREAM_REV" ] && [ -f "$repo_root/$installer" ]; then
+      cp "$repo_root/$installer" "$source_stage/$installer" || exit 1
+    else
+      curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+        -A 'atp-fleet-install' \
+        "https://raw.githubusercontent.com/Dicklesworthstone/atp/main/$installer" \
+        -o "$source_stage/$installer" || exit 1
+    fi
+    [ -s "$source_stage/$installer" ] || { echo "Empty source installer: $installer" >&2; exit 1; }
+  done
 fi
 
 # Resolve the release once on the controller so every host receives the same
 # binary even if a new release is published during the rollout.
-if [ -z "$version" ]; then
+if [ "$source_mode" -eq 0 ] && [ -z "$version" ]; then
   installer_ref=main
   release_url=https://github.com/Dicklesworthstone/atp/releases
   if ! resolved=$(curl -fsSL --head --proto '=https' --proto-redir '=https' \
@@ -79,6 +131,78 @@ if [ -z "$version" ]; then
     exit 1
   fi
 fi
+
+install_source_unix() {
+  local host=$1 remote
+  remote='set -euo pipefail
+revision=$1
+features=$2
+tag=$3
+installer=$(mktemp)
+cleanup() { rm -f -- "$installer"; }
+trap cleanup EXIT
+cat > "$installer"
+[ -s "$installer" ] || { echo "empty source installer" >&2; exit 1; }
+unset VERSION CHECKSUM ARTIFACT_URL OWNER REPO UPSTREAM_OWNER UPSTREAM_REPO
+args=(--source-rev "$revision" --dest "$HOME/.local/bin" --quiet --no-gum --no-skill --verify)
+if [ "$features" = atp-cli,zstd ]; then args+=(--with-zstd); fi
+if [ "$tag" != none ]; then args+=(--version "$tag"); fi
+bash "$installer" "${args[@]}"
+actual=$("$HOME/.local/bin/atp" --version)
+[[ "$actual" =~ ^atp\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid installed ATP version" >&2; exit 1; }
+printf "%s source=%s features=%s\n" "$actual" "$revision" "$features"'
+  # All arguments are validated tags, hashes or controlled feature names.
+  ssh -T "${SSH_OPTS[@]}" -- "$host" \
+    "bash -c '$remote' bash $source_revision $source_features ${version:-none}" < "$source_stage/install.sh"
+}
+
+install_source_windows() {
+  local host=$1 encoded
+  command -v iconv >/dev/null && command -v base64 >/dev/null || {
+    echo 'Windows fleet installs require iconv and base64 on the local machine' >&2
+    return 1
+  }
+  encoded=$({
+    printf "\$revision = '%s'\n\$features = '%s'\n\$tag = '%s'\n" "$source_revision" "$source_features" "$version"
+    cat <<'REMOTE_SOURCE_PS'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version Latest
+$installer = ''
+try {
+    $installer = [IO.Path]::GetTempFileName()
+    $file = [IO.File]::Create($installer)
+    try { [Console]::OpenStandardInput().CopyTo($file) } finally { $file.Dispose() }
+    $content = [IO.File]::ReadAllText($installer)
+    if ([string]::IsNullOrWhiteSpace($content)) { throw 'Empty source installer' }
+    $profileDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if ([string]::IsNullOrWhiteSpace($profileDir)) { $profileDir = $env:USERPROFILE }
+    if ([string]::IsNullOrWhiteSpace($profileDir)) { throw 'Cannot resolve the remote user profile' }
+    $dest = Join-Path $profileDir '.local\bin'
+    $arguments = @{ SourceRevision = $revision; Dest = $dest; Quiet = $true; Verify = $true }
+    if ($features -eq 'atp-cli,zstd') { $arguments.WithZstd = $true }
+    if ($tag) { $arguments.Version = $tag }
+    $global:LASTEXITCODE = 0
+    & ([scriptblock]::Create($content)) @arguments
+    if ($LASTEXITCODE -ne 0) { throw "Installer failed with exit $LASTEXITCODE" }
+    $line = @(& (Join-Path $dest 'atp.exe') --version 2>&1) -join "`n"
+    $line = $line.Trim()
+    if ($LASTEXITCODE -ne 0 -or $line -cnotmatch '^atp [0-9]+\.[0-9]+\.[0-9]+$') {
+        throw 'Invalid installed ATP version'
+    }
+    if ($tag -and $line -cne "atp $($tag.Substring(1))") { throw 'Installed version mismatch' }
+    [Console]::Out.WriteLine("$line source=$revision features=$features")
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+} finally {
+    if ($installer -ne '' -and [IO.File]::Exists($installer)) { [IO.File]::Delete($installer) }
+}
+REMOTE_SOURCE_PS
+  } | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\r\n') || return 1
+  ssh -T "${SSH_OPTS[@]}" -- "$host" \
+    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded" < "$source_stage/install.ps1"
+}
 
 install_windows() {
   local host=$1 tag=$2 ref=$3 encoded
@@ -262,7 +386,13 @@ for h in "${HOSTS[@]}"; do
   fi
 
   status=0
-  if [ -n "$bundle" ]; then
+  if [ "$source_mode" -eq 1 ]; then
+    if [[ $platform == windows ]]; then
+      out=$(install_source_windows "$h" 2>&1) || status=$?
+    else
+      out=$(install_source_unix "$h" 2>&1) || status=$?
+    fi
+  elif [ -n "$bundle" ]; then
     if [[ $platform == windows ]]; then
       out=$(offline_windows "$h" 2>&1) || status=$?
     else
@@ -296,6 +426,16 @@ REMOTE
   if [ "$status" -ne 0 ]; then
     printf '%s\tFAILED\t%s\n' "$h" "${detail:-remote installation failed}"
     FAILED=1
+  elif [ "$source_mode" -eq 1 ]; then
+    suffix=" source=$source_revision features=$source_features"
+    actual=${detail%"$suffix"}
+    if [[ "$detail" != *"$suffix" || ! "$actual" =~ ^atp\ [0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+        { [ -n "$version" ] && [ "$actual" != "atp ${version#v}" ]; }; then
+      printf '%s\tFAILED\tremote did not confirm the requested source build\n' "$h"
+      FAILED=1
+    else
+      printf '%s\tOK\t%s\n' "$h" "$detail"
+    fi
   elif [ "$detail" != "atp ${version#v}" ]; then
     printf '%s\tFAILED\tremote did not confirm atp %s\n' "$h" "${version#v}"
     FAILED=1

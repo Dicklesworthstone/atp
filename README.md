@@ -462,6 +462,36 @@ one tab-separated `HOST`, `STATUS`, and detail row per host. A failed or
 unreachable host makes the overall command exit nonzero after processing the
 remaining hosts. Unsupported operating systems are reported as `SKIPPED`.
 
+For features available in the current source pin, deploy matching source builds
+to all selected peers:
+
+```bash
+# Build the checkout's UPSTREAM_REV on every host
+skills/atp/scripts/fleet-install.sh --from-source linux-box mac-box windows-box
+
+# Build the same revision with negotiated Zstandard compression on every peer
+skills/atp/scripts/fleet-install.sh --with-zstd linux-box windows-box
+
+# Reproduce an explicitly selected upstream revision
+skills/atp/scripts/fleet-install.sh --source-rev "$(cat UPSTREAM_REV)" linux-box windows-box
+```
+
+The controller resolves the source revision once and stages the installers
+before contacting any host. Every host receives those same installer bytes and
+the exact revision over SSH, so a change to `main` or the controller checkout
+during a rollout cannot change later hosts' inputs. Unversioned source rollouts
+use this checkout's pin, or ATP's `main` pin when run from an installed skill.
+Add `--version vX.Y.Z` to select that release's source pin and validate the
+resulting executable version. An explicit `--source-rev` overrides pin lookup
+while retaining any requested version check.
+
+Each successful source row reports the installed version, source revision, and
+requested feature set. Source requests rebuild even if the existing version
+matches. They require outbound access to the source and Rust dependencies, plus
+the platform's native build tools; expect a full asupersync compilation on each
+host. `--offline` remains a prebuilt-archive option and cannot be combined with
+source builds. Updating source installations does not publish a new release.
+
 For targets without outbound internet, put the release's `SHA256SUMS` and
 the archives for the target OSes and architectures in a directory on the
 controller. Run the rollout from this checkout:

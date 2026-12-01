@@ -96,6 +96,15 @@ Each host downloads the tagged installer completely, runs its verification, and
 checks the version at the installed path before reporting success. A fresh peer machine
 becoming reachable is a natural moment to offer this.
 
+For matching source builds, use `scripts/fleet-install.sh --from-source <picks…>`;
+use `--with-zstd` to build the negotiated compression codec on every selected
+peer. The controller stages the installers and resolves one source pin before
+the rollout. `--source-rev SHA` selects an exact upstream commit; `--version`
+selects a release pin and checks the executable version. Source rollouts require
+native build tools and outbound access on each host, rebuild matching versions,
+and report the source revision and features with the installed version. Run the
+transfer smoke test afterward; a successful install does not prove connectivity.
+
 ## Release compatibility
 
 - The v0.3.8 release packages seven platform binaries. Check `atp --version`

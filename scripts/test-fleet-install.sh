@@ -301,4 +301,299 @@ mv "$bundle/SHA256SUMS" "$work/missing-manifest"
 if bash "$fleet" --offline "$bundle" --version 0.3.8 bundle-arm >/dev/null 2>&1; then exit 1; fi
 test ! -e "$work/unexpected-network"
 echo 'Offline fleet tests passed for platform selection, byte-preserving Windows packaging and fail-closed archive validation.'
+
+# Exercise source rollouts with the real Unix installer. Only the build tools,
+# network and SSH are replaced; the remote wrapper must pass an immutable pin
+# and feature set all the way through executable validation and installation.
+(
+  source_root="$work/source checkout"
+  source_inputs="$work/source inputs"
+  source_bin="$work/source-bin"
+  source_fleet="$source_root/skills/atp/scripts/fleet-install.sh"
+  mkdir -p "$(dirname "$source_fleet")" "$source_inputs" "$source_bin" "$work/source-tmp"
+  cp "$fleet" "$source_fleet"
+  repository=$(cd "$(dirname "$fleet")/../../.." && pwd)
+  cp "$repository/install.sh" "$repository/install.ps1" "$source_inputs/"
+  default_revision=$(cat "$repository/UPSTREAM_REV")
+  explicit_revision=1234567890abcdef1234567890abcdef12345678
+  tagged_revision=abcdefabcdefabcdefabcdefabcdefabcdefabcd
+  export ATP_SOURCE_ROOT="$source_root" ATP_SOURCE_INPUTS="$source_inputs"
+  export ATP_SOURCE_TAG_PIN="$tagged_revision" ATP_SOURCE_DEFAULT_PIN="$default_revision"
+  export TMPDIR="$work/source-tmp" ATP_BUILD_CARGO_HOME="$work/source-cargo-home"
+  export PATH="$source_bin:$PATH"
+  unset ATP_TEST_NO_NETWORK
+
+  cat > "$source_bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+set -euo pipefail
+while [[ $1 != -- ]]; do shift; done
+shift
+host=$1; shift
+printf '%s\n' "$host" >> "$ATP_FLEET_TEST_WORK/source.ssh"
+[[ $# == 1 ]]
+if [[ $1 == 'uname -s' ]]; then
+  case $host in
+    source-offline) exit 255 ;;
+    win-*) exit 1 ;;
+    source-mac) echo Darwin ;;
+    *) echo Linux ;;
+  esac
+  exit 0
+fi
+if [[ $1 == 'cmd.exe /c ver' ]]; then echo 'Microsoft Windows [Version 10.0]'; exit 0; fi
+case $host in
+  *no-confirmation) exit 0 ;;
+  *wrong-pin)
+    printf 'atp 0.7.0 source=%040d features=%s\n' 0 "$ATP_SOURCE_EXPECT_FEATURES"; exit 0 ;;
+  *wrong-features)
+    printf 'atp 0.7.0 source=%s features=atp-cli,unknown\n' "$ATP_SOURCE_EXPECT_PIN"; exit 0 ;;
+esac
+if [[ $host == win-* ]]; then
+  prefix='powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand '
+  [[ $1 == "$prefix"* ]]
+  encoded=${1#"$prefix"}
+  # Check that the controller streamed the actual staged installer before
+  # substituting a platform-independent installer for execution on Linux.
+  cmp - "$ATP_SOURCE_INPUTS/install.ps1"
+  python3 - "$encoded" <<'PY'
+import base64
+import sys
+encoded = sys.argv[1]
+assert len(encoded) + 66 < 8191
+source = base64.b64decode(encoded, validate=True).decode("utf-16-le")
+assert "[Console]::OpenStandardInput().CopyTo($file)" in source
+assert "SourceRevision = $revision" in source
+assert "Invoke-WebRequest" not in source
+PY
+  if [[ -n $ATP_TEST_POWERSHELL ]]; then
+    ATP_FIXTURE_HOST="$host" "$ATP_TEST_POWERSHELL" -NoLogo -NoProfile -NonInteractive \
+      -EncodedCommand "$encoded" < "$ATP_FLEET_TEST_WORK/source-installer.ps1"
+  else
+    case $host in *compile-fail|*stale|*version-exit) exit 1 ;; esac
+    printf '%s\t%s\t%s\n' "$host" "$ATP_SOURCE_EXPECT_PIN" "$ATP_SOURCE_EXPECT_FEATURES" >> "$ATP_FLEET_TEST_WORK/source.builds"
+    printf 'atp 0.7.0 source=%s features=%s\n' "$ATP_SOURCE_EXPECT_PIN" "$ATP_SOURCE_EXPECT_FEATURES"
+  fi
+else
+  ATP_FIXTURE_HOST="$host" bash -c "$1"
+fi
+if [[ ${ATP_SOURCE_MUTATE:-0} == 1 && $host == source-linux ]]; then
+  # Later hosts must use the snapshot taken before this first installation.
+  printf '%s\n' "$ATP_SOURCE_TAG_PIN" > "$ATP_SOURCE_ROOT/UPSTREAM_REV"
+  printf 'exit 91\n' > "$ATP_SOURCE_ROOT/install.sh"
+  printf 'throw "installer changed during rollout"\n' > "$ATP_SOURCE_ROOT/install.ps1"
+fi
+SSH
+
+  cat > "$source_bin/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+output=''
+url=''
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o) output=$2; shift 2 ;;
+    https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$ATP_FLEET_TEST_WORK/source.curl"
+[[ -z ${ATP_FIXTURE_HOST:-} ]] || { echo 'remote tried to resolve the source again' >&2; exit 93; }
+if [[ -n ${ATP_SOURCE_FAIL_DOWNLOAD:-} && $url == *"$ATP_SOURCE_FAIL_DOWNLOAD" ]]; then
+  [[ -z $output ]] || printf 'partial download' > "$output"
+  exit 22
+fi
+case $url in
+  */v0.7.0/UPSTREAM_REV) printf '%s\n' "${ATP_SOURCE_BAD_PIN:-$ATP_SOURCE_TAG_PIN}" ;;
+  */main/UPSTREAM_REV) printf '%s\n' "${ATP_SOURCE_BAD_PIN:-$ATP_SOURCE_DEFAULT_PIN}" ;;
+  */main/install.sh|*/main/install.ps1)
+    [[ -n $output ]]
+    if [[ ${ATP_SOURCE_EMPTY_INSTALLER:-0} == 1 ]]; then : > "$output"
+    else cp "$ATP_SOURCE_INPUTS/${url##*/}" "$output"; fi ;;
+  *) echo "unexpected source download: $url" >&2; exit 94 ;;
+esac
+CURL
+
+  cat > "$source_bin/git" <<'GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == init ]]; then mkdir -p "$3"; exit 0; fi
+[[ $1 == -C ]]
+directory=$2; shift 2
+case $1 in
+  remote) [[ $* == 'remote add origin https://github.com/Dicklesworthstone/asupersync' ]] ;;
+  fetch)
+    [[ $* == "fetch -q --depth 1 origin $ATP_SOURCE_EXPECT_PIN" ]]
+    printf '%s\n' "${!#}" > "$directory/fixture-revision" ;;
+  checkout) [[ $* == 'checkout -q FETCH_HEAD' ]] ;;
+  rev-parse)
+    if [[ $ATP_FIXTURE_HOST == source-checkout-mismatch ]]; then printf '%040d\n' 0
+    else cat "$directory/fixture-revision"; fi ;;
+  *) exit 95 ;;
+esac
+GIT
+
+  cat > "$source_bin/cargo" <<'CARGO'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $* == 'build --release --locked --bin atp '* ]]
+target=''; directory=''; features=''
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --target) target=$2; shift 2 ;;
+    --target-dir) directory=$2; shift 2 ;;
+    --features) features=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[[ -n $target && -n $directory && $features == "$ATP_SOURCE_EXPECT_FEATURES" ]]
+revision=$(cat fixture-revision)
+printf '%s\t%s\t%s\n' "$ATP_FIXTURE_HOST" "$revision" "$features" >> "$ATP_FLEET_TEST_WORK/source.builds"
+[[ $ATP_FIXTURE_HOST != source-compile-fail ]] || exit 42
+binary="$directory/$target/release/atp"
+mkdir -p "$(dirname "$binary")"
+version='atp 0.7.0'; version_status=0; key_status=0
+case $ATP_FIXTURE_HOST in
+  source-stale) version='atp 0.6.9' ;;
+  source-badversion) version='not an ATP executable' ;;
+  source-version-exit) version_status=42 ;;
+  source-key-fail) key_status=42 ;;
+esac
+cat > "$binary" <<EXE
+#!/bin/sh
+case "\${1:-}" in
+  --version) printf '%s\n' '$version'; exit $version_status ;;
+  rq-keygen) printf '%064d\n' 1; exit $key_status ;;
+  *) exit 1 ;;
+esac
+# source=$revision features=$features
+EXE
+chmod +x "$binary"
+CARGO
+
+  cat > "$source_bin/rustc" <<'RUSTC'
+#!/bin/sh
+if [ "$ATP_FIXTURE_HOST" = source-mac ]; then echo 'host: aarch64-apple-darwin'
+else echo 'host: x86_64-unknown-linux-gnu'; fi
+RUSTC
+  printf '#!/bin/sh\nexit 0\n' > "$source_bin/rustup"
+  chmod +x "$source_bin/"*
+
+  cat > "$work/source-installer.ps1" <<'PS'
+param([string]$SourceRevision, [string]$Dest, [string]$Version = '', [switch]$WithZstd, [switch]$Quiet, [switch]$Verify)
+$expectedDest = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)) '.local\bin'
+if ($Dest -cne $expectedDest -or -not $Quiet -or -not $Verify) { throw 'Incorrect source installer options' }
+if ($SourceRevision -cne $env:ATP_SOURCE_EXPECT_PIN -or $Version -cne $env:ATP_SOURCE_EXPECT_TAG) { throw 'Incorrect source revision or version' }
+$features = if ($WithZstd) { 'atp-cli,zstd' } else { 'atp-cli' }
+if ($features -cne $env:ATP_SOURCE_EXPECT_FEATURES) { throw 'Incorrect source features' }
+[IO.File]::AppendAllText((Join-Path $env:ATP_FLEET_TEST_WORK 'source.builds'), "$($env:ATP_FIXTURE_HOST)`t$SourceRevision`t$features`n")
+if ($env:ATP_FIXTURE_HOST -eq 'win-source-compile-fail') { exit 42 }
+PS
+  cat > "$HOME/.local/bin/atp.exe" <<'EXE'
+#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 2
+case "$ATP_FIXTURE_HOST" in
+  win-source-stale) echo 'atp 0.6.9' ;;
+  win-source-version-exit) echo 'atp 0.7.0'; exit 42 ;;
+  *) printf 'atp 0.7.0\r\n' ;;
+esac
+EXE
+  chmod +x "$HOME/.local/bin/atp.exe"
+
+  source_case() {
+    export ATP_SOURCE_EXPECT_PIN=$1 ATP_SOURCE_EXPECT_FEATURES=$2 ATP_SOURCE_EXPECT_TAG=$3
+    printf '%s\n' "$default_revision" > "$source_root/UPSTREAM_REV"
+    cp "$source_inputs/install.sh" "$source_inputs/install.ps1" "$source_root/"
+    : > "$work/source.builds"
+    : > "$work/source.curl"
+    : > "$work/source.ssh"
+  }
+  source_rows() {
+    local host
+    for host in "$@"; do
+      printf '%s\tOK\tatp 0.7.0 source=%s features=%s\n' "$host" "$ATP_SOURCE_EXPECT_PIN" "$ATP_SOURCE_EXPECT_FEATURES"
+    done
+  }
+  source_builds() {
+    local host
+    for host in "$@"; do
+      printf '%s\t%s\t%s\n' "$host" "$ATP_SOURCE_EXPECT_PIN" "$ATP_SOURCE_EXPECT_FEATURES"
+    done
+  }
+
+  source_case "$default_revision" atp-cli ''
+  rows=$(ATP_SOURCE_MUTATE=1 bash "$source_fleet" --from-source source-linux source-mac win-source)
+  test "$rows" = "$(source_rows source-linux source-mac win-source)"
+  test "$(cat "$work/source.builds")" = "$(source_builds source-linux source-mac win-source)"
+  test ! -s "$work/source.curl"
+
+  source_case "$explicit_revision" atp-cli,zstd ''
+  rows=$(bash "$source_fleet" --source-rev "$explicit_revision" --with-zstd source-linux win-source)
+  test "$rows" = "$(source_rows source-linux win-source)"
+  test "$(cat "$work/source.builds")" = "$(source_builds source-linux win-source)"
+  test ! -s "$work/source.curl"
+  grep -qx "# source=$explicit_revision features=atp-cli,zstd" "$HOME/.local/bin/atp"
+
+  source_case "$tagged_revision" atp-cli v0.7.0
+  rows=$(bash "$source_fleet" --version 0.7.0 --from-source source-linux win-source)
+  test "$rows" = "$(source_rows source-linux win-source)"
+  test "$(cat "$work/source.builds")" = "$(source_builds source-linux win-source)"
+  test "$(cat "$work/source.curl")" = 'https://raw.githubusercontent.com/Dicklesworthstone/atp/v0.7.0/UPSTREAM_REV'
+
+  source_case "$explicit_revision" atp-cli v0.7.0
+  rows=$(bash "$source_fleet" --source-rev "$explicit_revision" --version v0.7.0 source-linux win-source)
+  test "$rows" = "$(source_rows source-linux win-source)"
+  test ! -s "$work/source.curl"
+
+  # An installed skill lacks adjacent installers and a pin. Fetch each input
+  # once at the controller, never from the remote installation processes.
+  standalone_source="$work/source-standalone/skills/atp/scripts/fleet-install.sh"
+  mkdir -p "$(dirname "$standalone_source")"
+  cp "$fleet" "$standalone_source"
+  source_case "$default_revision" atp-cli ''
+  rows=$(bash "$standalone_source" --from-source source-linux win-source)
+  test "$rows" = "$(source_rows source-linux win-source)"
+  test "$(cat "$work/source.curl")" = 'https://raw.githubusercontent.com/Dicklesworthstone/atp/main/UPSTREAM_REV
+https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.sh
+https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.ps1'
+
+  source_case "$explicit_revision" atp-cli v0.7.0
+  failed_hosts=(source-compile-fail source-checkout-mismatch source-stale source-badversion
+    source-version-exit source-key-fail source-no-confirmation source-wrong-pin source-wrong-features
+    win-source-compile-fail win-source-stale win-source-version-exit win-source-no-confirmation win-source-wrong-pin)
+  if rows=$(bash "$source_fleet" --source-rev "$explicit_revision" --version v0.7.0 "${failed_hosts[@]}" source-offline source-linux); then
+    echo 'source fleet accepted a failed or unconfirmed build' >&2; exit 1
+  fi
+  expected=$(for host in "${failed_hosts[@]}"; do printf '%s\tFAILED\n' "$host"; done
+    printf 'source-offline\tUNREACHABLE\nsource-linux\tOK\n')
+  test "$(printf '%s\n' "$rows" | cut -f1,2)" = "$expected"
+  test ! -s "$work/source.curl"
+
+  source_case "$explicit_revision" atp-cli ''
+  python3 - "$source_fleet" "$bundle" "$explicit_revision" <<'PY'
+import subprocess
+import sys
+fleet, bundle, revision = sys.argv[1:]
+cases = [
+    ["--source-rev"], ["--source-rev", ""], ["--source-rev", "main"],
+    ["--source-rev", revision.upper()], ["--source-rev", revision + ";exit 0"],
+    ["--source-rev", revision, "--all", "source-linux"],
+    ["--from-source", "--version", "main", "source-linux"],
+    ["--from-source", "--offline", bundle, "source-linux"],
+    ["--with-zstd", "--offline", bundle, "source-linux"],
+    ["--from-source", "-oProxyCommand=bad"],
+]
+for args in cases:
+    result = subprocess.run(["bash", fleet, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert result.returncode == 2, (args, result.returncode, result.stdout, result.stderr)
+PY
+  test ! -s "$work/source.ssh" && test ! -s "$work/source.curl"
+  if ATP_SOURCE_BAD_PIN=main bash "$standalone_source" --from-source source-linux >/dev/null 2>&1; then exit 1; fi
+  test ! -s "$work/source.ssh"
+  if ATP_SOURCE_FAIL_DOWNLOAD=install.ps1 bash "$standalone_source" --source-rev "$explicit_revision" source-linux >/dev/null 2>&1; then exit 1; fi
+  test ! -s "$work/source.ssh"
+  if ATP_SOURCE_EMPTY_INSTALLER=1 bash "$standalone_source" --source-rev "$explicit_revision" source-linux >/dev/null 2>&1; then exit 1; fi
+  test ! -s "$work/source.ssh"
+  test -z "$(ls -A "$work/source-tmp")"
+  echo 'Source fleet tests passed for immutable pins/installers, codec features, version checks, mixed failures and preflight rejection.'
+)
 echo 'Fleet reports passed for Unix/Windows pinned/latest installs, failed downloads and executables, stale versions and mixed hosts.'
