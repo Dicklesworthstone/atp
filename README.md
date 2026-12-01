@@ -650,11 +650,14 @@ scripts/build-atp.sh --pinned --with-zstd
 bash install.sh --with-zstd
 ```
 
-With matching feature-enabled peers, start a normal TCP or QUIC receiver and
-add `--compress zstd --no-delta` to the corresponding `atp send` command.
-Use `--compress auto` to let the sender choose when to compress. QUIC still
-requires the usual certificate and trust settings. The v0.3.8 source pin
-predates the codec. Building from source compiles the full asupersync runtime.
+With matching feature-enabled peers, start a normal TCP receiver and add
+`--compress zstd` to `atp send`. TCP delta resync stays enabled: requested
+changed chunks are compressed and decoded through the same bounded worker
+queue as full transfers. For QUIC source-stream compression, use
+`--compress zstd --no-delta` with the usual certificate and trust settings.
+Use `--compress auto` to let either sender choose when to compress. The v0.3.8
+source pin predates the codec. Building from source compiles the full
+asupersync runtime.
 
 ### Pinned source and prebuilt release versions
 
@@ -687,6 +690,8 @@ release. Source builds have several deliberate behavior changes:
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
+| RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
+| Compressed TCP delta resync | Up to four scoped blocking jobs decode requested chunks in wire order, validating requested offsets and bounding each decode by its requested chunk size; content hashes and complete reconstruction still gate publication |
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
 | Native SDK upload results | `NativeUploadWriter::retained_report()` preserves a completed upload report and cleanup diagnostics even when late cancellation leaves the canonical task join cancelled |
 
