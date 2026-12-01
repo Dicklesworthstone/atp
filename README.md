@@ -499,7 +499,11 @@ skills/atp/scripts/check-report.sh --pair quic sender.json receiver.json
 ```
 
 It checks the endpoint roles, selected transport, matching transfer IDs, and
-commit and integrity flags. The loopback smoke test also compares the delivered
+commit and integrity flags. Explicit failure reasons, ambiguous JSON, and
+malformed counters cannot produce a passing verdict. When both reports include
+byte or file totals, those totals must agree; older reports that omit them
+remain supported. Native SDK send reports are also checked against their nested
+receive receipt. The loopback smoke test additionally compares the delivered
 file with its source.
 
 For a single transport, use `--transport tcp`, `--transport rq`, or

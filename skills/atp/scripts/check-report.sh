@@ -30,10 +30,23 @@ def verdict(code, detail):
     sys.exit(code)
 
 
+def unique_object(pairs):
+    report = {}
+    for key, value in pairs:
+        if key in report:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        report[key] = value
+    return report
+
+
+def invalid_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
 def read_report(fd, label):
     try:
         with open(fd, "rb") as stream:
-            report = json.load(stream)
+            report = json.load(stream, object_pairs_hook=unique_object, parse_constant=invalid_constant)
     except (OSError, ValueError, RecursionError) as exc:
         verdict(2, f"{label}: cannot read JSON report: {exc}")
     if not isinstance(report, dict):
@@ -41,7 +54,40 @@ def read_report(fd, label):
     return report
 
 
+def check_evidence(report, label):
+    # Native receipts represent success with no reason (absent or null).
+    # Do not let a commit flag erase an explicit failure, including one on
+    # the outer native report before it is unwrapped below.
+    for field in ("reason", "error"):
+        if field in report and report[field] is not None:
+            if not isinstance(report[field], str):
+                verdict(2, f"{label}: invalid {field}")
+            verdict(1, f"{label}: explicit {field} reported")
+
+    # Match the public u64/u32 counter schemas. In particular, JSON booleans
+    # are not counts even though Python considers bool a subclass of int.
+    counters = {"bytes_sent": 64, "bytes_received": 64, "files": 32,
+                "symbols_sent": 64, "symbols_accepted": 64, "feedback_rounds": 32,
+                "decode_count": 64, "decode_micros": 64}
+    for field, bits in counters.items():
+        if field in report:
+            value = report[field]
+            if type(value) is not int or not 0 <= value < 2**bits:
+                verdict(2, f"{label}: invalid {field}, expected an unsigned {bits}-bit integer")
+
+
+def compare_totals(sender, receiver, label):
+    # These are transfer payload bytes and selected file counts in all three
+    # CLI transports and native SendReport/ReceiveReceipt, including delta
+    # paths. Never compare them with encoded wire bytes or symbol counters.
+    # Omitted counters remain compatible with older minimal reports.
+    for sent, received in (("bytes_sent", "bytes_received"), ("files", "files")):
+        if sent in sender and received in receiver and sender[sent] != receiver[received]:
+            verdict(1, f"{label}: {sent}/{received} totals differ")
+
+
 def check_report(report, label, live_sender=False):
+    check_evidence(report, label)
     event = report.get("event")
     if event == "atp_bond_pull":
         # Surviving donors can finish after another donor has failed.
@@ -50,6 +96,7 @@ def check_report(report, label, live_sender=False):
         report = report.get("receiver")
         if not isinstance(report, dict) or report.get("event") != "atp_bond_receive":
             verdict(2, f"{label}: missing bonded receiver report")
+        check_evidence(report, f"{label} receiver")
         event = report["event"]
 
     send_events = ("atp_send", "atp_bond_donate")
@@ -57,7 +104,10 @@ def check_report(report, label, live_sender=False):
         event is None and "committed" not in report and isinstance(report.get("receipt"), dict)
     )
     if nested_receipt:
-        report = report["receipt"]
+        receipt = report["receipt"]
+        check_evidence(receipt, f"{label} receipt")
+        compare_totals(report, receipt, f"{label} and receipt")
+        report = receipt
     elif event is not None and event not in (*send_events, "atp_receive", "atp_bond_receive"):
         verdict(2, f"{label}: unrecognized transfer event")
 
@@ -92,6 +142,7 @@ if not tier:
     verdict(0, check_report(read_report(3, "report"), "report"))
 
 transfer_ids = []
+reports = []
 for fd, role, event in ((3, "sender", "atp_send"), (4, "receiver", "atp_receive")):
     report = read_report(fd, role)
     if report.get("event") != event:
@@ -105,7 +156,9 @@ for fd, role, event in ((3, "sender", "atp_send"), (4, "receiver", "atp_receive"
     if not isinstance(transfer_id, str) or not transfer_id:
         verdict(2, f"{role}: missing or invalid transfer_id")
     transfer_ids.append(transfer_id)
+    reports.append(report)
 if transfer_ids[0] != transfer_ids[1]:
     verdict(1, "sender and receiver transfer IDs differ")
+compare_totals(reports[0], reports[1], "sender and receiver")
 verdict(0, f"both endpoints committed the same {tier} transfer")
 PY
