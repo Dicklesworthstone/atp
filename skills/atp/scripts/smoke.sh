@@ -1,19 +1,62 @@
 #!/usr/bin/env bash
-# Loopback transfer: both receipts must pass and the bytes must match.
-# Usage: smoke.sh [--transport rq|tcp|quic|all] [path-to-atp-binary]
+# Exercise ATP with a fresh payload and verify both endpoint reports.
 set -eu
-usage() { echo "usage: smoke.sh [--transport rq|tcp|quic|all] [path-to-atp-binary]"; }
+usage() {
+  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH] [--remote-python python|python3]] [path-to-atp-binary]'
+}
+bad_usage() { usage >&2; exit 2; }
 transport=rq
-case ${1:-} in
-  --help|-h) usage; exit 0 ;;
-  --transport)
-    case ${2:-} in tcp|rq|quic|all) transport=$2 ;; *) usage >&2; exit 2 ;; esac
-    shift 2 ;;
-esac
-(( $# <= 1 )) || { usage >&2; exit 2; }
+peer=''
+address=''
+port=0
+remote_atp=''
+remote_python=python3
+peer_options=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --help|-h) usage; exit 0 ;;
+    --transport)
+      case ${2:-} in tcp|rq|quic|all) transport=$2 ;; *) bad_usage ;; esac
+      shift 2 ;;
+    --peer|--address|--port|--remote-atp|--remote-python)
+      [[ -n ${2:-} ]] || bad_usage
+      peer_options+=("$1" "$2")
+      case $1 in
+        --peer) peer=$2 ;;
+        --address) address=$2 ;;
+        --port) port=$2 ;;
+        --remote-atp) remote_atp=$2 ;;
+        --remote-python) remote_python=$2 ;;
+      esac
+      shift 2 ;;
+    --) shift; break ;;
+    -*) bad_usage ;;
+    *) break ;;
+  esac
+done
+(( $# <= 1 )) || bad_usage
+endpoint=127.0.0.1
+location=loopback
+if [[ -n ${peer_options[0]:-} ]]; then
+  [[ -n $peer && $peer != -* && $peer != *[[:space:]]* && -n $address ]] || bad_usage
+  [[ $remote_python == python3 || $remote_python == python ]] || bad_usage
+  [[ $port =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( port <= 65535 )) || bad_usage
+  endpoint=$(python3 - "$address" <<'IP'
+import ipaddress
+import sys
+
+ip = ipaddress.ip_address(sys.argv[1])
+if ip.is_unspecified or ip.is_multicast or "%" in sys.argv[1]:
+    sys.exit("use a unicast IP address reachable on the receiver")
+print(f"[{ip}]" if ip.version == 6 else ip)
+IP
+  ) || exit 2
+  location=peer
+fi
 ATP=${1:-atp}
 command -v "$ATP" >/dev/null || { echo "FAIL: '$ATP' not found (run install.sh)" >&2; exit 2; }
-CHECKER="$(cd "$(dirname "$0")" && pwd)/check-report.sh"
+SCRIPTS=$(cd "$(dirname "$0")" && pwd)
+CHECKER="$SCRIPTS/check-report.sh"
 TIMEOUT=${ATP_SMOKE_TIMEOUT:-60}
 [[ $TIMEOUT =~ ^[1-9][0-9]{0,5}$ ]] || { echo 'FAIL: invalid ATP_SMOKE_TIMEOUT' >&2; exit 2; }
 
@@ -21,8 +64,8 @@ if [[ $transport == all ]]; then
   status=0
   for tier in tcp rq quic; do
     echo "Testing $tier"
-    if ! bash "$0" --transport "$tier" "$ATP"; then
-      echo "FAIL: $tier loopback" >&2
+    if ! bash "$0" --transport "$tier" ${peer_options[@]+"${peer_options[@]}"} -- "$ATP"; then
+      echo "FAIL: $tier $location" >&2
       status=1
     fi
   done
@@ -63,10 +106,19 @@ send_args=(--transport "$transport")
 case $transport in
   rq)
     KEY=$("$ATP" rq-keygen) || fail 'rq-keygen'
-    recv_args+=(--rq-auth-key-hex "$KEY")
-    send_args+=(--rq-auth-key-hex "$KEY")
+    [[ $KEY =~ ^[[:xdigit:]]{64}$ ]] || fail 'invalid rq-keygen output'
+    export ATP_RQ_AUTH_KEY_HEX="$KEY"
+    # The zero-loss default can carry RQ payloads on the reliable stream.
+    if [[ -n $peer ]]; then send_args+=(--rq-round0-loss-pct 1); fi
     listener='rq control' ;;
-  tcp) listener=tcp ;;
+  tcp)
+    listener=tcp
+    if [[ -n $peer ]]; then
+      help=$("$ATP" send --help) || fail 'cannot inspect sender options'
+      if [[ " $help " =~ [[:space:]]--allow-plaintext[[:space:]] ]]; then
+        send_args+=(--allow-plaintext)
+      fi
+    fi ;;
   quic)
     command -v openssl >/dev/null || fail 'QUIC smoke requires openssl'
     # Give only this sender an ephemeral trust anchor for the localhost leaf.
@@ -101,19 +153,53 @@ CERT
 esac
 deadline=$((SECONDS + TIMEOUT))
 : > "$WORK/recv.err"
-"$ATP" recv "$WORK/out" --listen 127.0.0.1:0 "${recv_args[@]}" > "$WORK/recv.json" 2>"$WORK/recv.err" &
+if [[ -z $peer ]]; then
+  "$ATP" recv "$WORK/out" --listen 127.0.0.1:0 "${recv_args[@]}" > "$WORK/recv.json" 2>"$WORK/recv.err" &
+else
+  send_args+=(--no-delta --max-bytes 3145728)
+  # Send configuration and helper over SSH stdin. The transfer itself goes
+  # directly to the requested address. Only the receiver gets the leaf key.
+  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" > "$WORK/request" <<'CONFIG'
+import hashlib
+import os
+from pathlib import Path
+import sys
+
+work, transport, listen, timeout, binary = sys.argv[1:]
+root = Path(work)
+digest = hashlib.sha256((root / "in" / "payload.bin").read_bytes()).hexdigest()
+(root / "digest").write_text(digest, encoding="ascii")
+config = dict(transport=transport, listen=listen, timeout=int(timeout), binary=binary, sha256=digest)
+if transport == "rq":
+    config["rq_key"] = os.environ["ATP_RQ_AUTH_KEY_HEX"]
+elif transport == "quic":
+    config["cert"] = (root / "server.pem").read_text()
+    config["key"] = (root / "server.key").read_text()
+# ascii() emits a Python literal, including quoting and escaping paths and PEMs.
+print("cfg = " + ascii(config))
+CONFIG
+  cat "$SCRIPTS/peer-recv.py" >> "$WORK/request"
+  ssh -T -o BatchMode=yes -o ConnectTimeout=8 -- "$peer" \
+    "$remote_python -u -" \
+    < "$WORK/request" > "$WORK/recv.json" 2>"$WORK/recv.err" &
+fi
 RECV_PID=$!
 # Wait for ATP to announce its bound port. A TCP readiness probe would
 # consume the one connection accepted by --once.
 while :; do
-  PORT=$(sed -n "s/^atp: $listener listening on 127\\.0\\.0\\.1:\\([0-9][0-9]*\\)[, ].*/\\1/p" "$WORK/recv.err")
+  PORT=$(sed -n "s/^atp: $listener listening on [^ ]*:\\([0-9][0-9]*\\)[, ].*/\\1/p" "$WORK/recv.err")
   [[ -z $PORT ]] || break
   kill -0 "$RECV_PID" 2>/dev/null || fail 'receiver exited before listening'
   (( SECONDS < deadline )) || fail 'receiver startup timed out'
   sleep 0.1
 done
 
-"$ATP" send "$WORK/in/payload.bin" "127.0.0.1:$PORT" "${send_args[@]}" > "$WORK/send.json" 2>"$WORK/send.err" &
+[[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || fail 'invalid receiver port'
+[[ $port == 0 || $port == "$PORT" ]] || fail 'receiver bound an unexpected port'
+if [[ -n $peer ]]; then
+  started=$(python3 -c 'import time; print(round(time.monotonic()*1000))')
+fi
+"$ATP" send "$WORK/in/payload.bin" "$endpoint:$PORT" "${send_args[@]}" > "$WORK/send.json" 2>"$WORK/send.err" &
 SEND_PID=$!
 while [[ -n $SEND_PID || -n $RECV_PID ]]; do
   if [[ -n $SEND_PID ]] && ! kill -0 "$SEND_PID" 2>/dev/null; then
@@ -130,5 +216,24 @@ while [[ -n $SEND_PID || -n $RECV_PID ]]; do
 done
 
 "$CHECKER" --pair "$transport" "$WORK/send.json" "$WORK/recv.json" || fail 'endpoint receipts'
-cmp -s "$WORK/in/payload.bin" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
-echo "OK: 3 MiB loopback $transport transfer committed and byte-identical (port $PORT)"
+if [[ -z $peer ]]; then
+  cmp -s "$WORK/in/payload.bin" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
+  echo "OK: 3 MiB loopback $transport transfer committed and byte-identical (port $PORT)"
+else
+  if [[ $transport == rq ]]; then
+    python3 - "$WORK" <<'SYMBOLS' || fail 'RQ transfer lacks UDP symbol evidence'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+for name, field in (("send.json", "symbols_sent"), ("recv.json", "symbols_accepted")):
+    count = json.loads((root / name).read_bytes()).get(field)
+    if type(count) is not int or count <= 0:
+        sys.exit(f"{name} requires a positive {field} count")
+    print(f"{field}={count}")
+SYMBOLS
+  fi
+  ended=$(python3 -c 'import time; print(round(time.monotonic()*1000))')
+  echo "OK: 3 MiB $transport transfer to $peer ($endpoint:$PORT), SHA-256 $(cat "$WORK/digest"), $((ended-started)) ms from send start through verification"
+fi

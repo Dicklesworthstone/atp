@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Exercise the script and stdin protocol used on an SSH peer."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+HELPER = (Path(__file__).resolve().parents[1] / "skills/atp/scripts/peer-recv.py").read_bytes()
+SIZE = 3145728
+EXPECTED = hashlib.sha256(b"a" * SIZE).hexdigest()
+FAKE_RECEIVER = """\
+#!/usr/bin/env python3
+from pathlib import Path
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+if args == ["recv", "--help"]:
+    if os.environ.get("OLD_ATP"):
+        print("Usage: atp recv")
+    else:
+        print("  --allow-plaintext    permit TCP on a non-loopback address")
+    sys.exit(0)
+assert args[0] == "recv"
+out = Path(args[1])
+transport = args[args.index("--transport") + 1]
+assert args[args.index("--listen") + 1] == "127.0.0.1:0"
+assert args[args.index("--max-bytes") + 1] == "3145728"
+assert "--once" in args and "--no-delta" in args
+assert ("--allow-plaintext" in args) == (transport == "tcp" and not os.environ.get("OLD_ATP"))
+if transport == "rq":
+    assert os.environ["ATP_RQ_AUTH_KEY_HEX"] == "ab" * 32
+    assert "ab" * 32 not in args
+if transport == "quic":
+    assert Path(args[args.index("--server-cert") + 1]).read_text() == "test certificate"
+    key = Path(args[args.index("--server-key") + 1])
+    assert key.read_text() == "test key" and key.stat().st_mode & 0o077 == 0
+    assert "test key" not in args
+print("atp: listening", file=sys.stderr, flush=True)
+Path(os.environ["PID_FILE"]).write_text(str(os.getpid()))
+if os.environ["RESULT"] == "timeout":
+    time.sleep(90)
+byte = b"b" if os.environ["RESULT"] == "corrupt" else b"a"
+(out / "payload.bin").write_bytes(byte * 3145728)
+print('{"verified": true}')
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "fake receiver uses an executable Python shebang")
+class PeerReceiverTests(unittest.TestCase):
+    def run_receiver(self, transport, result="success", old=False):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            tmp = root / "work"
+            tmp.mkdir()
+            binary = root / "fake atp"
+            binary.write_text(FAKE_RECEIVER)
+            binary.chmod(0o755)
+            pid_file = root / "receiver.pid"
+            config = dict(binary=str(binary), transport=transport, listen="127.0.0.1:0",
+                          timeout=2 if result == "timeout" else 15, sha256=EXPECTED,
+                          rq_key="ab" * 32 if transport == "rq" else "",
+                          cert="test certificate", key="test key")
+            env = dict(os.environ, TMPDIR=str(tmp), PID_FILE=str(pid_file), RESULT=result,
+                       OLD_ATP="1" if old else "")
+            run = subprocess.run(
+                [sys.executable, "-u", "-"],
+                input=("cfg = " + ascii(config) + "\n").encode("ascii") + HELPER,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=25,
+            )
+            self.assertEqual(list(tmp.iterdir()), [])
+            self.assertIn(b"atp: listening", run.stderr)
+            if result == "timeout":
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text()), 0)
+            return run
+
+    def test_receivers(self):
+        for transport, old in [("tcp", False), ("tcp", True), ("rq", False), ("quic", False)]:
+            with self.subTest(transport=transport, old=old):
+                run = self.run_receiver(transport, old=old)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout), {"verified": True})
+
+    def test_corrupt_committed_bytes(self):
+        run = self.run_receiver("rq", result="corrupt")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"SHA-256 differs", run.stderr)
+        self.assertEqual(run.stdout, b"")
+
+    def test_timeout_reaps_listener(self):
+        run = self.run_receiver("tcp", result="timeout")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"timed out", run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

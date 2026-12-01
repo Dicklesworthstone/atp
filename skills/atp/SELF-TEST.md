@@ -50,3 +50,7 @@ requires OpenSSL to create a temporary CA and localhost certificate. The
 sender trusts that CA for this transfer. A matrix run attempts every transport
 and exits nonzero if any fails. `ATP_SMOKE_TIMEOUT` sets the startup and
 transfer deadline in seconds for each receiver (default 60).
+
+To test a remote install, use `scripts/smoke.sh --peer SSH_HOST --address IP --transport all` from the sender on a trusted network. SSH starts the receiver.
+The receiver hashes the delivered file after ATP exits. Choose
+`--transport quic` to test only the encrypted transport.

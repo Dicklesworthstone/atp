@@ -15,32 +15,54 @@ case "$args" in
   *' --transport quic '*) tier=quic; listener=quic ;;
   *' --transport rq '*) tier=rq; listener='rq control' ;;
 esac
+if [[ ${2:-} == --help ]]; then
+  echo '  --allow-plaintext    allow TCP on this interface'
+  exit 0
+fi
 case "$1" in
   --version) echo 'atp test' ;;
   rq-keygen) printf '%064d\n' 1 ;;
   recv)
     [[ $args == *' --listen 127.0.0.1:0 '* && $args == *' --once '* ]]
     case $tier in
-      rq) [[ $args == *' --rq-auth-key-hex '* ]] ;;
+      rq) [[ ${ATP_RQ_AUTH_KEY_HEX:-} =~ ^[[:xdigit:]]{64}$ ]] ;;
       quic) [[ $args == *' --server-cert '* && $args == *' --server-key '* ]] ;;
     esac
     printf '%s\n' "$$" > "$TEST_DIR/receiver.pid"
     printf '%s\n' "$2" > "$TEST_DIR/destination"
     echo "atp: $listener listening on 127.0.0.1:6543, dest $2" >&2
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
-    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test","committed":true}\n' "$tier" ;;
+    if [[ $TEST_MODE == peer* ]]; then
+      # The SSH helper checks the committed bytes as soon as recv exits.
+      while [[ ! -e "$2/done" ]]; do sleep 0.05; done
+    fi
+    accepted=1
+    if [[ $TEST_MODE == peer-no-udp ]]; then accepted=0; fi
+    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test","symbols_accepted":%s,"committed":true}\n' "$tier" "$accepted" ;;
   send)
     [[ $3 == 127.0.0.1:6543 ]]
     case $tier in
-      rq) [[ $args == *' --rq-auth-key-hex '* ]] ;;
+      rq) [[ ${ATP_RQ_AUTH_KEY_HEX:-} =~ ^[[:xdigit:]]{64}$ ]] ;;
       quic) [[ $args == *' --ca '* && $args == *' --server-name localhost '* ]] ;;
     esac
-    printf '%s\n' "$$" > "$TEST_DIR/sender.pid"
+    if [[ $TEST_MODE == peer* ]]; then
+      [[ $args == *' --no-delta '* && $args == *' --max-bytes 3145728 '* ]]
+      case $tier in
+        rq) [[ $args == *' --rq-round0-loss-pct 1 '* ]] ;;
+        tcp) [[ $args == *' --allow-plaintext '* ]] ;;
+      esac
+    fi
+    printf '%s\n' "$" > "$TEST_DIR/sender.pid"
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
     cp "$2" "$(cat "$TEST_DIR/destination")/payload.bin"
+    if [[ $TEST_MODE == peer* ]]; then
+      dest=$(cat "$TEST_DIR/destination")
+      if [[ $TEST_MODE == peer-corrupt ]]; then printf x >> "$dest/payload.bin"; fi
+      touch "$dest/done"
+    fi
     merkle=true
     if [[ $tier == rq && $TEST_MODE == bad_merkle ]]; then merkle=false; fi
-    printf '{"event":"atp_send","transport":"%s","transfer_id":"test","committed":true,"sha_ok":true,"merkle_ok":%s}\n' "$tier" "$merkle" ;;
+    printf '{"event":"atp_send","transport":"%s","transfer_id":"test","symbols_sent":1,"committed":true,"sha_ok":true,"merkle_ok":%s}\n' "$tier" "$merkle" ;;
 esac
 MOCK
 chmod +x "$mock"
@@ -71,3 +93,28 @@ if command -v openssl >/dev/null; then
   grep -Fq 'loopback quic transfer committed' "$work/out"
 fi
 echo 'loopback smoke failure checks passed'
+
+# Run the actual peer bootstrap through a local shell standing in for SSH.
+mkdir "$work/bin"
+cat > "$work/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+set -eu
+while [[ ${1:-} != -- ]]; do shift; done
+shift
+[[ $# == 2 && $1 == smoke-host ]]
+exec bash -c "$2"
+SSH
+chmod +x "$work/bin/ssh"
+export PATH="$work/bin:$PATH"
+peer_args=(--peer smoke-host --address 127.0.0.1 --remote-atp "$mock")
+TEST_MODE=peer "$smoke" "${peer_args[@]}" --transport rq "$mock" >"$work/out" 2>&1
+grep -Fq 'rq transfer to smoke-host (127.0.0.1:6543), SHA-256' "$work/out"
+if TEST_MODE=peer-corrupt "$smoke" "${peer_args[@]}" --transport tcp "$mock" >"$work/out" 2>&1; then
+  echo 'peer smoke accepted corrupt destination bytes' >&2; exit 1
+fi
+grep -Fq 'committed payload' "$work/out"
+if TEST_MODE=peer-no-udp "$smoke" "${peer_args[@]}" --transport rq "$mock" >"$work/out" 2>&1; then
+  echo 'peer smoke accepted no UDP symbol delivery' >&2; exit 1
+fi
+grep -Fq 'requires a positive symbols_accepted count' "$work/out"
+echo 'SSH peer setup, receipts and remote file checks passed'

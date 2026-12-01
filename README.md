@@ -489,6 +489,36 @@ For a single transport, use `--transport tcp`, `--transport rq`, or
 `--transport quic`. Running the script without flags tests authenticated RQ.
 A failed tier gives the full run a nonzero exit status.
 
+### Verify a transfer to another machine
+
+From this checkout on a Linux or macOS sender, choose an SSH host and the IP
+address that the receiver can bind and the sender can reach directly. For
+example, on a trusted test network:
+
+```bash
+skills/atp/scripts/smoke.sh --peer user@receiver --address 192.0.2.10 --transport all
+```
+
+SSH starts a one-shot receiver in a temporary directory and returns its
+receipt. ATP carries the 3 MiB payload directly between the hosts. Each tier
+gets fresh random bytes. A pass requires matching receipts and an independent
+SHA-256 check of the file on the receiver. RQ requests a 1% loss budget to
+exercise UDP and requires positive sent and accepted symbol counts. The output
+includes the payload digest and elapsed time from sender start through
+verification.
+
+Both hosts need Python 3.6+ and ATP. The sender needs noninteractive SSH and
+OpenSSL for QUIC. Use `--remote-atp PATH` to select the peer executable or
+`--remote-python python` if the remote Python 3 command is named `python`.
+By default the helper tries the per-user ATP install and then the peer's PATH.
+Pass `--port 8472` for a fixed listener port. RQ also needs direct access to
+the UDP ports negotiated by the receiver.
+
+Use `--transport quic` for an encrypted-only test. It provisions a temporary
+test certificate over SSH. The `all` run includes a plaintext TCP transfer and
+an authenticated RQ transfer. `ATP_SMOKE_TIMEOUT` bounds each tier (default
+60 seconds).
+
 ### Prebuilt binaries
 
 Beginning with v0.3.8, releases ship all seven archives below plus `SHA256SUMS`.
