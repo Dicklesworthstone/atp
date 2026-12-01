@@ -74,7 +74,7 @@ encoded, destination, host = sys.argv[1:]
 # Windows OpenSSH commonly launches through cmd.exe's 8191-character limit.
 assert len(encoded) + len('powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand ') < 8191
 source = base64.b64decode(encoded, validate=True).decode('utf-16-le')
-ref = 'main' if host == 'win-latest' else 'v0.3.8'
+ref = 'main' if host == 'win-latest' else '1df65ca1f483418ccdf9c6c977184a83df4df531'
 assert source.startswith("$tag = 'v0.3.8'\n$ref = '" + ref + "'\n")
 assert 'Quiet = $true; Verify = $true' in source
 assert "Join-Path $atpProfile '.local\\bin'" in source
@@ -151,7 +151,7 @@ param([string]$Payload)
 $ErrorActionPreference = 'Stop'
 function Invoke-WebRequest {
     param([switch]$UseBasicParsing, [int]$TimeoutSec, [string]$ErrorAction, [string]$Uri, [string]$OutFile)
-    $expectedRef = if ($env:ATP_FIXTURE_HOST -eq 'win-latest') { 'main' } else { 'v0.3.8' }
+    $expectedRef = if ($env:ATP_FIXTURE_HOST -eq 'win-latest') { 'main' } else { '1df65ca1f483418ccdf9c6c977184a83df4df531' }
     if ($Uri -cne "https://raw.githubusercontent.com/Dicklesworthstone/atp/$expectedRef/install.ps1") {
         throw "Unexpected installer URI: $Uri"
     }

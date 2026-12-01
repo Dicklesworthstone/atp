@@ -251,6 +251,47 @@ Assert-Contains "Checksum verification failed" $script:LastOutput "wrong checksu
 Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "wrong checksum changed the existing binary"
 Pass-Test "wrong checksum fails closed and preserves the existing binary"
 
+# Run the installer entry point through source selection, real PE validation
+# and atomic publication. Only the source acquisition/compiler is substituted.
+& {
+    $Dest = $installDest
+    $Version = "v1.2.3"
+    $WithZstd = $true
+    $Verify = $true
+    $Force = $false
+    $script:AtpQuiet = $true
+    $fixturePin = "c" * 40
+    $buildCalls = [Collections.Generic.List[string]]::new()
+    function Get-AtpRemoteText([string]$Uri) {
+        Assert-True ($Uri.EndsWith("/v1.2.3/UPSTREAM_REV")) "tagged source install fetched the wrong pin"
+        return $fixturePin
+    }
+    function Build-AtpFromSource([string]$WorkDir, [string]$Revision, [switch]$WithZstd) {
+        Assert-True (($Revision -ceq $fixturePin) -and $WithZstd) "incorrect source build revision or compression features"
+        $buildCalls.Add($WorkDir)
+        if ($failBuild) { throw "compiler fixture failed" }
+        $candidate = Join-Path $WorkDir "atp.exe"
+        [IO.File]::Copy($replacement, $candidate)
+        return $candidate
+    }
+    $replacement = Join-Path $script:TestRoot "source-atp.exe"
+    New-FixtureExecutable -Path $replacement -Version "1.2.3"
+    $failBuild = $true
+    Assert-Throws { Invoke-AtpInstaller } "compiler fixture failed" "failed source build succeeded"
+    Assert-True ((Get-FileHash -LiteralPath $installedExe).Hash -ceq $before) "failed source build replaced the installed binary"
+    $failBuild = $false
+    Invoke-AtpInstaller
+    Assert-True ($buildCalls.Count -eq 2) "same-version source install skipped the requested build"
+    Assert-True ((Get-FileHash -LiteralPath $replacement).Hash -ceq (Get-FileHash -LiteralPath $installedExe).Hash) "source build did not replace the existing executable"
+    foreach ($dir in $buildCalls) {
+        Assert-True (-not (Test-Path -LiteralPath $dir)) "installer left a source build directory behind"
+    }
+}
+# Later archive tests use the hash of the now-installed healthy version.
+$before = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
+Pass-Test "source installer rebuilds matching versions with Zstandard and preserves the binary on compiler failure"
+
+
 Invoke-InstallerProcess @("-Offline", $validZip, "-Checksum", ("f" * 64), "-Version", "v1.2.3", "-Dest", $installDest, "-Quiet")
 Assert-True ($script:LastExit -ne 0) "same-version install ignored an explicit checksum"
 Assert-Contains "Checksum verification failed" $script:LastOutput "wrong checksum must fail without Force"

@@ -82,6 +82,10 @@ fi
 
 install_windows() {
   local host=$1 tag=$2 ref=$3 encoded
+  # The v0.3.8 tag casts a binary SHA256SUMS response to decimal byte values.
+  # Use the first corrected installer revision; the archive and expected version
+  # still come from the requested v0.3.8 release.
+  if [ "$ref" = v0.3.8 ]; then ref=1df65ca1f483418ccdf9c6c977184a83df4df531; fi
   command -v iconv >/dev/null && command -v base64 >/dev/null || {
     echo 'Windows fleet installs require iconv and base64 on the local machine' >&2
     return 1
