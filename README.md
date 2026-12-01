@@ -512,9 +512,20 @@ cd atp || exit 1
 scripts/build-atp.sh --pinned          # → dist/atp
 ```
 
-`--features atp-cli` is the complete binary: it includes the TLS support the
-encrypted QUIC tier requires. Expect a substantial compile (it builds the full
-asupersync runtime).
+The default build includes TLS for QUIC. To enable negotiated Zstandard
+compression on the current source pin, build both endpoints with the codec:
+
+```bash
+scripts/build-atp.sh --pinned --with-zstd
+# Or install the same feature set from a checkout of main
+bash install.sh --with-zstd
+```
+
+With matching feature-enabled peers, start a normal TCP or QUIC receiver and
+add `--compress zstd --no-delta` to the corresponding `atp send` command.
+Use `--compress auto` to let the sender choose when to compress. QUIC still
+requires the usual certificate and trust settings. The v0.3.8 source pin
+predates the codec. Building from source compiles the full asupersync runtime.
 
 ### Pinned source and prebuilt release versions
 

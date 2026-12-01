@@ -297,7 +297,13 @@ fi
 assert_contains "/.atp-build." "$LAST_LOG_DIR/mv.log"
 assert_contains "$out_dir/atp" "$LAST_LOG_DIR/mv.log"
 assert_no_stage_files "$out_dir"
+assert_contains "--features atp-cli --target-dir" "$LAST_LOG_DIR/cargo.log"
 pass "successful native smoke atomically replaces the output"
+
+run_build native-zstd --with-zstd --out "$TEST_TMP/out-zstd"
+expect_rc 0 "native zstd build"
+assert_contains "--features atp-cli,zstd --target-dir" "$LAST_LOG_DIR/cargo.log"
+pass "zstd build enables both the CLI and transfer codec"
 
 for defaults in environment config; do
   out_dir="$TEST_TMP/out-$defaults-defaults"

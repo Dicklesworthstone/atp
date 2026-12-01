@@ -955,7 +955,30 @@ assert_contains "--target-dir $TEST_TMP/tmp-source-versioned/" "$LAST_SOURCE_LOG
 if grep -F "$LOCAL_SOURCE_PIN" "$LAST_SOURCE_LOG" >/dev/null 2>&1; then
   fail "versioned source install fetched the unrelated local pin"
 fi
+assert_contains "--features atp-cli --target-dir" "$LAST_SOURCE_LOG"
 pass "versioned source install uses the release pin and overrides inherited Cargo defaults"
+
+# The executable already has the requested version. The version string does
+# not report compiled features, so opting in must still invoke Cargo.
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+run_installer source-zstd --with-zstd --version v1.2.3 --dest "$dest" --verify --no-skill
+expect_rc 0 "zstd source install"
+assert_contains "--features atp-cli,zstd --target-dir" "$LAST_SOURCE_LOG"
+assert_contains "fetch -q --depth 1 origin $SOURCE_RELEASE_PIN" "$LAST_SOURCE_LOG"
+assert_contains "Self-test passed" "$LAST_OUTPUT"
+pass "zstd requests rebuild the pinned CLI even when the same version is installed"
+
+run_installer offline-zstd --with-zstd --offline "$FIXTURES/valid.tar.gz" --dest "$dest"
+expect_rc 2 "zstd with offline archive"
+assert_contains "--with-zstd requires a source build" "$LAST_OUTPUT"
+assert_no_network
+RUN_ARTIFACT_URL="https://invalid.test/atp.tar.gz"
+run_installer custom-zstd --with-zstd --dest "$dest"
+expect_rc 2 "zstd with custom archive"
+assert_contains "--with-zstd requires a source build" "$LAST_OUTPUT"
+assert_no_network
+pass "zstd requests reject conflicting offline and custom archives"
 
 RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
 RUN_SOURCE_CONFIG="$TEST_TMP/source-cargo-config.toml"

@@ -11,6 +11,7 @@
 #   scripts/build-atp.sh                 # build from ./upstream symlink if present,
 #                                        # otherwise clone the pinned rev to a temp dir
 #   scripts/build-atp.sh --pinned        # always clone the pinned UPSTREAM_REV
+#   scripts/build-atp.sh --with-zstd     # enable negotiated transfer compression
 #   scripts/build-atp.sh --out DIR       # copy the built binary to DIR (default ./dist)
 #   scripts/build-atp.sh --target TRIPLE # target build (also requires its linker/C toolchain)
 #
@@ -26,11 +27,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 OUT_DIR="$REPO_ROOT/dist"
 PINNED=0
+BUILD_FEATURES=atp-cli
 TARGET=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --pinned) PINNED=1; shift ;;
+    --with-zstd) BUILD_FEATURES=atp-cli,zstd; shift ;;
     --out)
       [ "$#" -ge 2 ] || { echo "--out requires a directory" >&2; exit 2; }
       OUT_DIR="$2"
@@ -41,7 +44,7 @@ while [ $# -gt 0 ]; do
       TARGET="$2"
       shift 2
       ;;
-    -h|--help) sed -n '2,20p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
 done
@@ -95,7 +98,7 @@ else
   echo "==> hermetic CARGO_HOME: $CARGO_HOME"
 fi
 
-BUILD_ARGS=(build --release --locked --bin atp --features atp-cli)
+BUILD_ARGS=(build --release --locked --bin atp --features "$BUILD_FEATURES")
 HOST_TARGET="$(cd "$SRC" && rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
 if [ -z "$HOST_TARGET" ]; then
   echo "could not determine the active Rust host target" >&2

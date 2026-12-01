@@ -16,6 +16,7 @@
 #   --verify           Run a post-install self-test
 #   --from-source      Build from the pinned asupersync source instead of
 #                      downloading a prebuilt binary (slow: full Rust build)
+#   --with-zstd        Build from source with negotiated zstd transfer compression
 #   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
 #   --checksum SHA256  Expected archive SHA-256 (required for offline/custom
 #                      artifacts unless --no-verify is used)
@@ -44,6 +45,7 @@ QUIET=0
 VERIFY=0
 FROM_SOURCE=0
 FROM_SOURCE_EXPLICIT=0
+BUILD_FEATURES=atp-cli
 SYSTEM=0
 NO_GUM=0
 NO_CHECKSUM=0
@@ -160,6 +162,7 @@ Options:
   --easy-mode        Auto-update PATH in shell rc files
   --verify           Run a post-install self-test
   --from-source      Build from pinned asupersync source (slow: full Rust build)
+  --with-zstd        Build from source with negotiated zstd transfer compression
   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
   --checksum SHA256  Expected archive SHA-256 (offline/custom artifacts)
   --quiet            Suppress non-error output
@@ -313,6 +316,7 @@ while [ $# -gt 0 ]; do
     --easy-mode) EASY=1; shift ;;
     --verify) VERIFY=1; shift ;;
     --from-source) FROM_SOURCE=1; FROM_SOURCE_EXPLICIT=1; shift ;;
+    --with-zstd) BUILD_FEATURES=atp-cli,zstd; shift ;;
     --offline) require_option_value "$1" $# "${2:-}"; OFFLINE_TARBALL="$2"; shift 2 ;;
     --checksum) require_option_value "$1" $# "${2:-}"; CHECKSUM="$2"; shift 2 ;;
     --quiet) QUIET=1; shift ;;
@@ -330,6 +334,17 @@ done
 if [ "$UNINSTALL_SKILL" -eq 1 ]; then
   uninstall_skill_copies
   exit 0
+fi
+
+if [ "$BUILD_FEATURES" = atp-cli,zstd ]; then
+  if [ -n "$OFFLINE_TARBALL" ] || [ -n "$ARTIFACT_URL" ]; then
+    err "--with-zstd requires a source build and cannot be combined with --offline or ARTIFACT_URL"
+    exit 2
+  fi
+  FROM_SOURCE=1
+  FROM_SOURCE_EXPLICIT=1
+  # The installed version string does not distinguish compiled feature sets.
+  FORCE_INSTALL=1
 fi
 
 if [ -z "$DEST" ]; then
@@ -1085,10 +1100,10 @@ build_from_source() {
     err "Could not determine the active Rust host target"
     exit 1
   fi
-  info "Compiling atp (release, --features atp-cli)..."
+  info "Compiling atp (release, --features $BUILD_FEATURES)..."
   # Override inherited build.target and target-dir settings so a successful
   # source build always produces the native executable we validate and install.
-  (cd "$src" && cargo build --release --locked --bin atp --features atp-cli \
+  (cd "$src" && cargo build --release --locked --bin atp --features "$BUILD_FEATURES" \
     --target-dir "$src/target" --target "$host_target")
   BIN="$src/target/$host_target/release/atp"
 }
