@@ -633,6 +633,8 @@ release. Source builds have several deliberate behavior changes:
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
+| Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
+| Native SDK upload results | `NativeUploadWriter::retained_report()` preserves a completed upload report and cleanup diagnostics even when late cancellation leaves the canonical task join cancelled |
 
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
@@ -663,6 +665,52 @@ The fluent SDK builder accepts
 `BondedTransfer::donate(source, address).donor_bandwidth_limit(Some(8388608))`;
 passing `None` clears the cap. Receiver builders reject a donor cap instead of
 silently ignoring it.
+
+### Selective transfers in the pinned source
+
+Use repeatable `--exclude` patterns to leave build output, caches, and other
+unwanted paths out of a transfer. Preview the selected tree before sending:
+
+```bash
+atp send ./project 127.0.0.1:8472 \
+  --exclude 'target/' --exclude '.git/' --exclude '*.tmp' --dry-run
+```
+
+Remove `--dry-run` to send that selection to a listening receiver. The same
+selection works with `--transport rq`, `quic`, and `auto`; those transports
+keep their normal authentication and TLS requirements.
+
+| Pattern | Meaning |
+|---------|---------|
+| `target/` | Skip directories named `target` at any depth, including their contents |
+| `*.tmp` | Skip matching basenames at any depth |
+| `/secrets.json` | Skip only `secrets.json` directly inside the source root |
+| `assets/**` | Skip paths under `assets`, relative to the source root |
+
+Patterns support `*`, `?`, and `**`. A leading or internal slash anchors a
+pattern to the source root; a trailing slash selects directories. Quote globs
+so the shell passes them to ATP unchanged. The source directory's own name
+is outside this relative namespace.
+
+Excluded directories are pruned before their children are read or validated.
+Selection also precedes metadata capture, hardlink discovery, packing,
+hashing, and delta preparation. Dry-run output and source byte limits use the
+selected entries. Physical empty directories can still be transferred;
+excluding all children of a nonempty directory does not manufacture an empty
+directory entry. A directory with every child excluded remains a valid empty
+root transfer. Excluding an explicitly named single file returns an error
+before connecting.
+
+Exclusions do not delete paths already present at the receiver. The library's
+additive filtered send and integrity-root APIs also accept ordered
+`FilterSet` rules; existing APIs keep their unfiltered defaults.
+
+For native SDK uploads, keep both terminal facts when deciding whether to
+retry: `finish()` retains the canonical task result, while
+`retained_report()` can expose a known peer commit and any spool-cleanup
+failure after a cancelled join. It is populated only when the upload returned
+its report; cancellation or a panic before that point cannot manufacture a
+receipt.
 
 ---
 
