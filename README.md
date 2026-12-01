@@ -554,6 +554,22 @@ cd atp || exit 1
 scripts/build-atp.sh --pinned          # → dist/atp
 ```
 
+On native Windows x64, install Git, rustup with the MSVC toolchain, and the
+Visual Studio C++ build tools with a Windows SDK. From a checkout of this
+repository, run:
+
+```powershell
+.\install.ps1 -FromSource -Verify
+# To build with the Zstandard codec on the current source pin:
+.\install.ps1 -WithZstd -Verify
+```
+
+An unversioned source install uses the checkout's `UPSTREAM_REV`. When run
+from a downloaded script block, it reads the pin from ATP's `main`.
+`-FromSource -Version v0.3.8` selects the source recorded for that release.
+Source installs rebuild on every invocation and verify the staged executable
+before replacing an existing installation.
+
 The default build includes TLS for QUIC. To enable negotiated Zstandard
 compression on the current source pin, build both endpoints with the codec:
 

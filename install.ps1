@@ -21,6 +21,8 @@ param(
     [string]$Dest = "",
     [string]$Offline = "",
     [string]$Checksum = "",
+    [switch]$FromSource,
+    [switch]$WithZstd,
     [switch]$EasyMode,
     [switch]$Verify,
     [switch]$Force,
@@ -38,6 +40,10 @@ $script:AtpAsset = "atp-x86_64-pc-windows-msvc.zip"
 $script:AtpBinary = "atp.exe"
 $script:AtpMaxArchiveEntryBytes = 134217728L
 $script:AtpMaxArchiveTotalBytes = 135266304L
+$script:AtpInstallerDirectory = ""
+if ($MyInvocation.MyCommand -is [System.Management.Automation.ExternalScriptInfo]) {
+    $script:AtpInstallerDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
 
 function Write-AtpInfo {
     param([string]$Message)
@@ -66,12 +72,16 @@ atp installer for native Windows x64
 Usage:
   install.ps1 [-Version vX.Y.Z] [-Dest DIR] [-EasyMode] [-Verify] [-Force]
   install.ps1 -Offline ZIP [-Checksum SHA256] [-Version vX.Y.Z] [-Dest DIR]
+  install.ps1 -FromSource [-WithZstd] [-Version vX.Y.Z] [-Dest DIR]
 
 Options:
   -Version TAG     Install a stable release tag (default: latest release)
   -Dest DIR        Install directory (default: %USERPROFILE%\.local\bin)
   -Offline ZIP     Install the exact Windows release ZIP without network access
   -Checksum HEX    Expected archive SHA-256 (required unless a sibling checksum exists)
+  -FromSource      Build the upstream commit pinned by this checkout or main.
+                   With -Version, use that release's UPSTREAM_REV.
+  -WithZstd        Build from source with negotiated Zstandard compression
   -EasyMode        Add the destination to the persistent User PATH
   -Verify          Run an additional post-install version and rq-keygen self-test
   -Force           Reinstall even when the requested version is already present
@@ -216,6 +226,65 @@ function Get-AtpRemoteText {
     } finally {
         $ProgressPreference = $oldProgress
     }
+}
+
+function Get-AtpSourceRevision {
+    param([string]$VersionTag = "")
+
+    $pinPath = ""
+    if (-not $VersionTag -and $script:AtpInstallerDirectory) {
+        $pinPath = Join-Path $script:AtpInstallerDirectory "UPSTREAM_REV"
+    }
+    if ($pinPath -and [IO.File]::Exists($pinPath)) {
+        $raw = [IO.File]::ReadAllText($pinPath)
+    } else {
+        $ref = if ($VersionTag) { Normalize-AtpVersionTag $VersionTag } else { "main" }
+        $raw = Get-AtpRemoteText "https://raw.githubusercontent.com/$($script:AtpOwner)/$($script:AtpRepo)/$ref/UPSTREAM_REV"
+    }
+    $revision = ([string]$raw).Trim()
+    if ($revision -cnotmatch '^[0-9a-f]{40}$') {
+        throw "UPSTREAM_REV must contain one lowercase 40-hex commit SHA"
+    }
+    return $revision
+}
+
+function Invoke-AtpBuildCommand {
+    param([string]$Program, [string[]]$Arguments)
+
+    $command = Get-Command -Name $Program -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    & $command.Path @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Program $($Arguments[0]) failed with exit $LASTEXITCODE" }
+}
+
+function Build-AtpFromSource {
+    param([string]$WorkDir, [string]$Revision, [switch]$WithZstd)
+
+    $source = Join-Path $WorkDir "asupersync"
+    $target = "x86_64-pc-windows-msvc"
+    $targetDir = Join-Path $WorkDir "target"
+    $features = if ($WithZstd) { "atp-cli,zstd" } else { "atp-cli" }
+    New-Item -ItemType Directory -Path $source | Out-Null
+    Push-Location -LiteralPath $source
+    try {
+        Write-AtpInfo "Fetching asupersync at $Revision"
+        Invoke-AtpBuildCommand git @("init", "-q") | Out-Host
+        Invoke-AtpBuildCommand git @("remote", "add", "origin", "https://github.com/$($script:AtpOwner)/asupersync") | Out-Host
+        Invoke-AtpBuildCommand git @("fetch", "-q", "--depth", "1", "origin", $Revision) | Out-Host
+        Invoke-AtpBuildCommand git @("checkout", "-q", "--detach", "FETCH_HEAD") | Out-Host
+        $head = Invoke-AtpBuildCommand git @("rev-parse", "HEAD")
+        if (($head -join "`n").Trim() -cne $Revision) { throw "Checked-out source does not match UPSTREAM_REV" }
+
+        # Run rustup and Cargo inside the pinned tree so its toolchain file is
+        # honored. The explicit target and scratch directory select this build's
+        # executable even when the user has set Cargo target/output defaults.
+        Invoke-AtpBuildCommand rustup @("target", "add", $target) | Out-Host
+        Write-AtpInfo "Compiling atp with $features for $target"
+        Invoke-AtpBuildCommand cargo @("build", "--release", "--locked", "--bin", "atp",
+            "--features", $features, "--target", $target, "--target-dir", $targetDir) | Out-Host
+    } finally {
+        Pop-Location
+    }
+    return Join-Path $targetDir "$target/release/atp.exe"
 }
 
 function Assert-AtpFileHash {
@@ -571,6 +640,12 @@ function Invoke-AtpInstaller {
     if (-not (Test-AtpWindows)) { throw "install.ps1 is for native Windows; use install.sh on Linux, macOS, or WSL" }
     $targetTriple = Get-AtpWindowsTarget
     if ($targetTriple -cne "x86_64-pc-windows-msvc") { throw "Unsupported release target: $targetTriple" }
+    $sourceMode = $FromSource -or $WithZstd
+    $offlineMode = -not [string]::IsNullOrWhiteSpace($Offline)
+    $hasChecksum = -not [string]::IsNullOrWhiteSpace($Checksum)
+    if ($sourceMode -and ($offlineMode -or $hasChecksum)) {
+        throw "Source builds cannot use -Offline or an archive -Checksum"
+    }
 
     $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
     if ([string]::IsNullOrWhiteSpace($profile)) { $profile = $HOME }
@@ -596,8 +671,6 @@ function Invoke-AtpInstaller {
     $targetPath = Join-Path $destination $script:AtpBinary
     Assert-AtpInstallTarget $targetPath
 
-    $offlineMode = -not [string]::IsNullOrWhiteSpace($Offline)
-    $hasChecksum = -not [string]::IsNullOrWhiteSpace($Checksum)
     if ($hasChecksum -and -not $offlineMode) {
         throw "-Checksum is only accepted with -Offline"
     }
@@ -607,7 +680,7 @@ function Invoke-AtpInstaller {
     $versionTag = ""
     if (-not [string]::IsNullOrWhiteSpace($Version) -and -not [string]::Equals($Version, "latest", [StringComparison]::OrdinalIgnoreCase)) {
         $versionTag = Normalize-AtpVersionTag $Version
-    } elseif (-not $offlineMode) {
+    } elseif (-not $offlineMode -and (-not $sourceMode -or $Version -eq "latest")) {
         $versionTag = Get-AtpLatestVersionTag
     }
 
@@ -615,7 +688,7 @@ function Invoke-AtpInstaller {
     $lockPath = Join-Path $destination ".atp-install.lock"
     $tempRoot = ""
     try {
-        if (-not $Force -and -not $hasChecksum -and -not [string]::IsNullOrWhiteSpace($versionTag) -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+        if (-not $sourceMode -and -not $Force -and -not $hasChecksum -and -not [string]::IsNullOrWhiteSpace($versionTag) -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
             try {
                 $existing = Test-AtpExecutable -Path $targetPath -ExpectedVersionTag $versionTag
                 Write-AtpOk "$($existing.VersionLine) is already installed at $targetPath"
@@ -632,31 +705,32 @@ function Invoke-AtpInstaller {
 
         $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("atp-install-{0}" -f [Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $tempRoot | Out-Null
-        $archivePath = Join-Path $tempRoot $script:AtpAsset
-        $expectedHash = ""
-
-        if ($offlineMode) {
-            $offlinePath = [IO.Path]::GetFullPath($Offline)
-            if (-not (Test-Path -LiteralPath $offlinePath -PathType Leaf)) {
-                throw "Offline archive not found: $offlinePath"
-            }
-            if (-not [string]::Equals([IO.Path]::GetFileName($offlinePath), $script:AtpAsset, [StringComparison]::Ordinal)) {
-                throw "Offline archive must be named '$($script:AtpAsset)'"
-            }
-            $expectedHash = Get-AtpOfflineChecksum -Archive $offlinePath -ExplicitChecksum $Checksum
-            [IO.File]::Copy($offlinePath, $archivePath, $false)
-            Write-AtpInfo "Installing from offline archive $offlinePath"
+        if ($sourceMode) {
+            $revision = Get-AtpSourceRevision -VersionTag $versionTag
+            $binaryPath = Build-AtpFromSource -WorkDir $tempRoot -Revision $revision -WithZstd:$WithZstd
         } else {
-            $artifactUrl = Get-AtpArtifactUrl $versionTag
-            Invoke-AtpDownload -Uri $artifactUrl -OutFile $archivePath
-            $manifestUrl = "https://github.com/$($script:AtpOwner)/$($script:AtpRepo)/releases/download/$versionTag/SHA256SUMS"
-            $manifestText = Get-AtpRemoteText -Uri $manifestUrl
-            $expectedHash = Resolve-AtpManifestHash -Content $manifestText -AssetName $script:AtpAsset
+            $archivePath = Join-Path $tempRoot $script:AtpAsset
+            if ($offlineMode) {
+                $offlinePath = [IO.Path]::GetFullPath($Offline)
+                if (-not (Test-Path -LiteralPath $offlinePath -PathType Leaf)) {
+                    throw "Offline archive not found: $offlinePath"
+                }
+                if (-not [string]::Equals([IO.Path]::GetFileName($offlinePath), $script:AtpAsset, [StringComparison]::Ordinal)) {
+                    throw "Offline archive must be named '$($script:AtpAsset)'"
+                }
+                $expectedHash = Get-AtpOfflineChecksum -Archive $offlinePath -ExplicitChecksum $Checksum
+                [IO.File]::Copy($offlinePath, $archivePath, $false)
+                Write-AtpInfo "Installing from offline archive $offlinePath"
+            } else {
+                $artifactUrl = Get-AtpArtifactUrl $versionTag
+                Invoke-AtpDownload -Uri $artifactUrl -OutFile $archivePath
+                $manifestUrl = "https://github.com/$($script:AtpOwner)/$($script:AtpRepo)/releases/download/$versionTag/SHA256SUMS"
+                $manifestText = Get-AtpRemoteText -Uri $manifestUrl
+                $expectedHash = Resolve-AtpManifestHash -Content $manifestText -AssetName $script:AtpAsset
+            }
+            Assert-AtpFileHash -Path $archivePath -Expected $expectedHash
+            $binaryPath = Expand-AtpArchive -Archive $archivePath -Destination (Join-Path $tempRoot "extract")
         }
-
-        Assert-AtpFileHash -Path $archivePath -Expected $expectedHash
-        $extractPath = Join-Path $tempRoot "extract"
-        $binaryPath = Expand-AtpArchive -Archive $archivePath -Destination $extractPath
         $validated = Test-AtpExecutable -Path $binaryPath -ExpectedVersionTag $versionTag
         Install-AtpAtomically -Source $binaryPath -Target $targetPath -ExpectedVersionTag $versionTag
         Write-AtpOk "Installed $($validated.VersionLine) to $targetPath"
