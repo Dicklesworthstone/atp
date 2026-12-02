@@ -33,7 +33,15 @@ out = Path(args[1])
 transport = args[args.index("--transport") + 1]
 assert args[args.index("--listen") + 1] == "127.0.0.1:0"
 assert args[args.index("--max-bytes") + 1] == "3145728"
-assert "--once" in args and "--no-delta" in args
+strict = os.environ.get("STRICT_RQ") == "1"
+assert "--once" in args
+assert ("--no-delta" in args) == (not strict)
+assert ("--rq-authenticated-control" in args) == strict
+if strict:
+    assert transport == "rq"
+    if os.environ.get("OLD_ATP"):
+        print("unknown option --rq-authenticated-control", file=sys.stderr)
+        sys.exit(2)
 assert ("--allow-plaintext" in args) == (transport == "tcp" and not os.environ.get("OLD_ATP"))
 if transport == "rq":
     assert os.environ["ATP_RQ_AUTH_KEY_HEX"] == "ab" * 32
@@ -55,7 +63,7 @@ print('{"verified": true}')
 
 @unittest.skipUnless(os.name == "posix", "fake receiver uses an executable Python shebang")
 class PeerReceiverTests(unittest.TestCase):
-    def run_receiver(self, transport, result="success", old=False):
+    def run_receiver(self, transport, result="success", old=False, strict=False):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             tmp = root / "work"
@@ -67,16 +75,20 @@ class PeerReceiverTests(unittest.TestCase):
             config = dict(binary=str(binary), transport=transport, listen="127.0.0.1:0",
                           timeout=2 if result == "timeout" else 15, sha256=EXPECTED,
                           rq_key="ab" * 32 if transport == "rq" else "",
+                          rq_authenticated_control=strict,
                           cert="test certificate", key="test key")
             env = dict(os.environ, TMPDIR=str(tmp), PID_FILE=str(pid_file), RESULT=result,
-                       OLD_ATP="1" if old else "")
+                       OLD_ATP="1" if old else "", STRICT_RQ="1" if strict else "")
             run = subprocess.run(
                 [sys.executable, "-u", "-"],
                 input=("cfg = " + ascii(config) + "\n").encode("ascii") + HELPER,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=25,
             )
             self.assertEqual(list(tmp.iterdir()), [])
-            self.assertIn(b"atp: listening", run.stderr)
+            if old and strict:
+                self.assertFalse(pid_file.exists())
+            else:
+                self.assertIn(b"atp: listening", run.stderr)
             if result == "timeout":
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int(pid_file.read_text()), 0)
@@ -88,6 +100,31 @@ class PeerReceiverTests(unittest.TestCase):
                 run = self.run_receiver(transport, old=old)
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(json.loads(run.stdout), {"verified": True})
+
+    def test_strict_rq_receiver(self):
+        run = self.run_receiver("rq", strict=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), {"verified": True})
+
+    def test_strict_rq_never_downgrades_for_an_old_binary(self):
+        run = self.run_receiver("rq", strict=True, old=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.stdout, b"")
+        self.assertIn(b"unknown option --rq-authenticated-control", run.stderr)
+
+    def test_invalid_strict_mode_fails_before_starting_a_binary(self):
+        for transport, strict in [("tcp", True), ("quic", True), ("rq", "true"), ("rq", 1)]:
+            with self.subTest(transport=transport, strict=strict):
+                config = dict(binary="/must-not-run", transport=transport,
+                              rq_authenticated_control=strict)
+                run = subprocess.run(
+                    [sys.executable, "-u", "-"],
+                    input=("cfg = " + ascii(config) + "\n").encode("ascii") + HELPER,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                )
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, b"")
+                self.assertIn(b"rq_authenticated_control must be a boolean and requires RQ", run.stderr)
 
     def test_corrupt_committed_bytes(self):
         run = self.run_receiver("rq", result="corrupt")

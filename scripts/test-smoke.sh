@@ -25,6 +25,18 @@ if [[ ${2:-} == --help ]]; then
   echo '  --allow-plaintext    allow TCP on this interface'
   exit 0
 fi
+if [[ $1 == recv || $1 == send ]]; then
+  if [[ $tier == rq && ${TEST_STRICT_RQ:-0} == 1 ]]; then
+    [[ $args == *' --rq-authenticated-control '* && $args != *' --no-delta '* ]]
+    if [[ $TEST_MODE == peer-strict-legacy && $1 == recv ]]; then
+      printf x >> "$TEST_DIR/legacy-attempts"
+      echo 'unknown option --rq-authenticated-control' >&2
+      exit 2
+    fi
+  else
+    [[ $args != *' --rq-authenticated-control '* ]]
+  fi
+fi
 case "$1" in
   --version) echo 'atp test' ;;
   rq-keygen) printf '%064d\n' 1 ;;
@@ -42,7 +54,7 @@ case "$1" in
     # Exiting immediately after the listening line races startup observation.
     while [[ ! -e "$2/done" ]]; do sleep 0.05; done
     accepted=1
-    if [[ $TEST_MODE == peer-no-udp ]]; then accepted=0; fi
+    if [[ $TEST_MODE == peer-no-udp || $TEST_MODE == no-udp ]]; then accepted=0; fi
     printf '{"event":"atp_receive","transport":"%s","transfer_id":"test","symbols_accepted":%s,"committed":true}\n' "$tier" "$accepted" ;;
   send)
     [[ $3 == 127.0.0.1:6543 ]]
@@ -51,7 +63,10 @@ case "$1" in
       quic) [[ $args == *' --ca '* && $args == *' --server-name localhost '* ]] ;;
     esac
     if [[ $TEST_MODE == peer* ]]; then
-      [[ $args == *' --no-delta '* && $args == *' --max-bytes 3145728 '* ]]
+      [[ $args == *' --max-bytes 3145728 '* ]]
+      if [[ $tier != rq || ${TEST_STRICT_RQ:-0} != 1 ]]; then
+        [[ $args == *' --no-delta '* ]]
+      fi
       case $tier in
         rq) [[ $args == *' --rq-round0-loss-pct 1 '* ]] ;;
         tcp) [[ $args == *' --allow-plaintext '* ]] ;;
@@ -90,6 +105,18 @@ done
 if "$smoke" --transport udp "$mock" > "$work/out" 2>&1; then
   echo 'smoke accepted an unknown transport' >&2; exit 1
 fi
+TEST_MODE=success TEST_STRICT_RQ=1 "$smoke" --rq-authenticated-control "$mock" >"$work/out" 2>&1
+grep -Fq 'loopback rq transfer committed' "$work/out"
+if TEST_MODE=no-udp TEST_STRICT_RQ=1 "$smoke" --rq-authenticated-control "$mock" >"$work/out" 2>&1; then
+  echo 'strict loopback smoke accepted no UDP symbol delivery' >&2; exit 1
+fi
+grep -Fq 'requires a positive symbols_accepted count' "$work/out"
+for tier in tcp quic; do
+  if "$smoke" --transport "$tier" --rq-authenticated-control /must-not-run >"$work/out" 2>&1; then
+    echo 'strict RQ smoke accepted another transport' >&2; exit 1
+  fi
+  grep -Fq -- '--rq-authenticated-control requires --transport rq or all' "$work/out"
+done
 if command -v openssl >/dev/null; then
   if TEST_MODE=bad_merkle "$smoke" --transport all "$mock" >"$work/out" 2>&1; then
     echo 'matrix accepted a failed RQ transfer' >&2; exit 1
@@ -97,6 +124,10 @@ if command -v openssl >/dev/null; then
   grep -Fq 'loopback tcp transfer committed' "$work/out"
   grep -Fq 'FAIL: rq loopback' "$work/out"
   grep -Fq 'loopback quic transfer committed' "$work/out"
+  TEST_MODE=success TEST_STRICT_RQ=1 "$smoke" --transport all --rq-authenticated-control "$mock" >"$work/out" 2>&1
+  for tier in tcp rq quic; do
+    grep -Fq "loopback $tier transfer committed" "$work/out"
+  done
 fi
 echo 'loopback smoke failure checks passed'
 
@@ -115,6 +146,13 @@ export PATH="$work/bin:$PATH"
 peer_args=(--peer smoke-host --address 127.0.0.1 --remote-atp "$mock")
 TEST_MODE=peer "$smoke" "${peer_args[@]}" --transport rq "$mock" >"$work/out" 2>&1
 grep -Fq 'rq transfer to smoke-host (127.0.0.1:6543), SHA-256' "$work/out"
+TEST_MODE=peer TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-authenticated-control "$mock" >"$work/out" 2>&1
+grep -Fq 'rq transfer to smoke-host (127.0.0.1:6543), SHA-256' "$work/out"
+if TEST_MODE=peer-strict-legacy TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-authenticated-control "$mock" >"$work/out" 2>&1; then
+  echo 'strict RQ smoke accepted an unsupported receiver' >&2; exit 1
+fi
+grep -Fq 'unknown option --rq-authenticated-control' "$work/out"
+[[ $(cat "$work/legacy-attempts") == x ]] || { echo 'strict RQ smoke retried with legacy control' >&2; exit 1; }
 if TEST_MODE=peer-corrupt "$smoke" "${peer_args[@]}" --transport tcp "$mock" >"$work/out" 2>&1; then
   echo 'peer smoke accepted corrupt destination bytes' >&2; exit 1
 fi

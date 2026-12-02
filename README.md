@@ -558,8 +558,18 @@ receive receipt. The loopback smoke test additionally compares the delivered
 file with its source.
 
 For a single transport, use `--transport tcp`, `--transport rq`, or
-`--transport quic`. Running the script without flags tests authenticated RQ.
+`--transport quic`. Running the script without flags tests symbol-authenticated RQ.
 A failed tier gives the full run a nonzero exit status.
+
+For matching current source builds, add `--rq-authenticated-control` to verify
+the strict RQ control path. Both endpoints receive the option, and a binary
+without support fails the test. With `--transport all`, it applies to the RQ
+tier only. The strict RQ check requires positive sent and accepted UDP symbol
+counts as well as matching receipts and payload bytes:
+
+```bash
+skills/atp/scripts/smoke.sh --transport rq --rq-authenticated-control "$HOME/.local/bin/atp"
+```
 
 ### Verify a transfer to another machine
 
@@ -592,6 +602,18 @@ an authenticated RQ transfer. `ATP_SMOKE_TIMEOUT` bounds each tier (default
 60 seconds), including ATP version/key/option probes and TLS certificate
 setup. A timeout or interruption terminates and reaps the active local helper
 along with the transfer processes.
+
+The strict RQ check also works across SSH with matching source builds:
+
+```bash
+skills/atp/scripts/smoke.sh --peer user@receiver --address 192.0.2.10 \
+  --transport rq --rq-authenticated-control
+```
+
+It uses the fresh shared key through the environment and SSH stdin, preserves
+authenticated negotiation, and fails if either binary rejects the option.
+The fresh receiver directory ensures this is a full transfer rather than an
+already-in-sync completion. RQ authentication does not encrypt the payload.
 
 ### Prebuilt binaries
 
@@ -721,6 +743,7 @@ release. Source builds have several deliberate behavior changes:
 | `--transport auto` | Keeps encrypted QUIC unless `--allow-plaintext-fallback` explicitly permits a downgrade; `--no-delta` alone does not permit it |
 | RQ authentication key input | Supports `--rq-auth-key-stdin`, keeping the key out of command arguments |
 | RQ delta negotiation | Uses authenticated framed control; the legacy plaintext delta sidecar opt-in is rejected |
+| Strict RQ control | `--rq-authenticated-control` on `send`, `recv`, and `serve` requires authenticated control and fresh-session symbol keys for bounded single regular files; SSH startup forwards the requirement |
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
@@ -732,6 +755,46 @@ release. Source builds have several deliberate behavior changes:
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
 verification command above checks all three transport tiers after a build.
+
+### Authenticated RQ control in the pinned source
+
+Use `--rq-authenticated-control` with `--transport rq` to require authenticated
+handshake and manifest negotiation, sequenced control frames, and UDP symbol
+keys derived for the fresh transfer session. For an SSH target, the sender
+starts the receiver with the same requirement and provisions a per-transfer
+key over SSH stdin when you have not supplied a shared key:
+
+```bash
+atp send ./payload.bin user@receiver:/backups \
+  --transport rq --rq-authenticated-control
+```
+
+For a directly addressed receiver, configure the same shared key on both
+machines using `ATP_RQ_AUTH_KEY_HEX` or `--rq-auth-key-stdin`, and select the
+option on both endpoints:
+
+```bash
+# Receiver, with the shared key already provisioned in its environment:
+atp recv ./inbox --listen 0.0.0.0:8472 --once \
+  --transport rq --rq-authenticated-control
+
+# Sender, with the same shared key in its environment:
+atp send ./payload.bin receiver.example.com:8472 \
+  --transport rq --rq-authenticated-control
+```
+
+This mode authenticates possession of the shared key; control and data remain
+unencrypted. It supports bounded single regular files. Directories, symlinks,
+special files, unsupported manifests, and peers selecting legacy control are
+refused. A matching destination uses a signed already-in-sync completion;
+otherwise the full file is sent. Add `--rq-cdc-delta` on both peers to enable
+content-defined chunk reuse. Authenticated negotiation requires delta support,
+so `--no-delta` and `--rq-allow-unauthenticated-lab` conflict with the option.
+It also requires explicit `--transport rq`, preventing an automatic transport
+change from dropping the requirement. The v0.3.8 prebuilt binaries do not
+provide this option.
+
+### Bandwidth limits for bonded source transfers
 
 For example, limit each donor to 8 MiB/s with the pinned source build on the
 receiver and every donor:

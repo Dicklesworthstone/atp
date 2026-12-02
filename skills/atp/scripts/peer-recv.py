@@ -25,6 +25,9 @@ def receive(config):
     transport = config["transport"]
     if transport not in ("tcp", "rq", "quic"):
         raise ValueError("unknown transport")
+    strict_rq = config.get("rq_authenticated_control", False)
+    if type(strict_rq) is not bool or (strict_rq and transport != "rq"):
+        raise ValueError("rq_authenticated_control must be a boolean and requires RQ")
     if not re.fullmatch("[0-9a-fA-F]{64}", config["sha256"]):
         raise ValueError("expected the sender's SHA-256 digest")
     if type(config["timeout"]) is not int or config["timeout"] <= 0:
@@ -38,7 +41,8 @@ def receive(config):
         out = root / "out"
         out.mkdir()
         args = [binary, "recv", str(out), "--transport", transport, "--listen", config["listen"],
-                "--once", "--no-delta", "--max-bytes", str(PAYLOAD_SIZE)]
+                "--once", "--max-bytes", str(PAYLOAD_SIZE)]
+        args.append("--rq-authenticated-control" if strict_rq else "--no-delta")
         if transport == "tcp":
             # Older release binaries accept public binds without this option.
             help_text = subprocess.run(

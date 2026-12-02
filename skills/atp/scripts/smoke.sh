@@ -2,10 +2,11 @@
 # Exercise ATP with a fresh payload and verify both endpoint reports.
 set -eu
 usage() {
-  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH] [--remote-python python|python3]] [path-to-atp-binary]'
+  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--rq-authenticated-control] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH] [--remote-python python|python3]] [path-to-atp-binary]'
 }
 bad_usage() { usage >&2; exit 2; }
 transport=rq
+rq_authenticated_control=0
 peer=''
 address=''
 port=0
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
     --transport)
       case ${2:-} in tcp|rq|quic|all) transport=$2 ;; *) bad_usage ;; esac
       shift 2 ;;
+    --rq-authenticated-control) rq_authenticated_control=1; shift ;;
     --peer|--address|--port|--remote-atp|--remote-python)
       [[ -n ${2:-} ]] || bad_usage
       peer_options+=("$1" "$2")
@@ -35,6 +37,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 (( $# <= 1 )) || bad_usage
+if (( rq_authenticated_control )) && [[ $transport != rq && $transport != all ]]; then
+  echo 'FAIL: --rq-authenticated-control requires --transport rq or all' >&2
+  exit 2
+fi
 endpoint=127.0.0.1
 location=loopback
 if [[ -n ${peer_options[0]:-} ]]; then
@@ -64,7 +70,11 @@ if [[ $transport == all ]]; then
   status=0
   for tier in tcp rq quic; do
     echo "Testing $tier"
-    if ! bash "$0" --transport "$tier" ${peer_options[@]+"${peer_options[@]}"} -- "$ATP"; then
+    tier_options=()
+    if [[ $tier == rq ]] && (( rq_authenticated_control )); then
+      tier_options+=(--rq-authenticated-control)
+    fi
+    if ! bash "$0" --transport "$tier" ${tier_options[@]+"${tier_options[@]}"} ${peer_options[@]+"${peer_options[@]}"} -- "$ATP"; then
       echo "FAIL: $tier $location" >&2
       status=1
     fi
@@ -133,6 +143,10 @@ case $transport in
     KEY=$(cat "$WORK/key")
     [[ $KEY =~ ^[[:xdigit:]]{64}$ ]] || fail 'invalid rq-keygen output'
     export ATP_RQ_AUTH_KEY_HEX="$KEY"
+    if (( rq_authenticated_control )); then
+      recv_args+=(--rq-authenticated-control)
+      send_args+=(--rq-authenticated-control)
+    fi
     # The zero-loss default can carry RQ payloads on the reliable stream.
     if [[ -n $peer ]]; then send_args+=(--rq-round0-loss-pct 1); fi
     listener='rq control' ;;
@@ -183,22 +197,26 @@ esac
 if [[ -z $peer ]]; then
   "$ATP" recv "$WORK/out" --listen 127.0.0.1:0 "${recv_args[@]}" > "$WORK/recv.json" 2>"$WORK/recv.err" &
 else
-  send_args+=(--no-delta --max-bytes 3145728)
+  send_args+=(--max-bytes 3145728)
+  # Strict RQ control uses the authenticated delta handshake even for a full
+  # transfer. Its fresh destination cannot select matching-file reuse.
+  if (( ! rq_authenticated_control )); then send_args+=(--no-delta); fi
   # Send configuration and helper over SSH stdin. The transfer itself goes
   # directly to the requested address. Only the receiver gets the leaf key.
-  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" > "$WORK/request" <<'CONFIG'
+  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" "$rq_authenticated_control" > "$WORK/request" <<'CONFIG'
 import hashlib
 import os
 from pathlib import Path
 import sys
 
-work, transport, listen, timeout, binary = sys.argv[1:]
+work, transport, listen, timeout, binary, strict_rq = sys.argv[1:]
 root = Path(work)
 digest = hashlib.sha256((root / "in" / "payload.bin").read_bytes()).hexdigest()
 (root / "digest").write_text(digest, encoding="ascii")
 config = dict(transport=transport, listen=listen, timeout=int(timeout), binary=binary, sha256=digest)
 if transport == "rq":
     config["rq_key"] = os.environ["ATP_RQ_AUTH_KEY_HEX"]
+    config["rq_authenticated_control"] = strict_rq == "1"
 elif transport == "quic":
     config["cert"] = (root / "server.pem").read_text()
     config["key"] = (root / "server.key").read_text()
@@ -243,12 +261,8 @@ while [[ -n $SEND_PID || -n $RECV_PID ]]; do
 done
 
 "$CHECKER" --pair "$transport" "$WORK/send.json" "$WORK/recv.json" || fail 'endpoint receipts'
-if [[ -z $peer ]]; then
-  cmp -s "$WORK/in/payload.bin" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
-  echo "OK: 3 MiB loopback $transport transfer committed and byte-identical (port $PORT)"
-else
-  if [[ $transport == rq ]]; then
-    python3 - "$WORK" <<'SYMBOLS' || fail 'RQ transfer lacks UDP symbol evidence'
+if [[ $transport == rq ]] && { [[ -n $peer ]] || (( rq_authenticated_control )); }; then
+  python3 - "$WORK" <<'SYMBOLS' || fail 'RQ transfer lacks UDP symbol evidence'
 import json
 from pathlib import Path
 import sys
@@ -260,7 +274,11 @@ for name, field in (("send.json", "symbols_sent"), ("recv.json", "symbols_accept
         sys.exit(f"{name} requires a positive {field} count")
     print(f"{field}={count}")
 SYMBOLS
-  fi
+fi
+if [[ -z $peer ]]; then
+  cmp -s "$WORK/in/payload.bin" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
+  echo "OK: 3 MiB loopback $transport transfer committed and byte-identical (port $PORT)"
+else
   ended=$(python3 -c 'import time; print(round(time.monotonic()*1000))')
   echo "OK: 3 MiB $transport transfer to $peer ($endpoint:$PORT), SHA-256 $(cat "$WORK/digest"), $((ended-started)) ms from send start through verification"
 fi
