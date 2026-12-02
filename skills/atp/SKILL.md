@@ -90,11 +90,22 @@ present the list and let the user choose all or some (never assume), then
 password hangs), idempotent, per-host `HOST/STATUS/version` verdicts,
 with automatic installation on Linux, macOS, and native Windows x64 remotes.
 Windows hosts use `install.ps1` through Windows PowerShell; the local machine
-needs `iconv` and `base64` to encode that command. To roll out one release
+needs Bash and Python 3.6+ on Linux/macOS, plus `iconv` and `base64` to encode
+Windows commands. Listing hosts with `--list` does not require Python. To roll out one release
 across selected hosts, use `scripts/fleet-install.sh --version v0.3.8 host1 host2`.
 Each host downloads the tagged installer completely, runs its verification, and
 checks the version at the installed path before reporting success. A fresh peer machine
 becoming reachable is a natural moment to offer this.
+
+Use `--jobs N` to install on 1–64 hosts concurrently (default 1). Set
+`--timeout SECONDS` for a per-host limit from 1–86400 seconds; the default is
+300 seconds for release/offline installs and 3600 for source builds. Queued
+hosts receive their own full deadline when scheduled. Results remain in the
+chosen host order, and duplicate host arguments are rejected before connecting.
+A timed-out host reports `FAILED` while other selected hosts continue.
+Cancellation stops the controller's local worker groups and SSH sessions;
+inspect timed-out hosts before retrying because a remote compiler or installer
+can outlive its SSH session.
 
 For matching source builds, use `scripts/fleet-install.sh --from-source <picks…>`;
 use `--with-zstd` to build the negotiated compression codec on every selected

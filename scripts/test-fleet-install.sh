@@ -596,4 +596,248 @@ PY
   test -z "$(ls -A "$work/source-tmp")"
   echo 'Source fleet tests passed for immutable pins/installers, codec features, version checks, mixed failures and preflight rejection.'
 )
+
+# Execute concurrent local SSH sessions, including real child processes that
+# stall or ignore TERM. This exercises the supervisor rather than mocking its
+# scheduling or merely checking the generated remote script text.
+python3 - "$fleet" "$work" <<'PY'
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+fleet, work = Path(sys.argv[1]), Path(sys.argv[2])
+root = work / "scheduler"
+bin_dir = root / "bin"
+bin_dir.mkdir(parents=True)
+shell = shutil.which("bash")
+
+
+def executable(name, content):
+    path = bin_dir / name
+    path.write_text(content)
+    path.chmod(0o755)
+
+
+executable("ssh", r'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[sys.argv.index("--") + 1:]
+host, command = args
+root = Path(os.environ["ATP_SCHED_CASE"])
+with (root / "ssh.calls").open("a") as log:
+    log.write(host + "\n")
+if command == "uname -s":
+    print("Linux")
+    sys.exit(0)
+home = root / host
+home.mkdir(exist_ok=True)
+(home / "tmp").mkdir(exist_ok=True)
+env = dict(os.environ, HOME=str(home), TMPDIR=str(home / "tmp"), ATP_SCHED_HOST=host)
+os.execvpe("bash", ["bash", "-c", command], env)
+''')
+executable("curl", r'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import shutil
+import sys
+
+root = Path(os.environ["ATP_SCHED_CASE"])
+with (root / "curl.calls").open("a") as log:
+    log.write(os.environ.get("ATP_SCHED_HOST", "controller") + "\n")
+if not os.environ.get("ATP_SCHED_HOST"):
+    print("https://github.com/Dicklesworthstone/atp/releases/tag/v0.3.8")
+else:
+    shutil.copyfile(os.environ["ATP_SCHED_INSTALLER"], sys.argv[sys.argv.index("-o") + 1])
+''')
+installer = root / "install.sh"
+installer.write_text('''#!/bin/bash
+set -eu
+python3 "$ATP_SCHED_ACTIVITY"
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\\necho "atp 0.3.8"\\n' > "$HOME/.local/bin/atp"
+chmod +x "$HOME/.local/bin/atp"
+''')
+activity = root / "activity.py"
+activity.write_text(r'''
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+root = Path(os.environ["ATP_SCHED_CASE"])
+host = os.environ["ATP_SCHED_HOST"]
+
+def record(event):
+    with (root / "state").open("r+") as state:
+        fcntl.flock(state, fcntl.LOCK_EX)
+        data = json.load(state)
+        data["active"] += 1 if event == "start" else -1
+        data["peak"] = max(data["peak"], data["active"])
+        data["events"].append([host, event, time.monotonic()])
+        state.seek(0)
+        json.dump(data, state)
+        state.truncate()
+
+record("start")
+if host.startswith("hung"):
+    # This process and its descendant both ignore graceful shutdown, so
+    # killing only the top-level worker or only sending TERM is insufficient.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    child = subprocess.Popen([sys.executable, "-c",
+        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(90)"])
+    (root / (host + ".pids")).write_text(str(os.getpid()) + "\n" + str(child.pid))
+    time.sleep(90)
+else:
+    time.sleep(0.7 if host == "slow" else 0.2)
+record("end")
+if host == "missing-log":
+    # Simulate a local spool-read failure after the worker completes. The
+    # supervisor must forget the reaped process group and continue the fleet.
+    for log in (root / "tmp").glob("atp-fleet.*/0.log"):
+        log.unlink()
+if host == "failure":
+    print("large diagnostic\n" * 50000, end="")
+    print("build\tfailed\x1b[31m")
+    sys.exit(42)
+''')
+
+
+def environment(name):
+    case = root / name
+    case.mkdir()
+    (case / "tmp").mkdir()
+    (case / "state").write_text(json.dumps(dict(active=0, peak=0, events=[])))
+    return case, dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                     TMPDIR=str(case / "tmp"), ATP_SCHED_CASE=str(case),
+                     ATP_SCHED_INSTALLER=str(installer), ATP_SCHED_ACTIVITY=str(activity))
+
+
+def rows(output):
+    result = [line.split("\t") for line in output.decode().splitlines()]
+    assert all(len(row) == 3 for row in result), result
+    return result
+
+
+def assert_stopped(case):
+    for pid_file in case.glob("*.pids"):
+        for value in pid_file.read_text().splitlines():
+            pid = int(value)
+            end = time.monotonic() + 5
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                # Some container PID 1 implementations reap orphaned children
+                # slowly. A zombie has exited and cannot keep working.
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                       stdout=subprocess.PIPE, check=False).stdout.strip()
+                if not state or state.startswith(b"Z"):
+                    break
+                assert time.monotonic() < end, "worker descendant {} survived cleanup".format(pid)
+                time.sleep(0.05)
+    assert not list((case / "tmp").iterdir()), "controller workspace leaked"
+
+
+case, env = environment("concurrent")
+run = subprocess.run([shell, str(fleet), "--jobs", "2", "slow", "fast", "third", "fourth"],
+                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+assert run.returncode == 0, (run.stdout, run.stderr)
+assert rows(run.stdout) == [[host, "OK", "atp 0.3.8"] for host in ("slow", "fast", "third", "fourth")]
+state = json.loads((case / "state").read_text())
+assert state["peak"] == 2 and state["active"] == 0, state
+assert [host for host, event, _ in state["events"] if event == "end"][0] == "fast", state
+assert (case / "curl.calls").read_text().splitlines().count("controller") == 1
+assert_stopped(case)
+
+# Failure to read a completed worker's spool is a per-host failure; it must
+# neither abort active workers nor prevent the next queued host from starting.
+case, env = environment("missing-log")
+run = subprocess.run([shell, str(fleet), "--jobs", "2", "--version", "0.3.8",
+                      "missing-log", "slow", "third"],
+                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+assert run.returncode == 1, (run.stdout, run.stderr)
+result = rows(run.stdout)
+assert [(row[0], row[1]) for row in result] == [("missing-log", "FAILED"), ("slow", "OK"), ("third", "OK")], result
+assert "cannot read installation result" in result[0][2], result
+assert_stopped(case)
+
+case, env = environment("timeout")
+run = subprocess.run([shell, str(fleet), "--jobs", "2", "--timeout", "2", "--version", "0.3.8",
+                      "hung-first", "fast", "third", "failure"],
+                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+assert run.returncode == 1, (run.stdout, run.stderr)
+result = rows(run.stdout)
+assert [(row[0], row[1]) for row in result] == [
+    ("hung-first", "FAILED"), ("fast", "OK"), ("third", "OK"), ("failure", "FAILED")], result
+assert "timed out after 2 seconds" in result[0][2]
+assert result[3][2] == "build failed [31m", result
+assert (case / "hung-first.pids").exists()
+assert_stopped(case)
+
+# A queued host gets its full timeout when scheduled, rather than inheriting
+# a deadline from the beginning of the whole rollout.
+case, env = environment("queued")
+run = subprocess.run([shell, str(fleet), "--jobs", "1", "--timeout", "2", "--version", "0.3.8",
+                      "hung-first", "fast"],
+                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+assert run.returncode == 1, (run.stdout, run.stderr)
+assert [(row[0], row[1]) for row in rows(run.stdout)] == [("hung-first", "FAILED"), ("fast", "OK")]
+assert_stopped(case)
+
+case, env = environment("cancelled")
+process = subprocess.Popen([shell, str(fleet), "--jobs", "2", "--timeout", "60", "--version", "0.3.8",
+                            "hung-first", "hung-second", "queued"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    deadline = time.monotonic() + 8
+    while len(list(case.glob("*.pids"))) < 2:
+        assert process.poll() is None and time.monotonic() < deadline, "workers did not start"
+        time.sleep(0.05)
+    process.send_signal(signal.SIGTERM)
+    output, error = process.communicate(timeout=8)
+    assert process.returncode == 143, (process.returncode, output, error)
+    assert [(row[0], row[1]) for row in rows(output)] == [
+        ("hung-first", "FAILED"), ("hung-second", "FAILED"), ("queued", "FAILED")]
+    assert "queued" not in (case / "ssh.calls").read_text().splitlines()
+    assert_stopped(case)
+finally:
+    if process.poll() is None:
+        process.terminate()
+        process.wait(timeout=8)
+
+case, env = environment("invalid")
+for flags in (["--jobs"], ["--jobs", "0"], ["--jobs", "65"], ["--jobs", "01"],
+              ["--jobs", "1;echo bad"], ["--timeout"], ["--timeout", "0"],
+              ["--timeout", "86401"], ["--timeout", "01"], ["--timeout", "-1"],
+              ["--jobs", "2", "duplicate", "duplicate"]):
+    args = [shell, str(fleet), *flags]
+    if "duplicate" not in flags:
+        args.append("fast")
+    run = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+    assert run.returncode == 2, (flags, run.returncode, run.stdout, run.stderr)
+assert not (case / "ssh.calls").exists() and not (case / "curl.calls").exists()
+without_python = case / "without-python"
+without_python.mkdir()
+for name in ("sort", "uniq"):
+    (without_python / name).symlink_to(shutil.which(name))
+run = subprocess.run([shell, str(fleet), "--version", "0.3.8", "fast"],
+                     env=dict(env, PATH=str(without_python)), stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, timeout=5)
+assert run.returncode == 2 and b"require Python" in run.stderr, (run.returncode, run.stderr)
+assert not (case / "ssh.calls").exists() and not (case / "curl.calls").exists()
+assert_stopped(case)
+print("Concurrent fleet scheduling, ordered receipts, timeouts, cancellation, and preflight checks passed.")
+PY
 echo 'Fleet reports passed for Unix/Windows pinned/latest installs, failed downloads and executables, stale versions and mixed hosts.'

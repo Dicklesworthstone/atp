@@ -444,7 +444,8 @@ curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.
 From this checkout, use the fleet installer to update selected Linux, macOS,
 and native Windows x64 hosts. SSH must already work without an interactive
 password prompt. Windows remotes use Windows PowerShell 5.1+; the local machine
-needs Bash, `iconv`, and `base64`.
+needs Bash and Python 3.6+ on Linux/macOS, plus `iconv` and `base64` for Windows
+targets. Listing configured hosts with `--list` does not require Python.
 
 ```bash
 # List concrete aliases from ~/.ssh/config, then choose the hosts to update
@@ -453,6 +454,9 @@ skills/atp/scripts/fleet-install.sh --version v0.3.8 linux-box mac-box windows-b
 
 # Install the latest release on selected hosts
 skills/atp/scripts/fleet-install.sh linux-box windows-box
+
+# Install on up to four hosts at once, with a ten-minute limit per host
+skills/atp/scripts/fleet-install.sh --jobs 4 --timeout 600 --version v0.3.8 linux-box mac-box windows-box
 ```
 
 For an unversioned rollout, the controller resolves the latest release once before
@@ -462,12 +466,29 @@ one tab-separated `HOST`, `STATUS`, and detail row per host. A failed or
 unreachable host makes the overall command exit nonzero after processing the
 remaining hosts. Unsupported operating systems are reported as `SKIPPED`.
 
+`--jobs` accepts 1–64 concurrent hosts and defaults to 1. `--timeout` accepts
+1–86400 seconds and defaults to 300 seconds for release/offline installs or
+3600 seconds for source builds. Each deadline starts when that host is
+scheduled, so queued hosts receive their full allowance. Results stay in the
+requested host order even when installations finish out of order. Duplicate
+host arguments are rejected before connecting.
+
+A timeout reports `FAILED` and stops the host's local worker, SSH session, and
+carrier processes after a short cleanup grace period; other selected hosts
+continue. Interrupting the controller stops its active local workers and
+leaves queued hosts unstarted. Closing SSH does not guarantee that a remote
+installer or compiler has exited. Inspect a timed-out host before retrying a
+source build.
+
 For features available in the current source pin, deploy matching source builds
 to all selected peers:
 
 ```bash
 # Build the checkout's UPSTREAM_REV on every host
 skills/atp/scripts/fleet-install.sh --from-source linux-box mac-box windows-box
+
+# Run those native builds concurrently, allowing ninety minutes per host
+skills/atp/scripts/fleet-install.sh --jobs 3 --timeout 5400 --from-source linux-box mac-box windows-box
 
 # Build the same revision with negotiated Zstandard compression on every peer
 skills/atp/scripts/fleet-install.sh --with-zstd linux-box windows-box

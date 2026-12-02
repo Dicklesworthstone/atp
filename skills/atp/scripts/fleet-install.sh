@@ -4,7 +4,9 @@ set -uo pipefail
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 usage() {
-  echo 'usage: fleet-install.sh --list | [--version vX.Y.Z] [--offline DIR | --from-source | --with-zstd] [--source-rev SHA] (--all | HOST...)' >&2
+  echo 'usage: fleet-install.sh --list | [--jobs N] [--timeout SECONDS] [--version vX.Y.Z] [--offline DIR | --from-source | --with-zstd] [--source-rev SHA] (--all | HOST...)' >&2
+  echo '  --jobs 1..64 (default 1); --timeout 1..86400 (default 300, or 3600 for source builds)' >&2
+  echo '  Rollouts require Python 3.6+ on a Unix/macOS controller; remote Windows hosts are supported.' >&2
   exit 2
 }
 
@@ -26,13 +28,24 @@ if [ "${1:-}" = "--list" ]; then
   exit $?
 fi
 version=""
+installer_ref=main
 bundle=""
+jobs=1
+host_timeout=""
 source_mode=0
 source_features=atp-cli
 source_revision=""
 source_stage=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --jobs)
+      [[ "${2:-}" =~ ^[1-9][0-9]?$ ]] && [ "$2" -le 64 ] || usage
+      jobs=$2
+      shift 2 ;;
+    --timeout)
+      [[ "${2:-}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$2" -le 86400 ] || usage
+      host_timeout=$2
+      shift 2 ;;
     --version)
       [[ "${2:-}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
       version="v${2#v}"
@@ -63,13 +76,26 @@ case "${1:-}" in
 esac
 [ "${#HOSTS[@]}" -gt 0 ] || { echo "no eligible hosts found" >&2; exit 2; }
 for h in "${HOSTS[@]}"; do
-  [[ -n "$h" && "$h" != -* && "$h" != *[[:space:]]* ]] || usage
+  [[ -n "$h" && "$h" != -* && "$h" != *[[:space:]]* && "$h" != *[[:cntrl:]]* ]] || usage
 done
+duplicates=$(printf '%s\n' "${HOSTS[@]}" | LC_ALL=C sort | uniq -d)
+if [ -n "$duplicates" ]; then
+  printf 'Duplicate SSH hosts are not allowed: %s\n' "$duplicates" >&2
+  exit 2
+fi
 
 if [ "$source_mode" -eq 1 ] && [ -n "$bundle" ]; then
   echo '--offline cannot be combined with a source build' >&2
   exit 2
 fi
+if [ -z "$host_timeout" ]; then
+  if [ "$source_mode" -eq 1 ]; then host_timeout=3600; else host_timeout=300; fi
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo 'Fleet rollouts require Python 3.6+ on the controller' >&2
+  exit 2
+fi
+python3 -c 'import os, sys; sys.exit(0 if os.name == "posix" and sys.version_info >= (3, 6) else "Fleet rollouts require Python 3.6+ on a Unix/macOS controller")' || exit 2
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P) || exit 1
 
 if [ -n "$bundle" ]; then
@@ -79,16 +105,20 @@ if [ -n "$bundle" ]; then
   }
 fi
 
+umask 077
+rollout_stage=$(mktemp -d "${TMPDIR:-/tmp}/atp-fleet.XXXXXX") || exit 1
+trap 'rm -rf -- "$rollout_stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Resolve the source once and send the same installers to every host. Downloaded
 # skill copies do not carry UPSTREAM_REV or the installers, so use main there.
 # The explicit revision input prevents remote installers from resolving a newer
 # pin halfway through a rollout. A release tag remains an executable-version
 # check as well as the default source-pin selector.
 if [ "$source_mode" -eq 1 ]; then
-  source_stage=$(mktemp -d "${TMPDIR:-/tmp}/atp-fleet-source.XXXXXX") || exit 1
-  trap 'rm -rf -- "$source_stage"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  source_stage="$rollout_stage/source"
+  mkdir "$source_stage" || exit 1
   if [ -z "$source_revision" ]; then
     if [ -z "$version" ] && [ -f "$repo_root/UPSTREAM_REV" ]; then
       source_revision=$(cat "$repo_root/UPSTREAM_REV") || exit 1
@@ -363,46 +393,48 @@ with zipfile.ZipFile(sys.stdout.buffer, "w") as carrier:
 PY
 }
 
-FAILED=0
-for h in "${HOSTS[@]}"; do
+run_host() {
+  local h=$1 remote_log=$2 platform os status detail suffix actual
   platform=unix
-  if os=$(ssh -n "${SSH_OPTS[@]}" -- "$h" 'uname -s' 2>/dev/null); then
+  if ssh -n "${SSH_OPTS[@]}" -- "$h" 'uname -s' > "$remote_log" 2>/dev/null; then
+    os=$(head -c 256 "$remote_log")
     os=${os//$'\r'/}
     case "$os" in
       Linux|Darwin) ;;
       MINGW*|MSYS*|CYGWIN*) platform=windows ;;
-      *) printf '%s\tSKIPPED\tunsupported remote OS (%s)\n' "$h" "$os"; continue ;;
+      *) printf '%s\tSKIPPED\tunsupported remote OS (%s)\n' "$h" "$os"; return 0 ;;
     esac
   else
     status=$?
     if [ "$status" -eq 255 ]; then
       printf '%s\tUNREACHABLE\tssh BatchMode connect failed\n' "$h"
-    elif os=$(ssh -n "${SSH_OPTS[@]}" -- "$h" 'cmd.exe /c ver' 2>/dev/null) && [[ $os == *Windows* ]]; then
+    elif ssh -n "${SSH_OPTS[@]}" -- "$h" 'cmd.exe /c ver' > "$remote_log" 2>/dev/null &&
+        os=$(head -c 256 "$remote_log") && [[ $os == *Windows* ]]; then
       platform=windows
     else
       printf '%s\tFAILED\tcannot identify remote OS\n' "$h"
     fi
-    if [[ $platform != windows ]]; then FAILED=1; continue; fi
+    if [[ $platform != windows ]]; then return 1; fi
   fi
 
   status=0
   if [ "$source_mode" -eq 1 ]; then
     if [[ $platform == windows ]]; then
-      out=$(install_source_windows "$h" 2>&1) || status=$?
+      install_source_windows "$h" > "$remote_log" 2>&1 || status=$?
     else
-      out=$(install_source_unix "$h" 2>&1) || status=$?
+      install_source_unix "$h" > "$remote_log" 2>&1 || status=$?
     fi
   elif [ -n "$bundle" ]; then
     if [[ $platform == windows ]]; then
-      out=$(offline_windows "$h" 2>&1) || status=$?
+      offline_windows "$h" > "$remote_log" 2>&1 || status=$?
     else
-      out=$(offline_unix "$h" "$os" 2>&1) || status=$?
+      offline_unix "$h" "$os" > "$remote_log" 2>&1 || status=$?
     fi
   elif [[ $platform == windows ]]; then
-    out=$(install_windows "$h" "$version" "$installer_ref" 2>&1) || status=$?
+    install_windows "$h" "$version" "$installer_ref" > "$remote_log" 2>&1 || status=$?
   else
     # Only the validated tag and controlled installer ref cross the SSH shell boundary.
-    out=$(ssh "${SSH_OPTS[@]}" -- "$h" "bash -s -- $version $installer_ref" 2>&1 <<'REMOTE'
+    ssh "${SSH_OPTS[@]}" -- "$h" "bash -s -- $version $installer_ref" > "$remote_log" 2>&1 <<'REMOTE'
 set -eu
 tag=$1
 ref=$2
@@ -419,28 +451,195 @@ if [ "$actual" != "atp ${tag#v}" ]; then
 fi
 printf '%s\n' "$actual"
 REMOTE
-    ) || status=$?
+    status=$?
   fi
-  detail=${out##*$'\n'}
+  detail=$(tail -c 4096 "$remote_log" | tail -n 1)
   detail=${detail%$'\r'}
+  detail=${detail//$'\t'/ }
+  detail=${detail//$'\r'/ }
   if [ "$status" -ne 0 ]; then
     printf '%s\tFAILED\t%s\n' "$h" "${detail:-remote installation failed}"
-    FAILED=1
+    return 1
   elif [ "$source_mode" -eq 1 ]; then
     suffix=" source=$source_revision features=$source_features"
     actual=${detail%"$suffix"}
     if [[ "$detail" != *"$suffix" || ! "$actual" =~ ^atp\ [0-9]+\.[0-9]+\.[0-9]+$ ]] ||
         { [ -n "$version" ] && [ "$actual" != "atp ${version#v}" ]; }; then
       printf '%s\tFAILED\tremote did not confirm the requested source build\n' "$h"
-      FAILED=1
+      return 1
     else
       printf '%s\tOK\t%s\n' "$h" "$detail"
     fi
   elif [ "$detail" != "atp ${version#v}" ]; then
     printf '%s\tFAILED\tremote did not confirm atp %s\n' "$h" "${version#v}"
-    FAILED=1
+    return 1
   else
     printf '%s\tOK\t%s\n' "$h" "$detail"
   fi
-done
-exit "$FAILED"
+}
+
+# Snapshot the resolved inputs, functions and Bash arrays once. Each worker
+# receives just a hostname as an argv entry; none of the host input is code.
+# declare -p/-f also preserve quoting on the Bash 3.2 shipped by macOS.
+worker="$rollout_stage/worker.sh"
+{
+  printf '#!/usr/bin/env bash\nset -uo pipefail\n'
+  declare -p SSH_OPTS version installer_ref bundle source_mode source_features \
+    source_revision source_stage repo_root
+  declare -f install_source_unix install_source_windows install_windows \
+    offline_installer_dir offline_unix offline_windows run_host
+  printf '\nrun_host "$1" "$2"\n'
+} > "$worker" || exit 1
+
+# Exec preserves the controller PID for cancellation. The Python supervisor
+# owns cleanup from here and gives each worker its own local process group,
+# including SSH and any carrier pipeline. Closing SSH does not guarantee that
+# a remote compiler or installer has stopped; timed-out hosts need inspection.
+exec python3 - "$rollout_stage" "$BASH" "$jobs" "$host_timeout" "${HOSTS[@]}" <<'SUPERVISOR'
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+stage, shell = Path(sys.argv[1]), sys.argv[2]
+jobs, timeout = int(sys.argv[3]), int(sys.argv[4])
+hosts = sys.argv[5:]
+interrupted = 0
+active = {}
+results = {}
+
+
+def interrupt(signum, _frame):
+    global interrupted
+    if not interrupted:
+        interrupted = signum
+
+
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, interrupt)
+
+
+def signal_group(process, signum):
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        pass
+
+
+def clean_detail(detail):
+    return "".join(char if char.isprintable() else " " for char in detail)[:4096]
+
+
+def failed(host, detail):
+    return "{}\tFAILED\t{}".format(host, clean_detail(detail))
+
+
+def worker_result(index, process):
+    # Workers emit one result row, after capturing the remote installation's
+    # output. Bound diagnostics even if a peer produces an oversized last line.
+    with (stage / (str(index) + ".log")).open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        log.seek(max(0, log.tell() - 8192))
+        lines = log.read().decode("utf-8", errors="replace").splitlines()
+    fields = lines[-1].split("\t", 2) if lines else []
+    host = hosts[index]
+    if (len(fields) != 3 or fields[0] != host or
+            fields[1] not in ("OK", "FAILED", "UNREACHABLE", "SKIPPED")):
+        return failed(host, "installation worker exited without a valid result"), True
+    status, detail = fields[1:]
+    if process.returncode != 0 and status in ("OK", "SKIPPED"):
+        return failed(host, "installation worker exited with status {}".format(process.returncode)), True
+    return "{}\t{}\t{}".format(host, status, clean_detail(detail)), status not in ("OK", "SKIPPED")
+
+
+def stop_worker(state, detail):
+    signal_group(state["process"], signal.SIGTERM)
+    state["stopping"] = time.monotonic() + 1
+    state["failure"] = detail
+
+
+def finish_stopped(state):
+    # Do not poll/reap the leader during the grace period. Its PID reserves the
+    # process-group identity until we kill any descendants that ignored TERM.
+    process = state["process"]
+    signal_group(process, signal.SIGKILL)
+    process.wait(timeout=2)
+
+
+def supervise():
+    next_host = 0
+    next_result = 0
+    any_failed = False
+    while next_host < len(hosts) or active:
+        if interrupted:
+            for state in active.values():
+                if not state.get("stopping"):
+                    stop_worker(state, "rollout interrupted; local SSH session stopped")
+            while next_host < len(hosts):
+                results[next_host] = (failed(hosts[next_host], "rollout interrupted before host started"), True)
+                next_host += 1
+
+        while not interrupted and next_host < len(hosts) and len(active) < jobs:
+            index = next_host
+            next_host += 1
+            try:
+                with (stage / (str(index) + ".log")).open("wb") as log:
+                    process = subprocess.Popen(
+                        [shell, str(stage / "worker.sh"), hosts[index], str(stage / (str(index) + ".remote.log"))],
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                active[index] = {"process": process, "deadline": time.monotonic() + timeout}
+            except OSError as error:
+                results[index] = (failed(hosts[index], "cannot start installation worker: {}".format(error)), True)
+
+        now = time.monotonic()
+        for index, state in list(active.items()):
+            if state.get("stopping"):
+                if now >= state["stopping"]:
+                    finish_stopped(state)
+                    del active[index]
+                    results[index] = (failed(hosts[index], state["failure"]), True)
+            elif state["process"].poll() is not None:
+                # poll() reaped the leader: its PID must never be used for
+                # group signaling again, even if reading its log now fails.
+                del active[index]
+                try:
+                    results[index] = worker_result(index, state["process"])
+                except OSError as error:
+                    results[index] = (failed(hosts[index], "cannot read installation result: {}".format(error)), True)
+            elif now >= state["deadline"]:
+                stop_worker(state, "timed out after {} seconds; local SSH session stopped".format(timeout))
+
+        # Concurrency changes completion order, but the public TSV always
+        # follows the caller's host order and contains exactly one row per host.
+        while next_result in results:
+            row, failure = results.pop(next_result)
+            print(row, flush=True)
+            any_failed = any_failed or failure
+            next_result += 1
+        if active:
+            time.sleep(0.05)
+    return 128 + interrupted if interrupted else int(any_failed)
+
+
+try:
+    sys.exit(supervise())
+finally:
+    # Covers cancellation, closed output pipes and unexpected controller
+    # failures as well as ordinary completion. Only our own groups are signaled.
+    if active:
+        for state in active.values():
+            if not state.get("stopping"):
+                stop_worker(state, "controller stopped")
+        remaining = max(state["stopping"] for state in active.values()) - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        for state in active.values():
+            finish_stopped(state)
+    shutil.rmtree(stage)
+SUPERVISOR
