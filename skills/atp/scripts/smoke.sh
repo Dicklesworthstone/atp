@@ -76,9 +76,10 @@ umask 077
 WORK=$(mktemp -d)
 RECV_PID=''
 SEND_PID=''
+PROBE_PID=''
 cleanup() {
   # These are children of this shell. Reap them before removing their files.
-  for pid in "$SEND_PID" "$RECV_PID"; do
+  for pid in "$PROBE_PID" "$SEND_PID" "$RECV_PID"; do
     if [[ -n $pid ]]; then
       kill -KILL "$pid" 2>/dev/null || :
       wait "$pid" 2>/dev/null || :
@@ -91,21 +92,45 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 fail() {
   echo "FAIL: $*" >&2
-  for log in "$WORK/send.err" "$WORK/recv.err"; do
+  for log in "$WORK/probe.err" "$WORK/send.err" "$WORK/recv.err"; do
     if [[ -f $log ]]; then tail -5 "$log" >&2; fi
   done
   exit 1
 }
 
+# Binary probes and certificate generation share the transfer deadline. Keep
+# their PIDs in this shell so timeout and signal cleanup can reap them too;
+# command substitution around a blocking probe would lose that ownership.
+bounded_command() {
+  local label=$1 output=$2 pid
+  shift 2
+  (( SECONDS < deadline )) || fail "$label timed out"
+  "$@" > "$output" 2> "$WORK/probe.err" &
+  PROBE_PID=$!
+  while kill -0 "$PROBE_PID" 2>/dev/null; do
+    (( SECONDS < deadline )) || fail "$label timed out"
+    sleep 0.1
+  done
+  pid=$PROBE_PID
+  PROBE_PID=''
+  wait "$pid"
+}
+
 mkdir -p "$WORK/in" "$WORK/out"
 dd if=/dev/urandom of="$WORK/in/payload.bin" bs=1048576 count=3 2>/dev/null || fail 'payload generation'
 [[ $(wc -c < "$WORK/in/payload.bin") -eq 3145728 ]] || fail 'incomplete test payload'
-echo "atp: $("$ATP" --version 2>/dev/null || echo 'version unknown')"
+deadline=$((SECONDS + TIMEOUT))
+if bounded_command 'version probe' "$WORK/version" "$ATP" --version; then
+  echo "atp: $(cat "$WORK/version")"
+else
+  echo 'atp: version unknown'
+fi
 recv_args=(--transport "$transport" --once)
 send_args=(--transport "$transport")
 case $transport in
   rq)
-    KEY=$("$ATP" rq-keygen) || fail 'rq-keygen'
+    bounded_command 'rq-keygen' "$WORK/key" "$ATP" rq-keygen || fail 'rq-keygen'
+    KEY=$(cat "$WORK/key")
     [[ $KEY =~ ^[[:xdigit:]]{64}$ ]] || fail 'invalid rq-keygen output'
     export ATP_RQ_AUTH_KEY_HEX="$KEY"
     # The zero-loss default can carry RQ payloads on the reliable stream.
@@ -114,7 +139,8 @@ case $transport in
   tcp)
     listener=tcp
     if [[ -n $peer ]]; then
-      help=$("$ATP" send --help) || fail 'cannot inspect sender options'
+      bounded_command 'sender option probe' "$WORK/help" "$ATP" send --help || fail 'cannot inspect sender options'
+      help=$(cat "$WORK/help")
       if [[ " $help " =~ [[:space:]]--allow-plaintext[[:space:]] ]]; then
         send_args+=(--allow-plaintext)
       fi
@@ -135,23 +161,24 @@ keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:localhost
 CERT
-    if ! (
-      cd "$WORK"
-      openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -config tls.cnf -extensions ca -subj '/CN=ATP loopback CA' -days 1 -keyout ca.key -out ca.pem &&
-      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -config tls.cnf -subj /CN=localhost -keyout server.key -out server.csr &&
-      openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -set_serial 1 \
-        -extfile tls.cnf -extensions server -days 1 -out server.pem
-    ) > "$WORK/cert.log" 2>&1; then
-      cat "$WORK/cert.log" >&2
+    if ! {
+      bounded_command 'TLS CA generation' "$WORK/cert.out" \
+        openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -config "$WORK/tls.cnf" -extensions ca -subj '/CN=ATP loopback CA' -days 1 \
+        -keyout "$WORK/ca.key" -out "$WORK/ca.pem" &&
+      bounded_command 'TLS certificate request' "$WORK/cert.out" \
+        openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -config "$WORK/tls.cnf" -subj /CN=localhost -keyout "$WORK/server.key" -out "$WORK/server.csr" &&
+      bounded_command 'TLS certificate signing' "$WORK/cert.out" \
+        openssl x509 -req -in "$WORK/server.csr" -CA "$WORK/ca.pem" -CAkey "$WORK/ca.key" -set_serial 1 \
+        -extfile "$WORK/tls.cnf" -extensions server -days 1 -out "$WORK/server.pem"
+    }; then
       fail 'loopback certificate generation'
     fi
     recv_args+=(--server-cert "$WORK/server.pem" --server-key "$WORK/server.key")
     send_args+=(--ca "$WORK/ca.pem" --server-name localhost)
     listener=quic ;;
 esac
-deadline=$((SECONDS + TIMEOUT))
 : > "$WORK/recv.err"
 if [[ -z $peer ]]; then
   "$ATP" recv "$WORK/out" --listen 127.0.0.1:0 "${recv_args[@]}" > "$WORK/recv.json" 2>"$WORK/recv.err" &

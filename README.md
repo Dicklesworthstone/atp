@@ -568,7 +568,9 @@ the UDP ports negotiated by the receiver.
 Use `--transport quic` for an encrypted-only test. It provisions a temporary
 test certificate over SSH. The `all` run includes a plaintext TCP transfer and
 an authenticated RQ transfer. `ATP_SMOKE_TIMEOUT` bounds each tier (default
-60 seconds).
+60 seconds), including ATP version/key/option probes and TLS certificate
+setup. A timeout or interruption terminates and reaps the active local helper
+along with the transfer processes.
 
 ### Prebuilt binaries
 

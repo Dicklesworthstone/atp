@@ -10,6 +10,12 @@ cat > "$mock" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 args=" $* "
+if [[ $TEST_MODE == probe-version && $1 == --version ]] ||
+   [[ $TEST_MODE == probe-keygen && $1 == rq-keygen ]] ||
+   [[ $TEST_MODE == probe-help && ${2:-} == --help ]]; then
+  printf '%s\n' "$$" > "$TEST_DIR/probe.pid"
+  exec sleep 60
+fi
 case "$args" in
   *' --transport tcp '*) tier=tcp; listener=tcp ;;
   *' --transport quic '*) tier=quic; listener=quic ;;
@@ -32,10 +38,9 @@ case "$1" in
     printf '%s\n' "$2" > "$TEST_DIR/destination"
     echo "atp: $listener listening on 127.0.0.1:6543, dest $2" >&2
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
-    if [[ $TEST_MODE == peer* ]]; then
-      # The SSH helper checks the committed bytes as soon as recv exits.
-      while [[ ! -e "$2/done" ]]; do sleep 0.05; done
-    fi
+    # Like a real receiver, stay alive until the sender has delivered data.
+    # Exiting immediately after the listening line races startup observation.
+    while [[ ! -e "$2/done" ]]; do sleep 0.05; done
     accepted=1
     if [[ $TEST_MODE == peer-no-udp ]]; then accepted=0; fi
     printf '{"event":"atp_receive","transport":"%s","transfer_id":"test","symbols_accepted":%s,"committed":true}\n' "$tier" "$accepted" ;;
@@ -55,11 +60,9 @@ case "$1" in
     printf '%s\n' "$$" > "$TEST_DIR/sender.pid"
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
     cp "$2" "$(cat "$TEST_DIR/destination")/payload.bin"
-    if [[ $TEST_MODE == peer* ]]; then
-      dest=$(cat "$TEST_DIR/destination")
-      if [[ $TEST_MODE == peer-corrupt ]]; then printf x >> "$dest/payload.bin"; fi
-      touch "$dest/done"
-    fi
+    dest=$(cat "$TEST_DIR/destination")
+    if [[ $TEST_MODE == peer-corrupt ]]; then printf x >> "$dest/payload.bin"; fi
+    touch "$dest/done"
     merkle=true
     if [[ $tier == rq && $TEST_MODE == bad_merkle ]]; then merkle=false; fi
     printf '{"event":"atp_send","transport":"%s","transfer_id":"test","symbols_sent":1,"committed":true,"sha_ok":true,"merkle_ok":%s}\n' "$tier" "$merkle" ;;
@@ -121,3 +124,88 @@ if TEST_MODE=peer-no-udp "$smoke" "${peer_args[@]}" --transport rq "$mock" >"$wo
 fi
 grep -Fq 'requires a positive symbols_accepted count' "$work/out"
 echo 'SSH peer setup, receipts and remote file checks passed'
+
+# A stalled executable or TLS helper must not escape ATP_SMOKE_TIMEOUT simply
+# because it blocks before the receiver is launched. The outer timeout makes
+# regressions fail instead of hanging this test suite indefinitely.
+cat > "$work/bin/openssl" <<'OPENSSL'
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$$" > "$TEST_DIR/probe.pid"
+exec sleep 60
+OPENSSL
+chmod +x "$work/bin/openssl"
+python3 - "$smoke" "$mock" "$work" <<'PROBES'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+smoke, binary, work = sys.argv[1:]
+cases = (
+    ("probe-version", [], "version probe timed out"),
+    ("probe-keygen", [], "rq-keygen timed out"),
+    ("probe-help", ["--transport", "tcp", "--peer", "smoke-host", "--address", "127.0.0.1"],
+     "sender option probe timed out"),
+    ("probe-tls", ["--transport", "quic"], "TLS CA generation timed out"),
+)
+for mode, arguments, expected in cases:
+    environment = dict(os.environ, TEST_MODE=mode, ATP_SMOKE_TIMEOUT="2")
+    process = subprocess.Popen(["bash", smoke, *arguments, binary], env=environment,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=True)
+    try:
+        output, errors = process.communicate(timeout=6)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise AssertionError(f"{mode}: smoke deadline did not bound the probe") from None
+    assert process.returncode != 0, (mode, output, errors)
+    assert expected.encode() in errors, (mode, output, errors)
+    child = int((Path(work) / "probe.pid").read_text())
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"{mode}: probe process {child} still alive")
+
+# An operator interruption must use the same owned-child cleanup, even before
+# any receiver exists. Wait for the helper's own PID witness before signalling.
+interrupt = Path(work) / "interrupt"
+interrupt.mkdir()
+environment = dict(os.environ, TEST_DIR=str(interrupt), TEST_MODE="probe-version", ATP_SMOKE_TIMEOUT="60")
+process = subprocess.Popen(["bash", smoke, binary], env=environment,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           start_new_session=True)
+try:
+    deadline = time.monotonic() + 5
+    child = None
+    while child is None:
+        assert process.poll() is None, "interrupted smoke exited before its probe"
+        assert time.monotonic() < deadline, "interrupted smoke never reached its probe"
+        try:
+            witness = (interrupt / "probe.pid").read_text().strip()
+        except FileNotFoundError:
+            witness = ""
+        if witness.isdigit() and int(witness) > 1:
+            child = int(witness)
+            break
+        time.sleep(0.02)
+    process.terminate()
+    output, errors = process.communicate(timeout=5)
+    assert process.returncode == 143, (process.returncode, output, errors)
+    try:
+        os.kill(child, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(f"interrupted smoke left probe process {child} alive")
+finally:
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+print("Smoke preflight deadlines and interruption terminate and reap stalled ATP and TLS helpers")
+PROBES
