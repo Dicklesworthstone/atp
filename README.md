@@ -744,6 +744,7 @@ release. Source builds have several deliberate behavior changes:
 | RQ authentication key input | Supports `--rq-auth-key-stdin`, keeping the key out of command arguments |
 | RQ delta negotiation | Uses authenticated framed control; the legacy plaintext delta sidecar opt-in is rejected |
 | Strict RQ control | `--rq-authenticated-control` on `send`, `recv`, and `serve` requires authenticated control and fresh-session symbol keys for bounded single regular files; SSH startup forwards the requirement |
+| RQ logical-file commitments | Peers automatically negotiate unambiguous Merkle v2 commitments on prehashed transfers, checking logical paths, sizes, and content before publication or an already-in-sync reply |
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
@@ -793,6 +794,33 @@ so `--no-delta` and `--rq-allow-unauthenticated-lab` conflict with the option.
 It also requires explicit `--transport rq`, preventing an automatic transport
 change from dropping the requirement. The v0.3.8 prebuilt binaries do not
 provide this option.
+
+### RQ logical-file commitments in the pinned source
+
+RQ transfers that hash their input before sending now offer the shared Merkle
+v2 format automatically. The commitment covers each logical file's relative
+path, byte length, content identifier, and SHA-256 digest using an unambiguous
+encoding. Receivers verify the reconstructed logical files before publishing
+them, including files unpacked from combined objects or reassembled from
+fragments. Successful completion proofs echo the verified root, and the sender
+checks it against the root it retained.
+
+This covers prehashed UDP transfers, prehashed reliable source streams,
+authenticated full-object transfers, fixed-size and content-defined changed
+chunks, and authenticated already-in-sync completion. The no-op path checks
+the destination again before issuing its proof. These checks reuse existing
+content-hashing passes; they do not add another read of the source file.
+Authenticated delta sessions also bind the v2 negotiation and root records to
+the handshake, transfer, and exact manifest or proof payload.
+
+Older peers can continue with the legacy commitment. Once v2 is negotiated,
+missing, malformed, or mismatched commitments fail verification. Compatibility
+negotiation does not require v2 or prevent an attacker from stripping the entire
+optional offer and response; use the strict control option above when control
+authentication is required. The optimized path that hashes while streaming,
+and bonded transfers, retain their existing commitment format. The v2 logical
+file root does not itself commit filesystem metadata such as permissions or
+symlink targets; existing metadata checks remain separate.
 
 ### Bandwidth limits for bonded source transfers
 
