@@ -637,9 +637,20 @@ bash install.sh --source-rev "$(cat UPSTREAM_REV)" --with-zstd --verify
 
 Source builds use a separate Cargo home by default, keeping the user's usual
 Cargo configuration out of the dependency graph. The cache persists between
-builds; set `ATP_BUILD_CARGO_HOME` to choose its location. The installers check
-the fetched Git commit before compilation, and an explicit source install
-rebuilds even when the installed executable has the same version string.
+builds; set `ATP_BUILD_CARGO_HOME` to choose its location. A relative cache path
+is resolved from the directory where you invoked the installer or build helper.
+The cache must not contain `config` or `config.toml`. Source builds also reject
+Cargo configuration inherited from directories above the temporary checkout;
+choose a different temporary directory if that check fails. These checks leave
+existing configuration and installed executables intact.
+
+Pinned builds ignore an inherited `RUSTUP_TOOLCHAIN` override so the source's
+`rust-toolchain.toml` selects the compiler. The PowerShell installer restores
+the caller's toolchain and Cargo-home environment after success or failure.
+The build helper's local `./upstream` development mode retains its existing
+toolchain and configuration choices. The installers check the fetched Git
+commit before compilation, and an explicit source install rebuilds even when
+the installed executable has the same version string.
 
 The default build includes TLS for QUIC. To enable negotiated Zstandard
 compression on the current source pin, build both endpoints with the codec:

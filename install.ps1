@@ -292,6 +292,8 @@ function Build-AtpFromSource {
     $buildCargoHome = [IO.Path]::GetFullPath($buildCargoHome)
     $hadCargoHome = Test-Path Env:CARGO_HOME
     $previousCargoHome = [Environment]::GetEnvironmentVariable("CARGO_HOME", "Process")
+    $hadRustupToolchain = Test-Path Env:RUSTUP_TOOLCHAIN
+    $previousRustupToolchain = [Environment]::GetEnvironmentVariable("RUSTUP_TOOLCHAIN", "Process")
     New-Item -ItemType Directory -Path $source | Out-Null
     Push-Location -LiteralPath $source
     try {
@@ -306,7 +308,29 @@ function Build-AtpFromSource {
         # Reuse registry downloads without inheriting user Cargo patches or
         # source replacements. Restore the caller's environment on every exit.
         [IO.Directory]::CreateDirectory($buildCargoHome) | Out-Null
+        foreach ($name in @("config", "config.toml")) {
+            $configPath = Join-Path $buildCargoHome $name
+            if ($null -ne (Get-Item -LiteralPath $configPath -Force -ErrorAction SilentlyContinue)) {
+                throw "Build Cargo home contains configuration: $configPath. Set ATP_BUILD_CARGO_HOME to a cache without config or config.toml."
+            }
+        }
+        # Cargo also reads .cargo configuration in every ancestor of its
+        # working directory, even with a separate CARGO_HOME. Only the pinned
+        # checkout's own configuration belongs to this source build.
+        $ancestor = [IO.Directory]::GetParent((Get-Location).Path)
+        while ($null -ne $ancestor) {
+            foreach ($name in @("config", "config.toml")) {
+                $configPath = Join-Path (Join-Path $ancestor.FullName ".cargo") $name
+                if ($null -ne (Get-Item -LiteralPath $configPath -Force -ErrorAction SilentlyContinue)) {
+                    throw "Source build would inherit Cargo configuration: $configPath. Choose a TEMP directory outside that configured tree."
+                }
+            }
+            $ancestor = $ancestor.Parent
+        }
         $env:CARGO_HOME = $buildCargoHome
+        # An inherited toolchain override takes precedence over the checked-in
+        # rust-toolchain.toml. Let that file choose the compiler and components.
+        [Environment]::SetEnvironmentVariable("RUSTUP_TOOLCHAIN", $null, "Process")
         Write-AtpInfo "Build Cargo home: $buildCargoHome"
 
         # Run rustup and Cargo inside the pinned tree so its toolchain file is
@@ -321,6 +345,11 @@ function Build-AtpFromSource {
             [Environment]::SetEnvironmentVariable("CARGO_HOME", $previousCargoHome, "Process")
         } else {
             Remove-Item Env:CARGO_HOME -ErrorAction SilentlyContinue
+        }
+        if ($hadRustupToolchain) {
+            [Environment]::SetEnvironmentVariable("RUSTUP_TOOLCHAIN", $previousRustupToolchain, "Process")
+        } else {
+            Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
         }
         Pop-Location
     }

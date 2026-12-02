@@ -89,13 +89,40 @@ else
     exit 1
   fi
 
-  # Hermetic pinned builds: user-level cargo config (e.g. [patch] entries in
+  # Pinned builds: user-level cargo config (e.g. [patch] entries in
   # ~/.cargo/config.toml on a build host) can mutate the crate graph and break
   # --locked. Point CARGO_HOME at a dedicated directory that carries no user
   # config but persists across builds so the registry cache is reused.
-  export CARGO_HOME="${ATP_BUILD_CARGO_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/atp-build-cargo-home}"
-  mkdir -p "$CARGO_HOME"
-  echo "==> hermetic CARGO_HOME: $CARGO_HOME"
+  BUILD_CARGO_HOME="${ATP_BUILD_CARGO_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/atp-build-cargo-home}"
+  mkdir -p "$BUILD_CARGO_HOME"
+  CARGO_HOME=$(cd "$BUILD_CARGO_HOME" && pwd -P)
+  export CARGO_HOME
+  for CARGO_CONFIG in "$CARGO_HOME/config" "$CARGO_HOME/config.toml"; do
+    if [ -e "$CARGO_CONFIG" ] || [ -L "$CARGO_CONFIG" ]; then
+      echo "build Cargo cache contains configuration: $CARGO_CONFIG" >&2
+      echo "set ATP_BUILD_CARGO_HOME to a cache directory without config or config.toml" >&2
+      exit 1
+    fi
+  done
+  # A separate CARGO_HOME does not disable Cargo's ancestor config lookup.
+  # Preserve the pinned source's own .cargo configuration, but reject ambient
+  # files above it, including dangling links that could become active later.
+  CARGO_PARENT=$(cd "$SRC/.." && pwd -P)
+  while :; do
+    for CARGO_CONFIG in "$CARGO_PARENT/.cargo/config" "$CARGO_PARENT/.cargo/config.toml"; do
+      if [ -e "$CARGO_CONFIG" ] || [ -L "$CARGO_CONFIG" ]; then
+        echo "Cargo configuration outside pinned source: $CARGO_CONFIG" >&2
+        echo "set TMPDIR to a location without ancestor .cargo configuration" >&2
+        exit 1
+      fi
+    done
+    [ "$CARGO_PARENT" != / ] || break
+    CARGO_PARENT=$(dirname "$CARGO_PARENT")
+  done
+  # RUSTUP_TOOLCHAIN outranks the source's rust-toolchain.toml. Only pinned
+  # builds clear it; local-upstream development builds keep their overrides.
+  unset RUSTUP_TOOLCHAIN
+  echo "==> build CARGO_HOME: $CARGO_HOME"
 fi
 
 BUILD_ARGS=(build --release --locked --bin atp --features "$BUILD_FEATURES")

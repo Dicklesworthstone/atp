@@ -1127,6 +1127,31 @@ build_from_source() {
   mkdir -p "$build_cargo_home"
   CARGO_HOME=$(cd "$build_cargo_home" && pwd -P)
   export CARGO_HOME
+  local cargo_config cargo_parent
+  for cargo_config in "$CARGO_HOME/config" "$CARGO_HOME/config.toml"; do
+    if [ -e "$cargo_config" ] || [ -L "$cargo_config" ]; then
+      err "Build Cargo cache contains configuration: $cargo_config"
+      err "Set ATP_BUILD_CARGO_HOME to a cache directory without config or config.toml"
+      exit 1
+    fi
+  done
+  # Cargo also discovers configuration in every ancestor of its working
+  # directory. Keep source-owned .cargo settings, but refuse ambient parents.
+  cargo_parent=$(cd "$src/.." && pwd -P)
+  while :; do
+    for cargo_config in "$cargo_parent/.cargo/config" "$cargo_parent/.cargo/config.toml"; do
+      if [ -e "$cargo_config" ] || [ -L "$cargo_config" ]; then
+        err "Cargo configuration outside pinned source: $cargo_config"
+        err "Set TMPDIR to a location without ancestor .cargo configuration"
+        exit 1
+      fi
+    done
+    [ "$cargo_parent" != / ] || break
+    cargo_parent=$(dirname "$cargo_parent")
+  done
+  # An inherited environment override outranks rust-toolchain.toml. Let the
+  # pinned source choose the compiler without changing rustup's global state.
+  unset RUSTUP_TOOLCHAIN
   info "Build Cargo home: $CARGO_HOME"
 
   local host_target

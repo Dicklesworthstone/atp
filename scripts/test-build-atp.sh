@@ -127,6 +127,8 @@ case "$PWD" in
 esac
 driver=${0##*/}
 printf '%s\n' "$*" >> "${FAKE_LOG_DIR:?}/$driver.log"
+printf '%s\n' "${RUSTUP_TOOLCHAIN-unset}" > "${FAKE_LOG_DIR:?}/$driver-toolchain"
+printf '%s\n' "${CARGO_HOME-unset}" > "${FAKE_LOG_DIR:?}/cargo-home"
 config_target=""
 config_target_dir=""
 if [ -f .cargo/config.toml ]; then
@@ -159,6 +161,7 @@ fi
 mkdir -p "$(dirname "$binary")"
 cat > "$binary" <<SCRIPT
 #!/bin/sh
+printf '%s\n' "\${RUSTUP_TOOLCHAIN-unset}" > "${FAKE_LOG_DIR:?}/binary-toolchain"
 if [ -n "${FAKE_EXEC_MARKER:-}" ]; then
   printf '%s\n' executed > "${FAKE_EXEC_MARKER:-/dev/null}"
 fi
@@ -180,6 +183,7 @@ case "$PWD" in
   *) printf 'fake rustc escaped test root: %s\n' "$PWD" >&2; exit 94 ;;
 esac
 printf '%s\n' "$*" >> "${FAKE_LOG_DIR:?}/rustc.log"
+printf '%s\n' "${RUSTUP_TOOLCHAIN-unset}" > "${FAKE_LOG_DIR:?}/rustc-toolchain"
 printf '%s\n' 'rustc 1.99.0 (fake)' 'binary: rustc' 'commit-hash: fake' \
   'commit-date: 2099-01-01' "host: ${FAKE_HOST_TARGET:-x86_64-unknown-linux-gnu}"
 EOF
@@ -191,6 +195,7 @@ case "$PWD" in
   *) printf 'fake rustup escaped test root: %s\n' "$PWD" >&2; exit 95 ;;
 esac
 printf '%s\n' "$*" >> "${FAKE_LOG_DIR:?}/rustup.log"
+printf '%s\n' "${RUSTUP_TOOLCHAIN-unset}" > "${FAKE_LOG_DIR:?}/rustup-toolchain"
 exit 0
 EOF
 
@@ -221,6 +226,11 @@ RUN_CROSS_DRIVER="$FAKE_BIN/cross"
 RUN_CARGO_TARGET_DIR=""
 RUN_CARGO_BUILD_TARGET=""
 RUN_CARGO_CONFIG=""
+RUN_CARGO_HOME=""
+RUN_ATP_BUILD_CARGO_HOME=""
+RUN_RUSTUP_TOOLCHAIN=""
+RUN_WORKDIR=""
+RUN_PINNED=1
 LAST_RC=0
 LAST_OUTPUT=""
 LAST_LOG_DIR=""
@@ -230,12 +240,15 @@ run_build() {
   shift
   local run_root="$TEST_TMP/run-$name"
   local run_tmp="$run_root/tmp"
+  local run_workdir="${RUN_WORKDIR:-$run_root}"
+  local pinned_args=()
+  if [ "$RUN_PINNED" -eq 1 ]; then pinned_args=(--pinned); fi
   LAST_LOG_DIR="$run_root/logs"
   LAST_OUTPUT="$run_root/output"
   mkdir -p "$run_tmp" "$LAST_LOG_DIR"
 
   set +e
-  env \
+  (cd "$run_workdir" && env \
     HOME="$run_root/home" \
     TMPDIR="$run_tmp" \
     PATH="$FAKE_BIN:$ORIGINAL_PATH" \
@@ -249,11 +262,15 @@ run_build() {
     FAKE_HOST_TARGET="$RUN_HOST_TARGET" \
     FAKE_MV_RACE_DIR="$RUN_MV_RACE_DIR" \
     FAKE_CARGO_CONFIG="$RUN_CARGO_CONFIG" \
+    CARGO_HOME="$RUN_CARGO_HOME" \
+    ATP_BUILD_CARGO_HOME="$RUN_ATP_BUILD_CARGO_HOME" \
+    XDG_CACHE_HOME="" \
+    RUSTUP_TOOLCHAIN="$RUN_RUSTUP_TOOLCHAIN" \
     CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
     CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
     ATP_CROSS_DRIVER="$RUN_CROSS_DRIVER" \
     REAL_MV="$REAL_MV" \
-    "$BASH_BIN" "$BUILD_HELPER" --pinned "$@" > "$LAST_OUTPUT" 2>&1
+    "$BASH_BIN" "$BUILD_HELPER" ${pinned_args[@]+"${pinned_args[@]}"} "$@") > "$LAST_OUTPUT" 2>&1
   LAST_RC=$?
   set -e
 
@@ -266,7 +283,104 @@ run_build() {
   RUN_CARGO_TARGET_DIR=""
   RUN_CARGO_BUILD_TARGET=""
   RUN_CARGO_CONFIG=""
+  RUN_CARGO_HOME=""
+  RUN_ATP_BUILD_CARGO_HOME=""
+  RUN_RUSTUP_TOOLCHAIN=""
+  RUN_WORKDIR=""
+  RUN_PINNED=1
 }
+
+RUN_RUSTUP_TOOLCHAIN=stable
+run_build pinned-toolchain --out "$TEST_TMP/out-pinned-toolchain" --target x86_64-unknown-linux-gnu
+expect_rc 0 "pinned source toolchain"
+for stage in rustc cargo rustup binary; do
+  [ "$(cat "$LAST_LOG_DIR/$stage-toolchain")" = unset ] || \
+    fail "pinned $stage inherited RUSTUP_TOOLCHAIN instead of using the source pin"
+done
+pass "pinned builds clear inherited toolchain selection for discovery, build, target setup and smoke"
+
+RUN_ATP_BUILD_CARGO_HOME="relative build cache"
+run_build relative-cache --out "$TEST_TMP/out-relative-cache"
+expect_rc 0 "relative build cache"
+expected_cache="$TEST_TMP/run-relative-cache/relative build cache"
+[ "$(cat "$LAST_LOG_DIR/cargo-home")" = "$expected_cache" ] || fail "relative cache was not normalized before entering the source tree"
+[ -d "$expected_cache" ] || fail "relative cache was not created in the caller directory"
+pass "relative build cache resolves in the caller directory and reaches Cargo as an absolute path"
+
+for cache_mode in default explicit; do
+  for config_name in config config.toml; do
+    for entry_kind in file symlink; do
+      label="cache-$cache_mode-$config_name-$entry_kind"
+      cache="$TEST_TMP/run-$label/home/.cache/atp-build-cargo-home"
+      if [ "$cache_mode" = explicit ]; then
+        cache="$TEST_TMP/explicit-$label"
+        RUN_ATP_BUILD_CARGO_HOME="$cache"
+      fi
+      mkdir -p "$cache"
+      if [ "$entry_kind" = symlink ]; then
+        ln -s missing-config "$cache/$config_name"
+      else
+        printf '[net]\noffline = true\n' > "$cache/$config_name"
+      fi
+      out_dir="$TEST_TMP/out-$label"
+      mkdir -p "$out_dir"
+      make_existing_binary "$out_dir/atp" 0.1.0
+      cp "$out_dir/atp" "$TEST_TMP/old-$label"
+      run_build "$label" --out "$out_dir"
+      expect_rc 1 "$label"
+      assert_contains "ATP_BUILD_CARGO_HOME" "$LAST_OUTPUT"
+      assert_contains "$cache/$config_name" "$LAST_OUTPUT"
+      assert_empty_or_missing "$LAST_LOG_DIR/cargo.log"
+      assert_empty_or_missing "$LAST_LOG_DIR/rustc.log"
+      cmp "$out_dir/atp" "$TEST_TMP/old-$label" >/dev/null || fail "$label replaced the installed binary"
+      if [ "$entry_kind" = symlink ]; then
+        [ "$(readlink "$cache/$config_name")" = missing-config ] || fail "$label modified the symlink"
+      else
+        assert_contains "offline = true" "$cache/$config_name"
+      fi
+      assert_no_stage_files "$out_dir"
+    done
+  done
+  pass "$cache_mode build caches refuse config files and dangling symlinks without changing them or the installed binary"
+done
+
+for config_name in config config.toml; do
+  label="ancestor-$config_name"
+  ancestor="$TEST_TMP/run-$label/tmp"
+  mkdir -p "$ancestor/.cargo"
+  ln -s missing-config "$ancestor/.cargo/$config_name"
+  out_dir="$TEST_TMP/out-$label"
+  mkdir -p "$out_dir"
+  make_existing_binary "$out_dir/atp" 0.1.0
+  cp "$out_dir/atp" "$TEST_TMP/old-$label"
+  run_build "$label" --out "$out_dir"
+  expect_rc 1 "$label"
+  assert_contains "$ancestor/.cargo/$config_name" "$LAST_OUTPUT"
+  assert_contains TMPDIR "$LAST_OUTPUT"
+  assert_empty_or_missing "$LAST_LOG_DIR/cargo.log"
+  assert_empty_or_missing "$LAST_LOG_DIR/rustc.log"
+  [ -L "$ancestor/.cargo/$config_name" ] || fail "$label removed the ambient config"
+  cmp "$out_dir/atp" "$TEST_TMP/old-$label" >/dev/null || fail "$label replaced the installed binary"
+done
+pass "pinned builds reject ambient ancestor Cargo config before invoking the toolchain"
+
+development_repo="$TEST_TMP/development-repo"
+mkdir -p "$development_repo/scripts" "$development_repo/upstream/.git" "$development_repo/.cargo" "$development_repo/cargo-home"
+cp "$BUILD_HELPER" "$development_repo/scripts/build-atp.sh"
+cp "$REPO_ROOT/UPSTREAM_REV" "$development_repo/UPSTREAM_REV"
+printf '[net]\noffline = true\n' > "$development_repo/.cargo/config.toml"
+RUN_PINNED=0
+RUN_CARGO_HOME="$development_repo/cargo-home"
+RUN_RUSTUP_TOOLCHAIN=stable
+BUILD_HELPER="$development_repo/scripts/build-atp.sh" run_build local-development --out "$TEST_TMP/out-development"
+expect_rc 0 "local development override"
+assert_contains "building from local upstream checkout" "$LAST_OUTPUT"
+[ "$(cat "$LAST_LOG_DIR/cargo-home")" = "$development_repo/cargo-home" ] || fail "local build replaced Cargo home"
+for stage in rustc cargo binary; do
+  [ "$(cat "$LAST_LOG_DIR/$stage-toolchain")" = stable ] || fail "local $stage lost the developer's toolchain override"
+done
+assert_empty_or_missing "$LAST_LOG_DIR/git.log"
+pass "local-upstream development builds retain intentional configuration and toolchain overrides"
 
 out_dir="$TEST_TMP/out-native-failure"
 mkdir -p "$out_dir"

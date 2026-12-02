@@ -99,6 +99,7 @@ RUN_ATP_BUILD_CARGO_HOME=""
 RUN_XDG_CACHE_HOME=""
 RUN_CARGO_TARGET_DIR=""
 RUN_CARGO_BUILD_TARGET=""
+RUN_RUSTUP_TOOLCHAIN=""
 RUN_CHECKSUM_FIXTURE_DIR=""
 LAST_RC=0
 LAST_OUTPUT=""
@@ -138,6 +139,7 @@ run_installer() {
     XDG_CACHE_HOME="$RUN_XDG_CACHE_HOME" \
     CARGO_TARGET_DIR="$RUN_CARGO_TARGET_DIR" \
     CARGO_BUILD_TARGET="$RUN_CARGO_BUILD_TARGET" \
+    RUSTUP_TOOLCHAIN="$RUN_RUSTUP_TOOLCHAIN" \
     CHECKSUM_FIXTURE_DIR="$RUN_CHECKSUM_FIXTURE_DIR" \
     VERSION="" CHECKSUM="" ARTIFACT_URL="$RUN_ARTIFACT_URL" \
     HTTPS_PROXY="" HTTP_PROXY="" \
@@ -159,6 +161,7 @@ run_installer() {
   RUN_XDG_CACHE_HOME=""
   RUN_CARGO_TARGET_DIR=""
   RUN_CARGO_BUILD_TARGET=""
+  RUN_RUSTUP_TOOLCHAIN=""
   RUN_CHECKSUM_FIXTURE_DIR=""
 }
 
@@ -926,6 +929,7 @@ EOF
 cat > "$SOURCE_BIN/rustc" <<'EOF'
 #!/bin/sh
 printf 'rustc %s\n' "$*" >> "${SOURCE_LOG:?}"
+printf 'rustc-toolchain %s\n' "${RUSTUP_TOOLCHAIN-unset}" >> "${SOURCE_LOG:?}"
 printf '%s\n' 'rustc 1.99.0 (fake)' 'host: x86_64-unknown-linux-gnu'
 EOF
 cat > "$SOURCE_BIN/cargo" <<'EOF'
@@ -935,6 +939,7 @@ case "$PWD" in
   *) exit 93 ;;
 esac
 printf 'cargo %s\n' "$*" >> "${SOURCE_LOG:?}"
+printf 'cargo-toolchain %s\n' "${RUSTUP_TOOLCHAIN-unset}" >> "${SOURCE_LOG:?}"
 build_home="${CARGO_HOME:-$HOME/.cargo}"
 printf 'cargo-home %s\n' "$build_home" >> "${SOURCE_LOG:?}"
 if [ -f "$build_home/config.toml" ] && grep -F 'missing-source-test-dependency' "$build_home/config.toml" >/dev/null; then
@@ -962,6 +967,9 @@ binary="$target_dir/${target:+$target/}release/atp"
 mkdir -p "$(dirname "$binary")"
 cat > "$binary" <<'SCRIPT'
 #!/bin/sh
+if [ -n "${SOURCE_LOG:-}" ]; then
+  printf 'binary-toolchain %s\n' "${RUSTUP_TOOLCHAIN-unset}" >> "$SOURCE_LOG"
+fi
 case "${1:-}" in
   --version) printf '%s\n' 'atp 1.2.3' ;;
   rq-keygen) printf '%064d\n' 1 ;;
@@ -973,6 +981,74 @@ chmod 0755 "$SOURCE_BIN/curl" "$SOURCE_BIN/git" "$SOURCE_BIN/rustup" \
   "$SOURCE_BIN/rustc" "$SOURCE_BIN/cargo"
 
 SOURCE_RELEASE_PIN="1111111111111111111111111111111111111111"
+
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+RUN_RUSTUP_TOOLCHAIN=stable
+run_installer source-toolchain --source-rev "$SOURCE_RELEASE_PIN" --dest "$TEST_TMP/dest-source-toolchain" --verify --no-skill --force
+expect_rc 0 "source toolchain override"
+for stage in rustc cargo binary; do
+  assert_contains "$stage-toolchain unset" "$LAST_SOURCE_LOG"
+  if grep -F "$stage-toolchain stable" "$LAST_SOURCE_LOG" >/dev/null; then
+    fail "source $stage inherited RUSTUP_TOOLCHAIN instead of using the source pin"
+  fi
+done
+pass "source installs clear inherited toolchain selection for host lookup, build and verification"
+
+for cache_mode in default explicit; do
+  for config_name in config config.toml; do
+    for entry_kind in file symlink; do
+      label="source-cache-$cache_mode-$config_name-$entry_kind"
+      cache="$TEST_TMP/home-$label/.cache/atp-build-cargo-home"
+      if [ "$cache_mode" = explicit ]; then
+        cache="$TEST_TMP/explicit-$label"
+        RUN_ATP_BUILD_CARGO_HOME="$cache"
+      fi
+      mkdir -p "$cache"
+      if [ "$entry_kind" = symlink ]; then
+        ln -s missing-config "$cache/$config_name"
+      else
+        printf '[net]\noffline = true\n' > "$cache/$config_name"
+      fi
+      dest="$TEST_TMP/dest-$label"
+      mkdir -p "$dest"
+      make_binary "$dest/atp" 0.1.0 0
+      before=$(sha256_file "$dest/atp")
+      RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+      run_installer "$label" --source-rev "$SOURCE_RELEASE_PIN" --dest "$dest" --no-skill --force
+      expect_rc 1 "$label"
+      assert_contains "$cache/$config_name" "$LAST_OUTPUT"
+      assert_contains ATP_BUILD_CARGO_HOME "$LAST_OUTPUT"
+      if grep -E '^(rustc|cargo) ' "$LAST_SOURCE_LOG" >/dev/null; then fail "$label invoked the Rust toolchain"; fi
+      [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "$label replaced the installed binary"
+      if [ "$entry_kind" = symlink ]; then
+        [ "$(readlink "$cache/$config_name")" = missing-config ] || fail "$label modified the symlink"
+      else
+        assert_contains "offline = true" "$cache/$config_name"
+      fi
+    done
+  done
+  pass "$cache_mode source caches reject config files and dangling symlinks and preserve existing installations"
+done
+
+for config_name in config config.toml; do
+  label="source-ancestor-$config_name"
+  ancestor="$TEST_TMP/tmp-$label"
+  mkdir -p "$ancestor/.cargo"
+  ln -s missing-config "$ancestor/.cargo/$config_name"
+  dest="$TEST_TMP/dest-$label"
+  mkdir -p "$dest"
+  make_binary "$dest/atp" 0.1.0 0
+  before=$(sha256_file "$dest/atp")
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  run_installer "$label" --source-rev "$SOURCE_RELEASE_PIN" --dest "$dest" --no-skill --force
+  expect_rc 1 "$label"
+  assert_contains "$ancestor/.cargo/$config_name" "$LAST_OUTPUT"
+  assert_contains TMPDIR "$LAST_OUTPUT"
+  if grep -E '^(rustc|cargo) ' "$LAST_SOURCE_LOG" >/dev/null; then fail "$label invoked the Rust toolchain"; fi
+  [ -L "$ancestor/.cargo/$config_name" ] || fail "$label removed the ambient config"
+  [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "$label replaced the installed binary"
+done
+pass "source installs reject ancestor Cargo config before invoking the toolchain"
 LOCAL_SOURCE_PIN=$(tr -d '[:space:]' < "$REPO_ROOT/UPSTREAM_REV")
 [ "$SOURCE_RELEASE_PIN" != "$LOCAL_SOURCE_PIN" ] || fail "release pin fixture must differ from local pin"
 RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"

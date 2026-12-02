@@ -10,6 +10,7 @@ $installer = Join-Path (Split-Path -Parent $PSScriptRoot) "install.ps1"
 $savedCargoHome = [Environment]::GetEnvironmentVariable("CARGO_HOME", "Process")
 $savedBuildCargoHome = [Environment]::GetEnvironmentVariable("ATP_BUILD_CARGO_HOME", "Process")
 $savedLocalAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA", "Process")
+$savedRustupToolchain = [Environment]::GetEnvironmentVariable("RUSTUP_TOOLCHAIN", "Process")
 
 function Assert-Equal($actual, $expected, [string]$label) {
     if ($actual -cne $expected) { throw "${label}: expected '$expected', got '$actual'" }
@@ -33,7 +34,9 @@ try {
     # Keep the fixture independent of user identity and signing configuration.
     $gitArgs = @("-C", $origin, "-c", "user.name=ATP Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false")
     [IO.File]::WriteAllText((Join-Path $origin "Cargo.toml"), "pinned")
-    & $native git (@("-C", $origin, "add", "Cargo.toml"))
+    New-Item -ItemType Directory -Path (Join-Path $origin ".cargo") | Out-Null
+    [IO.File]::WriteAllText((Join-Path $origin ".cargo/config.toml"), "# configuration owned by the pinned source")
+    & $native git (@("-C", $origin, "add", "Cargo.toml", ".cargo/config.toml"))
     & $native git ($gitArgs + @("commit", "-qm", "pinned"))
     $pin = & $native git @("-C", $origin, "rev-parse", "HEAD")
     [IO.File]::WriteAllText((Join-Path $origin "Cargo.toml"), "later")
@@ -67,6 +70,7 @@ try {
     $ambientConfigText = '[patch.crates-io]' + "`n" + 'serde = { path = "missing-source-test-dependency" }'
     [IO.File]::WriteAllText($ambientConfig, $ambientConfigText)
     $env:CARGO_HOME = $ambientCargoHome
+    $env:RUSTUP_TOOLCHAIN = "unrelated-ambient-toolchain"
     $env:ATP_BUILD_CARGO_HOME = Join-Path $root "build cache"
     $expectedCargoHome = $env:ATP_BUILD_CARGO_HOME
     $script:rustInvocations = 0
@@ -81,11 +85,13 @@ try {
             }
             "rustup" {
                 $script:rustInvocations++
+                if (Test-Path Env:RUSTUP_TOOLCHAIN) { throw "rustup inherited the ambient toolchain override" }
                 Assert-Equal $env:CARGO_HOME $expectedCargoHome "rustup Cargo home"
                 Assert-Equal ($Arguments -join " ") "target add $msvc" "toolchain target"
             }
             "cargo" {
                 $script:rustInvocations++
+                if (Test-Path Env:RUSTUP_TOOLCHAIN) { throw "Cargo inherited the ambient toolchain override" }
                 if (Test-Path -LiteralPath (Join-Path $env:CARGO_HOME "config.toml")) {
                     throw "ambient Cargo patch selected a missing dependency"
                 }
@@ -109,8 +115,41 @@ try {
         $artifact = Build-AtpFromSource -WorkDir $scratch -Revision $pin -WithZstd:($expectedFeatures -like "*,zstd")
         Assert-Equal ([IO.File]::ReadAllText($artifact)) $expectedFeatures "selected build artifact"
         Assert-Equal $env:CARGO_HOME $ambientCargoHome "caller Cargo home after success"
+        Assert-Equal $env:RUSTUP_TOOLCHAIN "unrelated-ambient-toolchain" "caller toolchain after success"
     }
     Assert-Equal ([IO.File]::ReadAllText($ambientConfig)) $ambientConfigText "ambient Cargo configuration preserved"
+
+    foreach ($configName in @("config", "config.toml")) {
+        $taintedCache = Join-Path $root ("tainted cache " + $configName)
+        New-Item -ItemType Directory -Path $taintedCache | Out-Null
+        $taintedConfig = Join-Path $taintedCache $configName
+        [IO.File]::WriteAllText($taintedConfig, $ambientConfigText)
+        $env:ATP_BUILD_CARGO_HOME = $taintedCache
+        $scratch = Join-Path $root ("reject cache " + $configName)
+        New-Item -ItemType Directory -Path $scratch | Out-Null
+        $rustBefore = $script:rustInvocations
+        $beforeLocation = (Get-Location).Path
+        Assert-Failure { Build-AtpFromSource -WorkDir $scratch -Revision $pin } "Build Cargo home contains configuration"
+        Assert-Equal $script:rustInvocations $rustBefore "configured cache never reaches Rust"
+        Assert-Equal ([IO.File]::ReadAllText($taintedConfig)) $ambientConfigText "configured cache preserved"
+        Assert-Equal $env:CARGO_HOME $ambientCargoHome "caller Cargo home after cache rejection"
+        Assert-Equal $env:RUSTUP_TOOLCHAIN "unrelated-ambient-toolchain" "caller toolchain after cache rejection"
+        Assert-Equal (Get-Location).Path $beforeLocation "caller location after cache rejection"
+
+        $ancestorRoot = Join-Path $root ("configured ancestor " + $configName)
+        New-Item -ItemType Directory -Path (Join-Path $ancestorRoot ".cargo") -Force | Out-Null
+        $ancestorConfig = Join-Path $ancestorRoot (".cargo/" + $configName)
+        [IO.File]::WriteAllText($ancestorConfig, $ambientConfigText)
+        $env:ATP_BUILD_CARGO_HOME = $expectedCargoHome
+        $scratch = Join-Path $ancestorRoot "nested source workspace"
+        New-Item -ItemType Directory -Path $scratch | Out-Null
+        Assert-Failure { Build-AtpFromSource -WorkDir $scratch -Revision $pin } "Source build would inherit Cargo configuration"
+        Assert-Equal $script:rustInvocations $rustBefore "configured ancestor never reaches Rust"
+        Assert-Equal ([IO.File]::ReadAllText($ancestorConfig)) $ambientConfigText "ancestor configuration preserved"
+        Assert-Equal $env:CARGO_HOME $ambientCargoHome "caller Cargo home after ancestor rejection"
+        Assert-Equal $env:RUSTUP_TOOLCHAIN "unrelated-ambient-toolchain" "caller toolchain after ancestor rejection"
+        Assert-Equal (Get-Location).Path $beforeLocation "caller location after ancestor rejection"
+    }
 
     $expectedFeatures = "atp-cli"
     $env:LOCALAPPDATA = Join-Path $root "local app data"
@@ -156,6 +195,7 @@ try {
     Assert-Failure { Build-AtpFromSource $failed $pin } "fixture Cargo build failed"
     $failCargo = $false
     Assert-Equal $env:CARGO_HOME $ambientCargoHome "caller Cargo home after compilation failure"
+    Assert-Equal $env:RUSTUP_TOOLCHAIN "unrelated-ambient-toolchain" "caller toolchain after compilation failure"
     Assert-Equal (Get-Location).Path $originalLocation "working directory after compilation failure"
 
     $failed = Join-Path $root "wrong checkout"
@@ -174,6 +214,14 @@ try {
     Assert-Failure { Build-AtpFromSource $failed ("1" * 40) } "failed with exit 128"
     Assert-Equal (Get-Location).Path $originalLocation "working directory after failed checkout"
     Assert-Equal $env:CARGO_HOME $ambientCargoHome "caller Cargo home after failed fetch"
+    Assert-Equal $env:RUSTUP_TOOLCHAIN "unrelated-ambient-toolchain" "caller toolchain after failed fetch"
+
+    [Environment]::SetEnvironmentVariable("RUSTUP_TOOLCHAIN", $null, "Process")
+    $scratch = Join-Path $root "absent toolchain override"
+    New-Item -ItemType Directory -Path $scratch | Out-Null
+    $null = Build-AtpFromSource -WorkDir $scratch -Revision $pin
+    if (Test-Path Env:RUSTUP_TOOLCHAIN) { throw "Build left RUSTUP_TOOLCHAIN set in the caller" }
+    $env:RUSTUP_TOOLCHAIN = "unrelated-ambient-toolchain"
 
     # Drive the installer through source selection and publication with the
     # real Git checkout and mocked native build/executable boundary. A healthy
@@ -200,15 +248,17 @@ try {
     Invoke-AtpInstaller
     Assert-Equal ([IO.File]::ReadAllText((Join-Path $destination "atp.exe"))) $expectedFeatures "explicit source revision published"
     Assert-Equal $env:CARGO_HOME $ambientCargoHome "caller Cargo home after installation"
+    Assert-Equal $env:RUSTUP_TOOLCHAIN "unrelated-ambient-toolchain" "caller toolchain after installation"
     $Offline = "unused.zip"
     Assert-Failure { Invoke-AtpInstaller } "Source builds cannot use -Offline"
     $Offline = ""
     $Checksum = "a" * 64
     Assert-Failure { Invoke-AtpInstaller } "Source builds cannot use -Offline"
-    Write-Host "PASS: exact source pins, isolated Cargo caches, source rebuilds, and failure cleanup"
+    Write-Host "PASS: exact source pins, toolchain and Cargo isolation, source rebuilds, and failure cleanup"
 } finally {
     [Environment]::SetEnvironmentVariable("CARGO_HOME", $savedCargoHome, "Process")
     [Environment]::SetEnvironmentVariable("ATP_BUILD_CARGO_HOME", $savedBuildCargoHome, "Process")
     [Environment]::SetEnvironmentVariable("LOCALAPPDATA", $savedLocalAppData, "Process")
+    [Environment]::SetEnvironmentVariable("RUSTUP_TOOLCHAIN", $savedRustupToolchain, "Process")
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
