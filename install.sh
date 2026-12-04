@@ -558,6 +558,11 @@ check_write_permissions() {
 
 check_existing_install() {
   INSTALLED_VERSION=""
+  # Only execute the installed binary when it can be reused. Explicit
+  # replacements must also repair binaries whose version probe hangs.
+  if [ "$FORCE_INSTALL" -eq 1 ] || [ "$FROM_SOURCE" -eq 1 ] || [ -n "$OFFLINE_TARBALL" ]; then
+    return 0
+  fi
   if [ -x "$DEST/$BIN_NAME" ]; then
     INSTALLED_VERSION=$("$DEST/$BIN_NAME" --version 2>/dev/null | head -1 || echo "")
     if [ -n "$INSTALLED_VERSION" ]; then

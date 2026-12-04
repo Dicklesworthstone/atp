@@ -178,6 +178,13 @@ make_binary "$FIXTURES/fail-self-test/atp" "1.2.3" 42
 tar -C "$FIXTURES/fail-self-test" -czf "$FIXTURES/fail-self-test.tar.gz" atp
 FAIL_SELF_TEST_SUM=$(sha256_file "$FIXTURES/fail-self-test.tar.gz")
 
+cat > "$FIXTURES/unusable-existing" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$0.invoked"
+exit 42
+EOF
+chmod 0755 "$FIXTURES/unusable-existing"
+
 cp "$FIXTURES/valid/atp" "$FIXTURES/nested/pkg/atp"
 tar -C "$FIXTURES/nested" -czf "$FIXTURES/nested.tar.gz" pkg/atp
 NESTED_SUM=$(sha256_file "$FIXTURES/nested.tar.gz")
@@ -569,19 +576,43 @@ expect_rc 0 "offline install with bundled skill"
 assert_no_network
 pass "offline skill requests copy a bundled skill or skip it without contacting the network"
 
-dest="$TEST_TMP/dest-broken-existing"
-mkdir -p "$dest"
-cat > "$dest/atp" <<'EOF'
-#!/bin/sh
-exit 42
-EOF
-chmod 0755 "$dest/atp"
-run_installer repair-broken-existing --offline "$FIXTURES/valid.tar.gz" --checksum "$VALID_SUM" \
-  --version v1.2.3 --dest "$dest" --force
-expect_rc 0 "repair broken existing binary"
-[ "$("$dest/atp" --version)" = "atp 1.2.3" ] || fail "broken existing binary was not replaced"
-assert_no_network
-pass "a broken existing executable does not abort preflight repair"
+for mode in offline force; do
+  dest="$TEST_TMP/dest-repair-$mode"
+  mkdir -p "$dest"
+  cp "$FIXTURES/unusable-existing" "$dest/atp"
+  before=$(sha256_file "$dest/atp")
+  for candidate in fail-self-test valid; do
+    case "$candidate" in
+      fail-self-test) repair_sum="$FAIL_SELF_TEST_SUM" ;;
+      valid) repair_sum="$VALID_SUM" ;;
+    esac
+    repair_args=(--checksum "$repair_sum" --version v1.2.3 --dest "$dest" --verify --no-skill)
+    if [ "$mode" = offline ]; then
+      repair_args+=(--offline "$FIXTURES/$candidate.tar.gz")
+    else
+      repair_args+=(--force)
+      RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
+      RUN_FALLBACK_ARCHIVE="$FIXTURES/$candidate.tar.gz"
+    fi
+    run_installer "$mode-repair-$candidate" "${repair_args[@]}"
+    if [ "$candidate" = fail-self-test ]; then
+      expect_rc 1 "$mode repair rejects a failing candidate"
+      assert_contains "existing installation was not replaced" "$LAST_OUTPUT"
+      [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "$mode repair installed a failing candidate"
+    else
+      expect_rc 0 "$mode repair with a valid candidate"
+      assert_contains "Self-test passed" "$LAST_OUTPUT"
+      cmp "$FIXTURES/valid/atp" "$dest/atp" >/dev/null || fail "$mode repair did not install the selected binary"
+    fi
+    assert_not_exists "$dest/atp.invoked"
+    if [ "$mode" = offline ]; then
+      assert_no_network
+    else
+      assert_contains "$online_asset" "$LAST_NETWORK_LOG"
+    fi
+  done
+  pass "$mode replacement skips the old executable and validates the candidate"
+done
 
 dest="$TEST_TMP/dest-directory-target"
 mkdir -p "$dest/atp"
@@ -1157,6 +1188,20 @@ run_installer source-same-version --from-source --version v1.2.3 --dest "$dest" 
 expect_rc 0 "same-version source rebuild"
 assert_contains "--features atp-cli --target-dir" "$LAST_SOURCE_LOG"
 pass "explicit source requests rebuild the same version and preserve it on compilation failure"
+
+dest="$TEST_TMP/dest-source-repair"
+mkdir -p "$dest"
+cp "$FIXTURES/unusable-existing" "$dest/atp"
+RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+run_installer source-repair --source-rev "$SOURCE_RELEASE_PIN" --version v1.2.3 \
+  --dest "$dest" --verify --no-skill
+expect_rc 0 "source repair with an unusable existing executable"
+assert_not_exists "$dest/atp.invoked"
+assert_contains "--features atp-cli --target-dir" "$LAST_SOURCE_LOG"
+assert_contains "Self-test passed" "$LAST_OUTPUT"
+[ "$("$dest/atp" --version)" = "atp 1.2.3" ] || fail "source repair did not install the built binary"
+assert_no_network
+pass "source replacement skips the old executable and validates the built binary"
 
 for cache_mode in xdg override; do
   RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
