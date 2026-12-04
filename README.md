@@ -760,6 +760,7 @@ release. Source builds have several deliberate behavior changes:
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
 | RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
 | Compressed TCP delta resync | Up to four scoped blocking jobs decode requested chunks in wire order, validating requested offsets and bounding each decode by its requested chunk size; content hashes and complete reconstruction still gate publication |
+| Large TCP directories and delta plans | Matching peers negotiate manifests, chunk requests, and completion receipts up to 16 MiB each, split into bounded frames; optional delta detail falls back to verified full transfer when a peer or size limit prevents its use |
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
@@ -906,6 +907,35 @@ The [native SDK](https://github.com/Dicklesworthstone/asupersync/blob/main/src/n
 accepts these rules through `send_path_filtered` and
 `send_path_with_progress_filtered`, with corresponding `spawn_send_path_filtered`
 and `spawn_send_path_with_progress_filtered` methods for scoped sends.
+
+### Large TCP directories and delta plans (source builds)
+
+Matching current source builds can transfer directory manifests, delta chunk
+requests, and completion receipts larger than one TCP control frame. Each
+logical JSON message is bounded to **16 MiB**, with **256 KiB fragments** and
+at most 64 fragments. The existing **1 MiB encoded-frame limit** remains in
+place. File contents continue streaming through bounded buffers to staging on
+disk; the control-message limit is separate from `--max-bytes`.
+
+Both peers must support and explicitly negotiate this profile. Small messages
+keep their existing format for older peers. If only optional delta detail
+exceeds the older peer's one-frame budget, the sender leaves that detail out
+and uses verified full transfer. Optional detail exceeding the new aggregate
+budget also falls back to full transfer. A mandatory file list that needs
+segmentation fails explicitly before file data is sent when the peer does not
+support it. Receivers also check that the final destination-path list will fit
+the applicable receipt limit before publishing files.
+
+Ordinary `atp pull` benefits through its TCP-over-SSH path when **both the local
+receiver and remote ATP sender use matching upgraded source builds**. The
+network hop remains encrypted by SSH. These extensions do not change the RQ
+or QUIC control protocols, and they are not included in the **v0.3.8 prebuilt
+binaries**; updating this repository's source pin does not publish new binaries.
+
+A later receipt-delivery failure can still follow successful publication.
+The TCP outcome APIs and SSH pull preserve the complete local commit report,
+including when an earlier receipt fragment was sent before a later write
+failed; inspect that report before retrying.
 
 ### Retained transfer outcomes in the pinned source
 
