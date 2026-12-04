@@ -89,7 +89,7 @@ Options:
   -WithZstd        Build from source with negotiated Zstandard compression
   -EasyMode        Add the destination to the persistent User PATH
   -Verify          Run an additional post-install version and rq-keygen self-test
-  -Force           Reinstall even when the requested version is already present
+  -Force           Reinstall a matching online release
   -Quiet           Suppress non-error output
   -Help            Show this help
 
@@ -757,7 +757,10 @@ function Invoke-AtpInstaller {
     $lockPath = Join-Path $destination ".atp-install.lock"
     $tempRoot = ""
     try {
-        if (-not $sourceMode -and -not $Force -and -not $hasChecksum -and -not [string]::IsNullOrWhiteSpace($versionTag) -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+        # An explicit offline archive may contain a different build at the
+        # same version. Always verify its checksum, archive and executable
+        # before installing it; only online release reuse can skip acquisition.
+        if (-not $sourceMode -and -not $offlineMode -and -not $Force -and -not $hasChecksum -and -not [string]::IsNullOrWhiteSpace($versionTag) -and (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
             try {
                 $existing = Test-AtpExecutable -Path $targetPath -ExpectedVersionTag $versionTag
                 Write-AtpOk "$($existing.VersionLine) is already installed at $targetPath"

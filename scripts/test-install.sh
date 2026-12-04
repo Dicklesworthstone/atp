@@ -401,10 +401,74 @@ assert_contains "Checksum verification FAILED" "$LAST_OUTPUT"
 [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "same-version digest mismatch changed installed binary"
 assert_no_network
 run_installer same-version-no-archive --offline "$bundle/nonexistent.tar.gz" --version v1.2.3 --dest "$dest" --verify
-expect_rc 0 "same-version shortcut without explicit checksum"
-assert_contains "Self-test passed" "$LAST_OUTPUT"
+expect_rc 1 "same-version offline install without archive"
+assert_contains "Offline tarball not found" "$LAST_OUTPUT"
+[ "$(sha256_file "$dest/atp")" = "$before" ] || fail "missing archive changed installed binary"
 assert_no_network
-pass "same-version installs honor an explicit offline digest and verify the existing executable"
+pass "same-version offline requests reject missing archives and explicit digest mismatches"
+
+same_version_dest="$TEST_TMP/dest-same-version-offline"
+mkdir -p "$same_version_dest"
+make_binary "$same_version_dest/atp" "1.2.3" 0
+same_version_before=$(sha256_file "$same_version_dest/atp")
+for corruption in missing malformed duplicate wrong-sidecar wrong-manifest invalid-archive; do
+  same_version_bundle="$TEST_TMP/same-version-offline-$corruption"
+  mkdir -p "$same_version_bundle"
+  same_version_archive="$same_version_bundle/archive.tar.gz"
+  cp "$FIXTURES/valid.tar.gz" "$same_version_archive"
+  case "$corruption" in
+    missing) expected_message="No checksum found" ;;
+    malformed)
+      printf '%s\n' invalid > "$same_version_archive.sha256"
+      expected_message="Invalid SHA-256 checksum" ;;
+    duplicate)
+      printf '%s  archive.tar.gz\n%s  archive.tar.gz\n' "$VALID_SUM" "$VALID_SUM" > "$same_version_bundle/SHA256SUMS"
+      expected_message="Expected exactly one checksum" ;;
+    wrong-sidecar)
+      printf '%064d\n' 0 > "$same_version_archive.sha256"
+      expected_message="Checksum verification FAILED" ;;
+    wrong-manifest)
+      printf '%064d  archive.tar.gz\n' 0 > "$same_version_bundle/SHA256SUMS"
+      expected_message="Checksum verification FAILED" ;;
+    invalid-archive)
+      cp "$FIXTURES/duplicate.tar.gz" "$same_version_archive"
+      printf '%s\n' "$DUPLICATE_SUM" > "$same_version_archive.sha256"
+      expected_message="exactly one regular atp binary" ;;
+  esac
+  run_installer "same-version-offline-$corruption" --offline "$same_version_archive" \
+    --version v1.2.3 --dest "$same_version_dest" --verify --no-skill
+  expect_rc 1 "same-version offline $corruption"
+  assert_contains "$expected_message" "$LAST_OUTPUT"
+  [ "$(sha256_file "$same_version_dest/atp")" = "$same_version_before" ] || fail "$corruption changed the same-version installation"
+  [ -f "$same_version_archive" ] || fail "$corruption deleted the supplied archive"
+  assert_no_network
+done
+pass "same-version offline requests verify implicit checksums and archive contents before replacement"
+
+same_version_payload="$TEST_TMP/same-version-payload"
+mkdir -p "$same_version_payload"
+make_binary "$same_version_payload/atp" "1.2.3" 0
+for metadata in manifest sidecar; do
+  same_version_bundle="$TEST_TMP/same-version-replacement-$metadata"
+  mkdir -p "$same_version_bundle"
+  same_version_archive="$same_version_bundle/archive.tar.gz"
+  printf '# distinct offline build: %s\n' "$metadata" >> "$same_version_payload/atp"
+  tar -C "$same_version_payload" -czf "$same_version_archive" atp
+  same_version_checksum=$(sha256_file "$same_version_archive")
+  if [ "$metadata" = manifest ]; then
+    printf '%s  archive.tar.gz\n' "$same_version_checksum" > "$same_version_bundle/SHA256SUMS"
+  else
+    printf '%s\n' "$same_version_checksum" > "$same_version_archive.sha256"
+  fi
+  [ "$(sha256_file "$same_version_payload/atp")" != "$(sha256_file "$same_version_dest/atp")" ] || fail "same-version replacement fixture is unchanged"
+  run_installer "same-version-replacement-$metadata" --offline "$same_version_archive" \
+    --version v1.2.3 --dest "$same_version_dest" --verify --no-skill
+  expect_rc 0 "same-version replacement with $metadata"
+  cmp "$same_version_payload/atp" "$same_version_dest/atp" >/dev/null || fail "same-version archive did not replace the installed bytes"
+  assert_contains "Self-test passed" "$LAST_OUTPUT"
+  assert_no_network
+done
+pass "same-version offline archives install the selected build with a sibling manifest or sidecar"
 
 RUN_ARTIFACT_URL="https://example.invalid/archive.tar.gz"
 run_installer pinned-download-failure --dest "$dest" --checksum "$VALID_SUM" --force
@@ -476,15 +540,16 @@ assert_contains "minisign signature verification FAILED" "$LAST_OUTPUT"
 assert_no_network
 make_binary "$dest/atp" "1.2.3" 0
 before=$(sha256_file "$dest/atp")
+printf '%s\n' "$VALID_SUM" > "$signed.sha256"
 RUN_PATH="$TEST_TMP/minisign-bin:$NO_NETWORK_BIN:$ORIGINAL_PATH"
-run_installer same-version-invalid-signature --offline "$signed" --checksum "$VALID_SUM" \
+run_installer same-version-invalid-signature --offline "$signed" \
   --version v1.2.3 --dest "$dest" --verify
 expect_rc 1 "invalid signature with matching installed version"
 assert_contains "minisign signature verification FAILED" "$LAST_OUTPUT"
 [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "signature mismatch changed installed binary"
 [ "$(sha256_file "$signed")" = "$VALID_SUM" ] || fail "signature mismatch changed supplied archive"
 assert_no_network
-pass "offline installs verify an available Minisign sidecar before replacing or reusing the binary"
+pass "offline installs verify an available Minisign sidecar even at the same version"
 
 # A standalone installer, like a piped installer, has no adjacent skills/atp.
 mkdir -p "$TEST_TMP/standalone"
@@ -612,22 +677,22 @@ pass "FIFO atp archive member is rejected"
 
 dest="$TEST_TMP/dest-version-mismatch"
 mkdir -p "$dest"
-make_binary "$dest/atp" "0.9.0" 0
+make_binary "$dest/atp" "9.9.9" 0
 cp "$dest/atp" "$TEST_TMP/old-version-binary"
 run_installer version-mismatch --offline "$FIXTURES/valid.tar.gz" --checksum "$VALID_SUM" \
-  --version v9.9.9 --dest "$dest" --force
+  --version v9.9.9 --dest "$dest"
 expect_rc 1 "version mismatch"
 assert_contains "Binary version mismatch" "$LAST_OUTPUT"
 cmp "$dest/atp" "$TEST_TMP/old-version-binary" >/dev/null || fail "version mismatch replaced existing binary"
 assert_no_network
-pass "version mismatch fails before atomic replacement"
+pass "offline candidate version mismatch fails even when the installed version matches"
 
 dest="$TEST_TMP/dest-self-test-failure"
 mkdir -p "$dest"
-make_binary "$dest/atp" "0.9.0" 0
+make_binary "$dest/atp" "1.2.3" 0
 cp "$dest/atp" "$TEST_TMP/old-self-test-binary"
 run_installer self-test-failure --offline "$FIXTURES/fail-self-test.tar.gz" \
-  --checksum "$FAIL_SELF_TEST_SUM" --version v1.2.3 --dest "$dest" --verify --force
+  --checksum "$FAIL_SELF_TEST_SUM" --version v1.2.3 --dest "$dest" --verify
 expect_rc 1 "requested self-test failure"
 assert_contains "existing installation was not replaced" "$LAST_OUTPUT"
 cmp "$dest/atp" "$TEST_TMP/old-self-test-binary" >/dev/null || fail "self-test failure replaced existing binary"
@@ -635,7 +700,7 @@ if compgen -G "$dest/.atp.install.*" >/dev/null; then
   fail "failed staged install left a temporary binary"
 fi
 assert_no_network
-pass "requested self-test fails nonzero and preserves existing binary"
+pass "offline candidate self-test fails nonzero and preserves a healthy same-version binary"
 
 mkdir -p "$FIXTURES/bad-key"
 for key_output in '' 'unexpected-output' "$(printf '%064d' 2)z"; do
@@ -726,11 +791,12 @@ printf '# destination note only: %s' "$dest" > "$profile_home/.bashrc"
 cp "$profile_home/.bashrc" "$profile_home/.zshrc"
 same_version_before=$(sha256_file "$dest/atp")
 RUN_HOME="$profile_home"
-run_installer same-version-path --offline "$FIXTURES/fail-self-test.tar.gz" --checksum "$FAIL_SELF_TEST_SUM" \
-  --version v1.2.3 --dest "$dest" --verify --easy-mode
+RUN_ARTIFACT_URL="https://example.invalid/unused.tar.gz"
+run_installer same-version-path --version v1.2.3 --dest "$dest" --verify --easy-mode
 expect_rc 0 "same-version integration"
 assert_contains "Self-test passed" "$LAST_OUTPUT"
-[ "$(sha256_file "$dest/atp")" = "$same_version_before" ] || fail "same-version shortcut acquired the supplied archive"
+assert_contains "already installed" "$LAST_OUTPUT"
+[ "$(sha256_file "$dest/atp")" = "$same_version_before" ] || fail "same-version online shortcut replaced the binary"
 printf -v quoted_dest '%q' "$dest"
 path_line="export PATH=${quoted_dest}:\$PATH"
 grep -Fqx -- "$path_line" "$profile_home/.bashrc" || fail "exact shell-quoted PATH line missing"
@@ -744,13 +810,13 @@ if command -v zsh >/dev/null 2>&1; then
     _ "$profile_home/.zshrc" "$dest" || fail "zsh PATH line did not evaluate to exact destination"
 fi
 RUN_HOME="$profile_home"
-run_installer same-version-path-repeat --offline "$FIXTURES/fail-self-test.tar.gz" --checksum "$FAIL_SELF_TEST_SUM" \
-  --version v1.2.3 --dest "$dest" --verify --easy-mode
+RUN_ARTIFACT_URL="https://example.invalid/unused.tar.gz"
+run_installer same-version-path-repeat --version v1.2.3 --dest "$dest" --verify --easy-mode
 expect_rc 0 "same-version integration repeat"
+assert_contains "already installed" "$LAST_OUTPUT"
 [ "$(grep -Fxc -- "$path_line" "$profile_home/.bashrc")" -eq 1 ] || fail "PATH line is not idempotent"
 [ "$(grep -Fxc -- "$path_line" "$profile_home/.zshrc")" -eq 1 ] || fail "zsh PATH line is not idempotent"
-assert_no_network
-pass "same-version path still verifies and adds one exact shell-quoted PATH line"
+pass "same-version online reuse still verifies and adds one exact shell-quoted PATH line"
 
 relative_origin="$TEST_TMP/relative-origin"
 profile_home="$TEST_TMP/relative-profile-home"

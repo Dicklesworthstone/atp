@@ -439,6 +439,12 @@ bash install.sh --offline "$ARCHIVE"
 curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/atp/main/install.sh | bash -s -- --skill
 ```
 
+Offline archives are always verified and installed, even when the installed
+version matches, so an explicitly selected same-version build is not silently
+ignored. A missing archive, invalid checksum, or failed candidate check leaves
+the existing executable intact. `--force` / `-Force` bypasses the same-version
+shortcut for online release installs.
+
 ### Install across SSH hosts
 
 From this checkout, use the fleet installer to update selected Linux, macOS,

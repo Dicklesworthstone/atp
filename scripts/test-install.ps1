@@ -301,34 +301,107 @@ Assert-True ($script:LastExit -ne 0) "online install accepted an offline-only ch
 Assert-Contains "-Checksum is only accepted with -Offline" $script:LastOutput "same-version online validation error missing"
 Pass-Test "explicit checksums are honored even when the installed version matches"
 
+$sameVersionRoot = Join-Path $script:TestRoot "same-version-offline"
+New-Item -ItemType Directory -Path $sameVersionRoot | Out-Null
+foreach ($corruption in @("missing", "malformed", "duplicate", "wrong-sidecar", "wrong-manifest")) {
+    $caseDir = Join-Path $sameVersionRoot $corruption
+    New-Item -ItemType Directory -Path $caseDir | Out-Null
+    $caseArchive = Join-Path $caseDir "atp-x86_64-pc-windows-msvc.zip"
+    [IO.File]::Copy($validZip, $caseArchive)
+    $caseManifest = Join-Path $caseDir "SHA256SUMS"
+    switch ($corruption) {
+        "missing" { $expectedError = "requires -Checksum" }
+        "malformed" {
+            [IO.File]::WriteAllText("$caseArchive.sha256", "invalid")
+            $expectedError = "exactly one"
+        }
+        "duplicate" {
+            [IO.File]::WriteAllText($caseManifest, "$validHash  atp-x86_64-pc-windows-msvc.zip`n$validHash  atp-x86_64-pc-windows-msvc.zip`n")
+            $expectedError = "exactly one"
+        }
+        "wrong-sidecar" {
+            [IO.File]::WriteAllText("$caseArchive.sha256", ("f" * 64))
+            $expectedError = "Checksum verification failed"
+        }
+        "wrong-manifest" {
+            [IO.File]::WriteAllText($caseManifest, "$("f" * 64)  atp-x86_64-pc-windows-msvc.zip`n")
+            $expectedError = "Checksum verification failed"
+        }
+    }
+    Invoke-InstallerProcess @("-Offline", $caseArchive, "-Version", "v1.2.3", "-Dest", $installDest, "-Verify", "-Quiet")
+    Assert-True ($script:LastExit -ne 0) "same-version offline $corruption unexpectedly succeeded"
+    Assert-Contains $expectedError $script:LastOutput "same-version offline $corruption error was not explicit"
+    Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "same-version offline $corruption changed the installation"
+    Assert-True (Test-Path -LiteralPath $caseArchive -PathType Leaf) "same-version offline $corruption deleted the supplied archive"
+}
+Pass-Test "same-version offline requests verify implicit checksum material before replacement"
+
+$invalidOfflineDir = Join-Path $sameVersionRoot "invalid-archive"
+New-Item -ItemType Directory -Path $invalidOfflineDir | Out-Null
+$invalidOfflineArchive = Join-Path $invalidOfflineDir "atp-x86_64-pc-windows-msvc.zip"
+[IO.File]::Copy((Join-Path $script:TestRoot "missing-license.zip"), $invalidOfflineArchive)
+[IO.File]::WriteAllText("$invalidOfflineArchive.sha256", (Get-FileHash -LiteralPath $invalidOfflineArchive -Algorithm SHA256).Hash)
+Invoke-InstallerProcess @("-Offline", $invalidOfflineArchive, "-Version", "v1.2.3", "-Dest", $installDest, "-Quiet")
+Assert-True ($script:LastExit -ne 0) "same-version invalid archive unexpectedly succeeded"
+Assert-Contains "exactly atp.exe and LICENSE" $script:LastOutput "same-version archive layout was not checked"
+Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "invalid same-version archive changed the installation"
+Pass-Test "same-version offline requests validate archive contents before replacement"
+
+foreach ($metadata in @("manifest", "sidecar")) {
+    $replacementDir = Join-Path $sameVersionRoot "replacement-$metadata"
+    New-Item -ItemType Directory -Path $replacementDir | Out-Null
+    $replacementExe = Join-Path $replacementDir "replacement-atp.exe"
+    New-FixtureExecutable -Path $replacementExe -Version "1.2.3"
+    $replacementZip = Join-Path $replacementDir "atp-x86_64-pc-windows-msvc.zip"
+    New-ValidZip -Path $replacementZip -Executable $replacementExe
+    $replacementHash = (Get-FileHash -LiteralPath $replacementZip -Algorithm SHA256).Hash
+    if ($metadata -eq "manifest") {
+        [IO.File]::WriteAllText((Join-Path $replacementDir "SHA256SUMS"), "$replacementHash  atp-x86_64-pc-windows-msvc.zip`n")
+    } else {
+        [IO.File]::WriteAllText("$replacementZip.sha256", $replacementHash)
+    }
+    Assert-True ((Get-FileHash -LiteralPath $replacementExe -Algorithm SHA256).Hash -cne $before) "same-version replacement fixture is unchanged"
+    Invoke-InstallerProcess @("-Offline", $replacementZip, "-Version", "v1.2.3", "-Dest", $installDest, "-Verify", "-Quiet")
+    Assert-True ($script:LastExit -eq 0) "same-version offline replacement with $metadata failed"
+    Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq (Get-FileHash -LiteralPath $replacementExe -Algorithm SHA256).Hash) "same-version archive did not replace the installed bytes"
+    $before = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
+}
+Pass-Test "same-version offline archives install the selected build with a sibling manifest or sidecar"
+
 $badVersionZip = Join-Path $script:TestRoot "bad-version\atp-x86_64-pc-windows-msvc.zip"
 New-Item -ItemType Directory -Path (Split-Path -Parent $badVersionZip) | Out-Null
 New-ValidZip -Path $badVersionZip -Executable $badVersionExe
 $badVersionHash = (Get-FileHash -LiteralPath $badVersionZip -Algorithm SHA256).Hash
-Invoke-InstallerProcess @("-Offline", $badVersionZip, "-Checksum", $badVersionHash, "-Version", "v1.2.3", "-Dest", $installDest, "-Force", "-Quiet")
+Invoke-InstallerProcess @("-Offline", $badVersionZip, "-Checksum", $badVersionHash, "-Version", "v1.2.3", "-Dest", $installDest, "-Quiet")
 Assert-True ($script:LastExit -ne 0) "wrong-version archive unexpectedly succeeded"
 Assert-Contains "version mismatch" $script:LastOutput "wrong-version error was not explicit"
 Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "wrong-version archive changed the existing binary"
-Pass-Test "version mismatch fails before replacement and preserves the existing binary"
+Pass-Test "offline candidate version mismatch preserves a healthy same-version installation"
 
 $badRqZip = Join-Path $script:TestRoot "bad-rq\atp-x86_64-pc-windows-msvc.zip"
 New-Item -ItemType Directory -Path (Split-Path -Parent $badRqZip) | Out-Null
 New-ValidZip -Path $badRqZip -Executable $badRqExe
 $badRqHash = (Get-FileHash -LiteralPath $badRqZip -Algorithm SHA256).Hash
-Invoke-InstallerProcess @("-Offline", $badRqZip, "-Checksum", $badRqHash, "-Version", "v1.2.3", "-Dest", $installDest, "-Force", "-Quiet")
+Invoke-InstallerProcess @("-Offline", $badRqZip, "-Checksum", $badRqHash, "-Version", "v1.2.3", "-Dest", $installDest, "-Quiet")
 Assert-True ($script:LastExit -ne 0) "rq-keygen-failing archive unexpectedly succeeded"
 Assert-Contains "rq-keygen" $script:LastOutput "rq-keygen error was not explicit"
 Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "rq-keygen failure changed the existing binary"
-Pass-Test "rq-keygen failure preserves the existing binary"
+Pass-Test "offline candidate rq-keygen failure preserves a healthy same-version installation"
 
 $missingArchive = Join-Path $script:TestRoot "missing\atp-x86_64-pc-windows-msvc.zip"
 Invoke-InstallerProcess @("-Offline", $missingArchive, "-Version", "v1.2.3", "-Dest", $installDest, "-Verify", "-Quiet")
-Assert-True ($script:LastExit -eq 0) "same-version install did not short-circuit before acquisition"
-Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "same-version short-circuit changed the existing binary"
+Assert-True ($script:LastExit -ne 0) "same-version offline install ignored a missing archive"
+Assert-Contains "not found" $script:LastOutput "same-version failure did not report the missing archive"
+Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "missing offline archive changed the existing binary"
 Invoke-InstallerProcess @("-Offline", $missingArchive, "-Version", "v1.2.3", "-Dest", $installDest, "-Force", "-Quiet")
 Assert-True ($script:LastExit -ne 0) "force did not reacquire the missing archive"
 Assert-Contains "not found" $script:LastOutput "force failure did not report the missing archive"
-Pass-Test "same-version skips acquisition but Force reacquires; Verify still runs"
+Pass-Test "missing offline archives fail with and without Force at the same version"
+
+Invoke-InstallerProcess @("-Version", "v1.2.3", "-Dest", $installDest, "-Verify", "-Quiet")
+Assert-True ($script:LastExit -eq 0) "same-version online reuse did not short-circuit before acquisition"
+Assert-True ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ceq $before) "same-version online reuse changed the existing binary"
+Pass-Test "same-version online reuse still verifies without downloading an archive"
 
 $directoryDest = Join-Path $script:TestRoot "directory-target"
 New-Item -ItemType Directory -Path (Join-Path $directoryDest "atp.exe") -Force | Out-Null

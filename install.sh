@@ -24,7 +24,7 @@
 #   --quiet            Suppress non-error output
 #   --no-gum           Disable gum formatting even if available
 #   --no-verify        Skip checksum verification (for testing only)
-#   --force            Reinstall even if the same version is present
+#   --force            Reinstall a matching online release
 #   --skill            Also install the atp agent skill (Claude/Codex) without asking
 #   --no-skill         Never prompt for / install the agent skill
 #   --uninstall-skill  Remove previously installed agent skill copies and exit
@@ -172,7 +172,7 @@ Options:
   --quiet            Suppress non-error output
   --no-gum           Disable gum formatting even if available
   --no-verify        Skip checksum verification (testing only)
-  --force            Reinstall even if the same version is present
+  --force            Reinstall a matching online release
   --skill            Also install the atp agent skill (Claude/Codex) without asking
   --no-skill         Never prompt for / install the agent skill
   --uninstall-skill  Remove previously installed agent skill copies and exit
@@ -1204,10 +1204,13 @@ acquire_lock
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/atp-install.XXXXXX")
 
-# Same-version installs skip acquisition, but still honor --verify and
-# --easy-mode below. A version string cannot identify optional compiled codecs.
+# Same-version online installs skip acquisition, but still honor --verify and
+# --easy-mode below. An explicit offline archive must be verified and installed
+# even at the same version: the version string does not identify its bytes or
+# optional compiled codecs.
 SKIP_INSTALL=0
 if [ "$FORCE_INSTALL" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ] && [ "$BUILD_FEATURES" = atp-cli ] &&
+   [ -z "$OFFLINE_TARBALL" ] &&
    [ -n "$VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
   installed_ver=""
   case "$INSTALLED_VERSION" in
@@ -1223,16 +1226,6 @@ fi
 
 BIN=""
 if [ "$SKIP_INSTALL" -eq 1 ]; then
-  # An explicit local archive digest is still a request to check the bytes.
-  # Keep --verify pointed at the executable the caller will actually run.
-  if [ -n "$OFFLINE_TARBALL" ] && [ -n "$CHECKSUM" ] && [ "$NO_CHECKSUM" -eq 0 ]; then
-    if [ ! -f "$OFFLINE_TARBALL" ]; then
-      err "Offline tarball not found: $OFFLINE_TARBALL"
-      exit 1
-    fi
-    verify_checksum "$OFFLINE_TARBALL" || exit 1
-    verify_minisign "$OFFLINE_TARBALL" || exit 1
-  fi
   validate_binary "$DEST/$BIN_NAME" || exit 1
   run_requested_self_test "$DEST/$BIN_NAME" || exit 1
 else
