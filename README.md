@@ -762,6 +762,8 @@ release. Source builds have several deliberate behavior changes:
 | Compressed TCP delta resync | Up to four scoped blocking jobs decode requested chunks in wire order, validating requested offsets and bounding each decode by its requested chunk size; content hashes and complete reconstruction still gate publication |
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
+| TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
+| Native SDK send operations | `open_send_path` and `open_send_path_filtered` retain the actual transfer result alongside canonical task retirement, with a bounded progress snapshot and explicit cancellation/drain |
 | Native SDK upload results | `NativeUploadWriter::retained_report()` preserves a completed upload report and cleanup diagnostics even when late cancellation leaves the canonical task join cancelled |
 
 Use matching source versions on both peers and inspect `atp send --help` and
@@ -905,12 +907,37 @@ accepts these rules through `send_path_filtered` and
 `send_path_with_progress_filtered`, with corresponding `spawn_send_path_filtered`
 and `spawn_send_path_with_progress_filtered` methods for scoped sends.
 
+### Retained transfer outcomes in the pinned source
+
+For ordinary file and directory sends, `NativeTransferClient::open_send_path`
+and `open_send_path_filtered` return a scope-owned `NativeSendOperation`.
+`progress()` reads one current snapshot; `terminal()` polls completion without
+waiting; `finish().await` and `cancel_and_wait(reason).await` wait for worker
+retirement. Dropping an unfinished operation requests cancellation, and its
+scope owns the drain. Dropping only a pending `finish` wait leaves the operation
+available to await again.
+
+The returned `NativeSendTerminal` keeps `join` and `outcome` separately. A late
+cancelled join can coexist with a successful, verified peer receipt in
+`outcome`. Inspect both before retrying. Full byte progress does not establish a
+commit, and an absent or failed outcome does not establish remote rollback.
+Existing `NativeSendTask` methods retain their original API.
+
 For native SDK uploads, keep both terminal facts when deciding whether to
 retry: `finish()` retains the canonical task result, while
 `retained_report()` can expose a known peer commit and any spool-cleanup
 failure after a cancelled join. It is populated only when the upload returned
 its report; cancellation or a panic before that point cannot manufacture a
 receipt.
+
+TCP receivers can opt into `receive_once_with_outcome` or
+`receive_connection_with_outcome`. Their `ReceiveOutcome` contains the complete
+local `report` and an independent `receipt_error`. This preserves verified
+publication when the final receipt cannot be encoded or delivered. Calling
+`into_result()` restores the original receive error behavior; retain the report
+first if local commitment matters. A successful receipt write still does not
+prove that the sender received it. Earlier failures can leave a partially
+published multi-file transfer without a complete report.
 
 ### Pull files and directories over SSH (source builds)
 
