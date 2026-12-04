@@ -101,6 +101,10 @@ atp send ./dataset receiver.example.com:8472 --dry-run
 Every transfer prints a JSON report: bytes moved, wall time, throughput, transport
 used, feedback rounds, and verification status.
 
+Source builds also support ordinary [SSH pulls of files and directories](#pull-files-and-directories-over-ssh-source-builds)
+with `atp pull user@host:/remote/path ./dest`. This command is not included in
+the v0.3.8 prebuilt binaries.
+
 ---
 
 ## Benchmarks: atp vs rsync
@@ -757,6 +761,7 @@ release. Source builds have several deliberate behavior changes:
 | RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
 | Compressed TCP delta resync | Up to four scoped blocking jobs decode requested chunks in wire order, validating requested offsets and bounding each decode by its requested chunk size; content hashes and complete reconstruction still gate publication |
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
+| SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
 | Native SDK upload results | `NativeUploadWriter::retained_report()` preserves a completed upload report and cleanup diagnostics even when late cancellation leaves the canonical task join cancelled |
 
 Use matching source versions on both peers and inspect `atp send --help` and
@@ -895,12 +900,61 @@ Exclusions do not delete paths already present at the receiver. The library's
 additive filtered send and integrity-root APIs also accept ordered
 `FilterSet` rules; existing APIs keep their unfiltered defaults.
 
+The [native SDK](https://github.com/Dicklesworthstone/asupersync/blob/main/src/net/atp/sdk/native.rs)
+accepts these rules through `send_path_filtered` and
+`send_path_with_progress_filtered`, with corresponding `spawn_send_path_filtered`
+and `spawn_send_path_with_progress_filtered` methods for scoped sends.
+
 For native SDK uploads, keep both terminal facts when deciding whether to
 retry: `finish()` retains the canonical task result, while
 `retained_report()` can expose a known peer commit and any spool-cleanup
 failure after a cancelled join. It is populated only when the upload returned
 its report; cancellation or a panic before that point cannot manufacture a
 receipt.
+
+### Pull files and directories over SSH (source builds)
+
+`atp pull` is source-build functionality; the v0.3.8 prebuilt binaries do not
+include it. Use matching source revisions on both machines. The remote SSH
+account needs `atp` on its PATH, or an explicit `--remote-atp PATH`:
+
+```bash
+# Pull a directory, skipping Git metadata and capping the sender at 8 MiB/s.
+atp pull user@host:/data/project ./dest --exclude=.git/ --bwlimit=8388608
+
+# Read the remote source and print its plan without creating ./dest.
+atp pull user@host:/data/project ./dest --exclude=.git/ --dry-run
+```
+
+The directory arrives as `./dest/project/`; a single file arrives under its
+basename. Existing receiver-only files remain in place. Delta reuse is enabled
+by default, so repeating the pull transfers changed data; `--no-delta` requests
+the full selection. Repeat `--exclude` for additional patterns. `--max-bytes`
+bounds the selected source size on both endpoints, and `--compress zstd`
+requires codec-enabled source builds on both.
+
+ATP starts a local loopback receiver and requests an SSH reverse forward on
+remote loopback. The remote sender uses TCP through that tunnel; SSH authenticates and
+encrypts the network hop. The SSH server must permit reverse port forwarding.
+`--ssh-forward-port PORT` selects another remote loopback port if the default
+port is occupied. Remote paths are literal, with no expansion of `~`, variables,
+or shell globs.
+
+The default `--remote-shell auto` probes for Windows OpenSSH and otherwise uses
+a POSIX shell. Select `--remote-shell posix` or `--remote-shell powershell` to
+choose the interpreter explicitly. `--accept-timeout-secs` defaults to 60 and
+bounds startup and remote source hashing before connection, as well as a
+dry-run; automatic shell detection has its own timeout of that duration.
+`--idle-timeout-secs` also defaults to 60 and bounds gaps between receiver
+protocol frames and the wait for the remote sender to exit after receipt.
+
+The final `atp_pull` JSON includes `committed`, the local `receiver` receipt,
+the remote `sender` report when available, and `remote_exit_ok`. A late SSH
+error can produce a nonzero exit with `committed: true` and
+`delivery_uncertain: true`; the verified local receipt is retained so callers
+can inspect delivery before deciding to retry. A receive error without a
+receipt also sets `delivery_uncertain: true`: `committed: false` means no
+confirmed receipt, and does not guarantee that no files were published.
 
 ---
 
