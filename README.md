@@ -764,6 +764,7 @@ release. Source builds have several deliberate behavior changes:
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
+| Native QUIC receive outcomes | Opt-in transport and SDK APIs retain the verified local report separately from final Proof exchange and staging-cleanup errors, including changed-chunk and already-in-sync transfers |
 | Native SDK send operations | `open_send_path` and `open_send_path_filtered` retain the actual transfer result alongside canonical task retirement, with a bounded progress snapshot and explicit cancellation/drain |
 | Native SDK upload results | `NativeUploadWriter::retained_report()` preserves a completed upload report and cleanup diagnostics even when late cancellation leaves the canonical task join cancelled |
 
@@ -952,6 +953,23 @@ cancelled join can coexist with a successful, verified peer receipt in
 `outcome`. Inspect both before retrying. Full byte progress does not establish a
 commit, and an absent or failed outcome does not establish remote rollback.
 Existing `NativeSendTask` methods retain their original API.
+
+Native SDK receivers can use `NativeReceiver::receive_with_outcome` or
+`spawn_with_outcome` to retain complete verified local publication even when
+the final Proof exchange or staging cleanup fails. The `NativeReceiveOutcome`
+contains the local `report`, an independent `receipt_error`, and an independent
+`cleanup_error`. The listener and admission slot remain owned until the native
+operation finishes its receipt exchange and cleanup. Scoped calls still expose
+canonical task join errors separately from the inner transport outcome.
+
+The same behavior is available through the native QUIC transport's
+`receive_path_with_outcome` and `receive_on_endpoint_with_outcome`, with explicit
+options variants. `into_result()` restores the original report/error behavior,
+giving a receipt error precedence over a later cleanup error. Retain the report
+before consuming that projection when local commitment matters. A receipt with
+no reported error preserves the existing bounded retry behavior; it does not
+independently prove that the sender observed it. Earlier failures can still
+follow partial publication without producing a complete report.
 
 For native SDK uploads, keep both terminal facts when deciding whether to
 retry: `finish()` retains the canonical task result, while
