@@ -149,5 +149,61 @@ single(1, dict(event="atp_bond_pull", receiver=dict(event="atp_bond_receive", co
                reason="commit failed")))
 single(2, dict(event="atp_bond_pull", receiver=dict(event="atp_bond_receive", committed=True,
                files=-1)))
+
+# The SSH pull envelope can retain a successful local commit after losing its
+# receipt or remote sender. Accept only clean aggregate success corroborated
+# by two matching live TCP reports, including zero-byte delta re-syncs.
+sender = dict(valid, transport="tcp", transfer_id="ssh-pull", bytes_sent=17, files=2)
+receiver = dict(event="atp_receive", transport="tcp", transfer_id="ssh-pull",
+                committed=True, bytes_received=17, files=2)
+pull = dict(event="atp_pull", transport="tcp", path="ssh", committed=True,
+            remote_exit_ok=True, delivery_uncertain=False, error=None,
+            sender=sender, receiver=receiver)
+single(0, pull)
+for count in (0, 3):
+    single(0, dict(pull, sender=dict(sender, bytes_sent=count),
+                   receiver=dict(receiver, bytes_received=count)))
+# Preserve compatibility with earlier endpoint schemas that omit counters.
+single(0, dict(pull, sender={k: v for k, v in sender.items() if k not in ("files", "bytes_sent")},
+               receiver={k: v for k, v in receiver.items() if k not in ("files", "bytes_received")}))
+
+for field, failure in (("committed", False), ("remote_exit_ok", False),
+                       ("delivery_uncertain", True)):
+    single(1, dict(pull, **{field: failure}))
+    single(2, {key: value for key, value in pull.items() if key != field})
+    for invalid in (None, 0, 1, "true", "false"):
+        single(2, dict(pull, **{field: invalid}))
+single(1, dict(pull, error="SSH sender exited unsuccessfully"))
+single(1, dict(pull, error="pull receive failed: receipt write interrupted",
+               delivery_uncertain=True))
+single(1, dict(pull, reason="pull interrupted"))
+single(2, dict(pull, error=False))
+
+for field in ("path", "transport"):
+    single(2, {key: value for key, value in pull.items() if key != field})
+    single(2, dict(pull, **{field: None}))
+    single(1, dict(pull, **{field: "unknown"}))
+
+for role, endpoint in (("sender", sender), ("receiver", receiver)):
+    single(2, {key: value for key, value in pull.items() if key != role})
+    for invalid in (None, [], "committed", 1):
+        single(2, dict(pull, **{role: invalid}))
+    single(2, dict(pull, **{role: dict(endpoint, event="atp_pull")}))
+    single(1, dict(pull, **{role: dict(endpoint, committed=False)}))
+    single(1, dict(pull, **{role: dict(endpoint, error="transfer failed")}))
+    single(1, dict(pull, **{role: dict(endpoint, transfer_id="different")}))
+    single(1, dict(pull, **{role: dict(endpoint, transport="rq")}))
+    single(1, dict(pull, **{role: dict(endpoint, files=1)}))
+    single(2, dict(pull, **{role: dict(endpoint, files=True)}))
+    single(2, dict(pull, **{role: dict(endpoint, transfer_id=None)}))
+
+single(1, dict(pull, sender=dict(sender, bytes_sent=18)))
+single(1, dict(pull, receiver=dict(receiver, bytes_received=0)))
+for flag in ("sha_ok", "merkle_ok"):
+    single(1, dict(pull, sender=dict(sender, **{flag: False})))
+    single(2, dict(pull, sender={key: value for key, value in sender.items() if key != flag}))
+single(2, dict(pull, sender=dict(sender, delta_mode="already_in_sync")))
+# A dry run is planning evidence, never a completed transfer.
+single(2, dict(event="atp_pull_plan", path="ssh", transport="tcp", plan={"total_bytes": 17}))
 PY
 echo 'transfer report checks passed'

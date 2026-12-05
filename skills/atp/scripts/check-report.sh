@@ -89,6 +89,24 @@ def compare_totals(sender, receiver, label):
 def check_report(report, label, live_sender=False):
     check_evidence(report, label)
     event = report.get("event")
+    if event == "atp_pull":
+        # A local commit may survive a lost receipt or a failed SSH sender.
+        # Require the aggregate and both endpoints to confirm the same pull
+        # before accepting it as a complete, unambiguous operation.
+        for field, expected in (("committed", True), ("remote_exit_ok", True),
+                                ("delivery_uncertain", False)):
+            if report.get(field) is not expected:
+                if type(report.get(field)) is bool:
+                    verdict(1, f"{label}: {field}={str(report[field]).lower()}")
+                verdict(2, f"{label}: missing or invalid {field}")
+        for field, expected in (("path", "ssh"), ("transport", "tcp")):
+            if not isinstance(report.get(field), str):
+                verdict(2, f"{label}: missing or invalid {field}")
+            if report[field] != expected:
+                verdict(1, f"{label}: expected pull {field} {expected}")
+        return "SSH pull, " + check_pair(report.get("sender"), report.get("receiver"),
+                                         "tcp", label)
+
     if event == "atp_bond_pull":
         # Surviving donors can finish after another donor has failed.
         if "error" in report:
@@ -137,28 +155,32 @@ def check_report(report, label, live_sender=False):
     return ", ".join(details)
 
 
+def check_pair(sender, receiver, tier, label=""):
+    transfer_ids = []
+    for report, role, event in ((sender, "sender", "atp_send"),
+                                (receiver, "receiver", "atp_receive")):
+        endpoint_label = f"{label} {role}".strip()
+        if not isinstance(report, dict) or report.get("event") != event:
+            verdict(2, f"{endpoint_label}: expected {event} report")
+        check_report(report, endpoint_label, live_sender=role == "sender")
+        if not isinstance(report.get("transport"), str):
+            verdict(2, f"{endpoint_label}: missing or invalid transport")
+        if report["transport"] != tier:
+            verdict(1, f"{endpoint_label}: expected selected transport {tier}")
+        transfer_id = report.get("transfer_id")
+        if not isinstance(transfer_id, str) or not transfer_id:
+            verdict(2, f"{endpoint_label}: missing or invalid transfer_id")
+        transfer_ids.append(transfer_id)
+    pair_label = f"{label} sender and receiver".strip()
+    if transfer_ids[0] != transfer_ids[1]:
+        verdict(1, f"{pair_label} transfer IDs differ")
+    compare_totals(sender, receiver, pair_label)
+    return f"both endpoints committed the same {tier} transfer"
+
+
 tier = sys.argv[1]
 if not tier:
     verdict(0, check_report(read_report(3, "report"), "report"))
 
-transfer_ids = []
-reports = []
-for fd, role, event in ((3, "sender", "atp_send"), (4, "receiver", "atp_receive")):
-    report = read_report(fd, role)
-    if report.get("event") != event:
-        verdict(2, f"{role}: expected {event} report")
-    check_report(report, role, live_sender=role == "sender")
-    if not isinstance(report.get("transport"), str):
-        verdict(2, f"{role}: missing or invalid transport")
-    if report["transport"] != tier:
-        verdict(1, f"{role}: expected selected transport {tier}")
-    transfer_id = report.get("transfer_id")
-    if not isinstance(transfer_id, str) or not transfer_id:
-        verdict(2, f"{role}: missing or invalid transfer_id")
-    transfer_ids.append(transfer_id)
-    reports.append(report)
-if transfer_ids[0] != transfer_ids[1]:
-    verdict(1, "sender and receiver transfer IDs differ")
-compare_totals(reports[0], reports[1], "sender and receiver")
-verdict(0, f"both endpoints committed the same {tier} transfer")
+verdict(0, check_pair(read_report(3, "sender"), read_report(4, "receiver"), tier))
 PY

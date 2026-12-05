@@ -1031,6 +1031,20 @@ can inspect delivery before deciding to retry. A receive error without a
 receipt also sets `delivery_uncertain: true`: `committed: false` means no
 confirmed receipt, and does not guarantee that no files were published.
 
+The bundled report checker accepts this combined pull report directly:
+
+```bash
+atp pull user@host:/data/project ./dest > pull.json 2> pull.log
+skills/atp/scripts/check-report.sh pull.json
+```
+
+A passing verdict requires a confirmed local commit, a successful remote exit,
+and matching sender/receiver transfer IDs, transports, integrity flags and
+reported byte/file totals. A late SSH failure or uncertain delivery remains a
+failed verdict even when local files were committed. Inspect the retained
+receipt and destination before retrying; keep the pull command's exit status
+and diagnostics as well as its JSON. Dry-run plans are not transfer receipts.
+
 ---
 
 ## Command Reference
