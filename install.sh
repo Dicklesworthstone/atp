@@ -560,7 +560,8 @@ check_existing_install() {
   INSTALLED_VERSION=""
   # Only execute the installed binary when it can be reused. Explicit
   # replacements must also repair binaries whose version probe hangs.
-  if [ "$FORCE_INSTALL" -eq 1 ] || [ "$FROM_SOURCE" -eq 1 ] || [ -n "$OFFLINE_TARBALL" ]; then
+  if [ "$FORCE_INSTALL" -eq 1 ] || [ "$FROM_SOURCE" -eq 1 ] ||
+     [ -n "$OFFLINE_TARBALL" ] || [ -n "$ARTIFACT_URL" ] || [ -n "$CHECKSUM" ]; then
     return 0
   fi
   if [ -x "$DEST/$BIN_NAME" ]; then
@@ -1210,12 +1211,12 @@ acquire_lock
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/atp-install.XXXXXX")
 
 # Same-version online installs skip acquisition, but still honor --verify and
-# --easy-mode below. An explicit offline archive must be verified and installed
-# even at the same version: the version string does not identify its bytes or
-# optional compiled codecs.
+# --easy-mode below. An explicit archive URL, offline archive or checksum must
+# be acquired, verified and installed even at the same version: the version
+# string does not identify its bytes or optional compiled codecs.
 SKIP_INSTALL=0
 if [ "$FORCE_INSTALL" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ] && [ "$BUILD_FEATURES" = atp-cli ] &&
-   [ -z "$OFFLINE_TARBALL" ] &&
+   [ -z "$OFFLINE_TARBALL" ] && [ -z "$ARTIFACT_URL" ] && [ -z "$CHECKSUM" ] &&
    [ -n "$VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
   installed_ver=""
   case "$INSTALLED_VERSION" in

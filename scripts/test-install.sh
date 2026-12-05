@@ -399,6 +399,53 @@ run_installer online-bare-sidecar --version v1.2.3 --dest "$online_dest" --force
 expect_rc 0 "online bare-hash sidecar"
 pass "online sidecar fallback retains bare SHA-256 support"
 
+# Explicit acquisition inputs identify bytes, not just a version. They must
+# bypass online reuse without --force, including a digest for a normal release.
+custom_fixture="$TEST_TMP/same-version-custom"
+custom_dest="$TEST_TMP/dest-same-version-custom"
+mkdir -p "$custom_fixture/payload" "$custom_dest"
+make_binary "$custom_fixture/payload/atp" "1.2.3" 0
+printf '# custom build with different compiled features\n' >> "$custom_fixture/payload/atp"
+tar -C "$custom_fixture/payload" -czf "$custom_fixture/archive.tar.gz" atp
+custom_sum=$(sha256_file "$custom_fixture/archive.tar.gz")
+printf '%s\n' "$custom_sum" > "$custom_fixture/archive.sha256"
+for acquisition in custom-checksum custom-sidecar release-checksum; do
+  make_binary "$custom_dest/atp" "1.2.3" 0
+  custom_before=$(sha256_file "$custom_dest/atp")
+  for checksum_kind in wrong valid; do
+    RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
+    RUN_FALLBACK_ARCHIVE="$custom_fixture/archive.tar.gz"
+    RUN_CHECKSUM_FIXTURE_DIR="$custom_fixture"
+    custom_args=(--version v1.2.3 --dest "$custom_dest" --verify --no-skill)
+    if [ "$acquisition" != release-checksum ]; then
+      RUN_ARTIFACT_URL="https://example.invalid/custom.tar.gz"
+    fi
+    if [ "$acquisition" = custom-sidecar ]; then
+      if [ "$checksum_kind" = wrong ]; then
+        printf '%064d\n' 0 > "$custom_fixture/archive.sha256"
+      else
+        printf '%s\n' "$custom_sum" > "$custom_fixture/archive.sha256"
+      fi
+    elif [ "$checksum_kind" = wrong ]; then
+      custom_args+=(--checksum 0000000000000000000000000000000000000000000000000000000000000000)
+    else
+      custom_args+=(--checksum "$custom_sum")
+    fi
+    run_installer "$acquisition-$checksum_kind" "${custom_args[@]}"
+    if [ "$checksum_kind" = wrong ]; then
+      expect_rc 1 "$acquisition rejects mismatched bytes at the same version"
+      assert_contains "Checksum verification FAILED" "$LAST_OUTPUT"
+      [ "$(sha256_file "$custom_dest/atp")" = "$custom_before" ] || fail "$acquisition replaced the binary before checksum verification"
+    else
+      expect_rc 0 "$acquisition installs selected bytes at the same version"
+      cmp "$custom_fixture/payload/atp" "$custom_dest/atp" >/dev/null || fail "$acquisition skipped the selected archive"
+      assert_contains "Self-test passed" "$LAST_OUTPUT"
+    fi
+    [ ! -s "$LAST_SOURCE_LOG" ] || fail "$acquisition substituted a source build"
+  done
+  pass "$acquisition verifies and installs the selected same-version build without --force"
+done
+
 run_installer same-version-wrong-checksum --offline "$bundle_tar" \
   --checksum 0000000000000000000000000000000000000000000000000000000000000000 \
   --version v1.2.3 --dest "$dest" --verify
@@ -576,7 +623,7 @@ expect_rc 0 "offline install with bundled skill"
 assert_no_network
 pass "offline skill requests copy a bundled skill or skip it without contacting the network"
 
-for mode in offline force; do
+for mode in offline force custom checksum; do
   dest="$TEST_TMP/dest-repair-$mode"
   mkdir -p "$dest"
   cp "$FIXTURES/unusable-existing" "$dest/atp"
@@ -590,7 +637,11 @@ for mode in offline force; do
     if [ "$mode" = offline ]; then
       repair_args+=(--offline "$FIXTURES/$candidate.tar.gz")
     else
-      repair_args+=(--force)
+      if [ "$mode" = force ]; then
+        repair_args+=(--force)
+      elif [ "$mode" = custom ]; then
+        RUN_ARTIFACT_URL="https://example.invalid/$online_asset"
+      fi
       RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
       RUN_FALLBACK_ARCHIVE="$FIXTURES/$candidate.tar.gz"
     fi
@@ -822,7 +873,7 @@ printf '# destination note only: %s' "$dest" > "$profile_home/.bashrc"
 cp "$profile_home/.bashrc" "$profile_home/.zshrc"
 same_version_before=$(sha256_file "$dest/atp")
 RUN_HOME="$profile_home"
-RUN_ARTIFACT_URL="https://example.invalid/unused.tar.gz"
+RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
 run_installer same-version-path --version v1.2.3 --dest "$dest" --verify --easy-mode
 expect_rc 0 "same-version integration"
 assert_contains "Self-test passed" "$LAST_OUTPUT"
@@ -841,7 +892,7 @@ if command -v zsh >/dev/null 2>&1; then
     _ "$profile_home/.zshrc" "$dest" || fail "zsh PATH line did not evaluate to exact destination"
 fi
 RUN_HOME="$profile_home"
-RUN_ARTIFACT_URL="https://example.invalid/unused.tar.gz"
+RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
 run_installer same-version-path-repeat --version v1.2.3 --dest "$dest" --verify --easy-mode
 expect_rc 0 "same-version integration repeat"
 assert_contains "already installed" "$LAST_OUTPUT"
