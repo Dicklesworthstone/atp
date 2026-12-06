@@ -567,6 +567,31 @@ remain supported. Native SDK send reports are also checked against their nested
 receive receipt. The loopback smoke test additionally compares the delivered
 file with its source.
 
+For a persistent `serve` or `recv` process, use `--stream` to check each compact
+JSON report as it arrives, or to verify a saved newline-delimited report log:
+
+```bash
+skills/atp/scripts/check-report.sh --stream receipts.ndjson
+
+set -o pipefail
+atp serve ./inbox --transport quic --server-cert cert.pem --server-key key.pem \
+  2> serve.log | tee receipts.ndjson | skills/atp/scripts/check-report.sh --stream
+```
+
+Stream verdicts are flushed immediately. The checker continues reading after
+failed or malformed records and returns a nonzero final status even if later
+reports pass. Explicit failures return 1; otherwise unknown or malformed
+evidence returns 2. Each record is bounded to 1 MiB, with oversized records
+rejected and drained before reading the next line. The ordinary single-report
+mode still accepts pretty-printed JSON.
+
+An `atp_serve_stopped` record is a shutdown status, not a committed transfer.
+A positive `aborted_receives` count fails verification; an empty stream or a
+shutdown record without any transfer reports cannot pass. A passing stream
+verdict means every observed transfer report committed. Ordinary server
+transfer errors can appear only on stderr, so retain and inspect `serve.log`
+and the command's exit status as well.
+
 For a single transport, use `--transport tcp`, `--transport rq`, or
 `--transport quic`. Running the script without flags tests symbol-authenticated RQ.
 A failed tier gives the full run a nonzero exit status.

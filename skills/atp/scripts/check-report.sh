@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Exit 0 = committed, 1 = failed or mismatched, 2 = unreadable/unknown report.
 usage() {
-  echo 'usage: check-report.sh [report.json | -] | --pair tcp|rq|quic SENDER.json RECEIVER.json' >&2
+  echo 'usage: check-report.sh [report.json | -] | --stream [reports.ndjson | -] | --pair tcp|rq|quic SENDER.json RECEIVER.json' >&2
   exit 2
 }
 
+mode=single
 tier=''
 if [[ ${1:-} == --pair ]]; then
   (( $# == 4 )) || usage
+  mode=pair
   case $2 in tcp|rq|quic) tier=$2 ;; *) usage ;; esac
   exec 3<"$3" 4<"$4" || exit 2
 else
+  if [[ ${1:-} == --stream ]]; then mode=stream; shift; fi
   (( $# <= 1 )) || usage
   if [[ $# == 1 && $1 != - ]]; then
     exec 3<"$1" || exit 2
@@ -19,15 +22,25 @@ else
   fi
 fi
 
-exec python3 - "$tier" <<'PY'
+exec python3 - "$mode" "$tier" <<'PY'
 import json
 import sys
 
 
-def verdict(code, detail):
+class ReportVerdict(Exception):
+    def __init__(self, code, detail):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def emit_verdict(code, detail):
     status = ("PASS", "FAIL", "UNKNOWN")[code]
-    print(f"VERDICT: {status} — {detail}")
-    sys.exit(code)
+    print(f"VERDICT: {status} — {detail}", flush=True)
+
+
+def verdict(code, detail):
+    raise ReportVerdict(code, detail)
 
 
 def unique_object(pairs):
@@ -43,15 +56,22 @@ def invalid_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
-def read_report(fd, label):
+def parse_report(data, label):
     try:
-        with open(fd, "rb") as stream:
-            report = json.load(stream, object_pairs_hook=unique_object, parse_constant=invalid_constant)
-    except (OSError, ValueError, RecursionError) as exc:
+        report = json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as exc:
         verdict(2, f"{label}: cannot read JSON report: {exc}")
     if not isinstance(report, dict):
         verdict(2, f"{label}: expected a transfer report object")
     return report
+
+
+def read_report(fd, label):
+    try:
+        with open(fd, "rb") as stream:
+            return parse_report(stream.read(), label)
+    except OSError as exc:
+        verdict(2, f"{label}: cannot read JSON report: {exc}")
 
 
 def check_evidence(report, label):
@@ -178,9 +198,84 @@ def check_pair(sender, receiver, tier, label=""):
     return f"both endpoints committed the same {tier} transfer"
 
 
-tier = sys.argv[1]
-if not tier:
-    verdict(0, check_report(read_report(3, "report"), "report"))
+def check_stopped(report, label):
+    check_evidence(report, label)
+    if report.get("transport") not in ("tcp", "rq", "quic"):
+        verdict(2, f"{label}: missing or invalid shutdown transport")
+    address = report.get("listen_address")
+    if not isinstance(address, str) or not address.strip():
+        verdict(2, f"{label}: missing or invalid shutdown listen_address")
+    aborted = report.get("aborted_receives")
+    if type(aborted) is not int or not 0 <= aborted < 2**64:
+        verdict(2, f"{label}: invalid aborted_receives, expected an unsigned 64-bit integer")
+    if aborted:
+        verdict(1, f"{label}: server stopped with {aborted} aborted receives")
+    for field in ("committed", "sha_ok", "merkle_ok"):
+        if field in report:
+            verdict(1 if report[field] is False else 2,
+                    f"{label}: unexpected transfer flag {field} in shutdown status")
+    return "server stopped; no shutdown-aborted receives reported"
 
-verdict(0, check_pair(read_report(3, "sender"), read_report(4, "receiver"), tier))
+
+def check_stream(fd):
+    # ATP emits one compact JSON object per line. Bound individual records as
+    # well as total retained state; a server may keep this pipe open forever.
+    # Drain a rejected line before parsing another, so its tail cannot become
+    # a counterfeit report. Do not close a live server's pipe on a bad record.
+    limit = 1024 * 1024
+    committed = failed = unknown = line_number = 0
+    try:
+        with open(fd, "rb") as stream:
+            while True:
+                raw = stream.readline(limit + 2)
+                if not raw:
+                    break
+                line_number += 1
+                label = f"line {line_number}"
+                data = raw[:-1] if raw.endswith(b"\n") else raw
+                if raw.endswith(b"\r\n"):
+                    data = data[:-1]
+                if len(data) > limit:
+                    unknown += 1
+                    emit_verdict(2, f"{label}: report exceeds {limit} bytes")
+                    while raw and not raw.endswith(b"\n"):
+                        raw = stream.readline(65536)
+                    continue
+                if not data.strip():
+                    continue
+                try:
+                    report = parse_report(data, label)
+                    if report.get("event") == "atp_serve_stopped":
+                        detail = check_stopped(report, label)
+                    else:
+                        detail = check_report(report, label)
+                        committed += 1
+                    emit_verdict(0, f"{label}: {detail}")
+                except ReportVerdict as result:
+                    failed += result.code == 1
+                    unknown += result.code == 2
+                    emit_verdict(result.code, result.detail)
+    except OSError as exc:
+        unknown += 1
+        emit_verdict(2, f"stream: cannot read reports: {exc}")
+
+    summary = f"{committed} observed transfer reports committed"
+    if failed or unknown:
+        # Explicit failure evidence takes precedence over inconclusive records.
+        verdict(1 if failed else 2, f"{summary}; {failed} failed, {unknown} unknown records")
+    if not committed:
+        verdict(2, "no transfer reports observed")
+    verdict(0, summary)
+
+
+try:
+    mode, tier = sys.argv[1:]
+    if mode == "stream":
+        check_stream(3)
+    if mode == "single":
+        verdict(0, check_report(read_report(3, "report"), "report"))
+    verdict(0, check_pair(read_report(3, "sender"), read_report(4, "receiver"), tier))
+except ReportVerdict as result:
+    emit_verdict(result.code, result.detail)
+    sys.exit(result.code)
 PY

@@ -206,4 +206,145 @@ single(2, dict(pull, sender=dict(sender, delta_mode="already_in_sync")))
 # A dry run is planning evidence, never a completed transfer.
 single(2, dict(event="atp_pull_plan", path="ssh", transport="tcp", plan={"total_bytes": 17}))
 PY
+
+# Persistent receivers produce compact JSON records independently. Exercise
+# streaming verdicts, sticky failures, shutdown evidence, and bounded recovery.
+python3 - "$checker" "$work" <<'PY'
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import time
+
+checker, directory = sys.argv[1:]
+root = Path(directory)
+limit = 1024 * 1024
+received = dict(event="atp_receive", transport="tcp", transfer_id="stream-1",
+                committed=True, bytes_received=17, files=1)
+stopped = dict(event="atp_serve_stopped", transport="tcp",
+               listen_address="127.0.0.1:8472", aborted_receives=0)
+
+
+def encode(report):
+    return json.dumps(report, separators=(",", ":")).encode("utf-8")
+
+
+def stream(expected, records=None, body=None, source=None):
+    if body is None:
+        body = b"".join(encode(report) + b"\n" for report in records)
+    args = [checker, "--stream"]
+    if source == "file":
+        path = root / "stream.ndjson"
+        path.write_bytes(body)
+        args.append(str(path))
+        body = None
+    elif source == "stdin":
+        args.append("-")
+    result = subprocess.run(args, input=body, capture_output=True, timeout=10)
+    assert result.returncode == expected, (expected, result.returncode, result.stdout, result.stderr)
+    return result.stdout
+
+
+for tier in ("tcp", "rq", "quic"):
+    for source in (None, "stdin", "file"):
+        stream(0, [dict(received, transport=tier), dict(stopped, transport=tier)], source=source)
+output = stream(0, body=b"\n \r\n" + encode(received) + b"\r\n\n" + encode(received))
+assert b"line 3:" in output and b"line 5:" in output, output
+for body in (b"", b" \n\t\r\n"):
+    stream(2, body=body)
+
+# Default mode still accepts pretty JSON and rejects multiple whole documents.
+pretty = json.dumps(received, indent=2).encode("utf-8")
+for body, expected in ((pretty, 0), (encode(received) + b"\n" + encode(received), 2)):
+    result = subprocess.run([checker], input=body, capture_output=True, timeout=10)
+    assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
+stream(2, body=pretty + b"\n")
+
+failed = dict(received, committed=False)
+stream(1, [failed, received])
+invalid_records = (
+    b"broken", b'{"event":', b"[]", b"\xff",
+    b'{"event":"atp_receive","committed":false,"committed":true}',
+    b'{"event":"atp_receive","committed":true,"bytes_received":NaN}',
+    encode(dict(received, files=True)), encode(dict(received, event="unknown")),
+)
+for invalid in invalid_records:
+    output = stream(2, body=encode(received) + b"\n" + invalid + b"\n" + encode(received) + b"\n")
+    assert output.count(b"VERDICT: PASS") == 2, output
+stream(2, body=encode(received) + b'\n{"event":')
+for first, last in ((b"broken", encode(failed)), (encode(failed), b"broken")):
+    stream(1, body=first + b"\n" + last + b"\n" + encode(received) + b"\n")
+
+# A clean shutdown is status, not evidence that a transfer was committed.
+stream(2, [stopped])
+stream(2, [received, dict(stopped, committed=True)])
+stream(0, [received, stopped])
+stream(1, [received, dict(stopped, sha_ok=False), received])
+for aborted in (1, 2, 2**64 - 1):
+    stream(1, [received, dict(stopped, aborted_receives=aborted), received])
+result = subprocess.run([checker], input=encode(stopped), capture_output=True, timeout=10)
+assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+for field in ("transport", "listen_address", "aborted_receives"):
+    stream(2, [received, {key: value for key, value in stopped.items() if key != field}])
+for invalid in (True, -1, 2**64, None, "0", 0.0):
+    stream(2, [received, dict(stopped, aborted_receives=invalid)])
+for field, invalid in (("transport", "auto"), ("transport", None),
+                       ("listen_address", ""), ("listen_address", 123)):
+    stream(2, [received, dict(stopped, **{field: invalid})])
+
+sent = dict(event="atp_send", transport="tcp", transfer_id="stream-1", committed=True,
+            sha_ok=True, merkle_ok=True, bytes_sent=17, files=1)
+pull = dict(event="atp_pull", transport="tcp", path="ssh", committed=True,
+            remote_exit_ok=True, delivery_uncertain=False, error=None,
+            sender=sent, receiver=received)
+stream(0, [sent, pull])
+stream(1, [received, dict(pull, delivery_uncertain=True), received])
+stream(2, [dict(sent, sha_ok=None)])
+
+# The byte budget is per record; a rejected record must be drained to its LF.
+base = encode(dict(received, padding=""))
+exact = encode(dict(received, padding="x" * (limit - len(base))))
+assert len(exact) == limit
+stream(0, body=exact + b"\n" + exact + b"\r\n")
+unicode_record = encode(received)[:-1] + b',"padding":"' + "é".encode("utf-8") * (limit // 2) + b'"}'
+for oversized in (exact + b" ", b"x" * (3 * limit + 1), unicode_record):
+    output = stream(2, body=oversized + b"\n" + encode(received) + b"\n")
+    assert output.count(b"VERDICT: PASS") == 1 and b"line 2:" in output, output
+stream(2, body=exact + b" ")
+output = stream(2, body=b"x" * (limit + 2) + encode(received) + b"\n" + encode(received) + b"\n")
+assert output.count(b"VERDICT: PASS") == 1 and b"line 2:" in output, output
+
+# Keep stdin open while waiting for each verdict. Reading only after communicate()
+# would miss accidental buffering of the whole input until the receiver exits.
+process = subprocess.Popen([checker, "--stream"], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+buffer = b""
+try:
+    for number, (report, verdict) in enumerate(((received, b"PASS"), (failed, b"FAIL"),
+                                               (received, b"PASS")), 1):
+        process.stdin.write(encode(report) + b"\n")
+        process.stdin.flush()
+        deadline = time.monotonic() + 10
+        while b"\n" not in buffer:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "no per-record verdict before EOF"
+            ready, _, _ = select.select([process.stdout], [], [], remaining)
+            assert ready, "no per-record verdict before EOF"
+            chunk = os.read(process.stdout.fileno(), 4096)
+            assert chunk, "checker exited before stdin closed"
+            buffer += chunk
+        line, buffer = buffer.split(b"\n", 1)
+        assert line.startswith(b"VERDICT: " + verdict) and f"line {number}:".encode() in line, line
+        assert process.poll() is None, "checker stopped before stdin closed"
+    process.stdin.close()
+    process.stdin = None
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 1, (process.returncode, stdout, stderr)
+finally:
+    if process.poll() is None:
+        process.kill()
+        process.communicate()
+PY
 echo 'transfer report checks passed'
