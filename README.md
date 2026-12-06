@@ -800,6 +800,7 @@ release. Source builds have several deliberate behavior changes:
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
 | Authenticated live workflows | `atp live` on native Unix exposes mandatory-mTLS live streams, private committed inboxes, retained resumable sessions, durable journals, and explicit recovery through the same implementation as `atpd-live` |
+| Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
 | Native QUIC receive outcomes | Opt-in transport and SDK APIs retain the verified local report separately from final Proof exchange and staging-cleanup errors, including changed-chunk and already-in-sync transfers |
 | Native SDK send operations | `open_send_path` and `open_send_path_filtered` retain the actual transfer result alongside canonical task retirement, with a bounded progress snapshot and explicit cancellation/drain |
@@ -1116,6 +1117,42 @@ current Unix source build; it is not part of the v0.3.8 prebuilt release or the
 Windows command surface. The source integration still needs its authorized RCH
 compilation and executable-transfer receipts; documentation is not evidence of
 runtime validation.
+
+#### Native authenticated downloads
+
+The destination can now initiate a live download over mutual TLS. The source
+operator selects the file locally, and the downloader selects a new output:
+
+```bash
+# Source host: serve one explicitly selected file to one authorized connection.
+atp live serve-source --config /srv/atp/source.json --input /srv/atp/export.bin
+
+# Destination host: connect outward and publish into an existing private directory.
+atp live pull --config /srv/atp/download.json --output /srv/atp/downloads/export.bin
+```
+
+Use the receiver settings for `source.json` and sender settings for
+`download.json`, as described in the
+[authenticated download guide](https://github.com/Dicklesworthstone/asupersync/blob/dd87d61463548c301fb800b05d86f361aae53e39/docs/atpd_live.md#destination-initiated-authenticated-download).
+The source's configured client certificates authorize access to that selected
+file. The downloader verifies the server's chain and expected name.
+The distinct `atp-live-pull/1` profile carries no remote path selector.
+
+`--output` must name an absolute, new file in a private Unix directory.
+Existing files and symlinks are refused; publication also refuses replacement
+if a destination appears during the transfer. The client verifies the complete
+stream and actual staging bytes, synchronizes file and directory publication,
+and then writes final Proof. The source succeeds only after receiving that
+Proof. Both endpoints print their actual result and confirmed runtime drain.
+
+A failed final exchange can leave a complete local file, so the pull result
+retains publication state and its private staging path separately from transfer
+success. SIGINT/TERM cancels and joins the owned attempt, including any started
+commit. This first native pull profile handles one selected byte stream and one
+connection attempt; it does not automatically resume, retry, browse remote
+paths, or mirror directories. Ordinary SSH file/directory pull remains available
+as `atp pull`.
+
 
 ## Command Reference
 
