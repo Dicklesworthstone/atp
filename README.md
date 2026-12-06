@@ -771,8 +771,10 @@ Post-handshake native QUIC packets from foreign UDP addresses are dropped before
 AEAD integrity accounting: live connection migration is **not yet supported**, so
 an established transfer stays bound to its handshake peer address.
 The same upstream snapshot includes supervised `atpd` transfer listeners and
-compact shared journals with crash recovery in `atpd-live`; these are separate
-upstream daemon binaries, while this repository builds and distributes `atp`.
+compact shared journals with crash recovery. On native Unix, the standalone
+binary exposes the maintained authenticated live-transfer implementation as
+`atp live`; the upstream `atpd-live` executable remains another entry point to
+that same implementation. The legacy `atpd` daemon remains separate.
 
 The published ATP prebuilt release is still **v0.3.8**. Updating the source pin
 does not publish new binaries; the newly pinned snapshot still needs its RCH
@@ -797,6 +799,7 @@ release. Source builds have several deliberate behavior changes:
 | Large TCP directories and delta plans | Matching peers negotiate manifests, chunk requests, and completion receipts up to 16 MiB each, split into bounded frames; optional delta detail falls back to verified full transfer when a peer or size limit prevents its use |
 | Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
+| Authenticated live workflows | `atp live` on native Unix exposes mandatory-mTLS live streams, private committed inboxes, retained resumable sessions, durable journals, and explicit recovery through the same implementation as `atpd-live` |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
 | Native QUIC receive outcomes | Opt-in transport and SDK APIs retain the verified local report separately from final Proof exchange and staging-cleanup errors, including changed-chunk and already-in-sync transfers |
 | Native SDK send operations | `open_send_path` and `open_send_path_filtered` retain the actual transfer result alongside canonical task retirement, with a bounded progress snapshot and explicit cancellation/drain |
@@ -1080,6 +1083,39 @@ receipt and destination before retrying; keep the pull command's exit status
 and diagnostics as well as its JSON. Dry-run plans are not transfer receipts.
 
 ---
+
+### Authenticated live transfers and durable recovery (source builds)
+
+The standalone Unix binary now includes the maintained live-transfer command:
+
+```bash
+atp live --help
+atp live serve --config /srv/atp/receiver.json
+atp live send --config /srv/atp/sender.json --input /srv/atp/source.bin
+```
+
+Provision the explicit JSON settings, certificate chains, trust roots, private
+keys, and client certificate allowlist described in the upstream
+[live-transfer configuration guide](https://github.com/Dicklesworthstone/asupersync/blob/717afb4d736317c05ba0c785de2e55adc55b1144/docs/atpd_live.md).
+Its `atpd-live` examples can also be invoked as `atp live`. Both peers require
+fresh mutual TLS authentication; the verified client certificate selects its
+private receiving inbox. The peer cannot choose a destination path. The
+receiver verifies the completed stream and synchronizes a no-clobber file
+publication before sending final Proof. Reports retain local publication state
+separately from interrupted Proof delivery.
+
+The same command group exposes `send-resumable`/`serve-resumable`,
+`send-checkpointed`/`recover-proof`, and sender/receiver journal commands.
+Each uses explicit session, attempt, storage, and recovery settings; choose the
+matching workflow and inspect its `--help` before enabling it. See the upstream
+[resumable CLI guide](https://github.com/Dicklesworthstone/asupersync/blob/717afb4d736317c05ba0c785de2e55adc55b1144/docs/atpd_live_resume_cli.md)
+and [persistent receiver guide](https://github.com/Dicklesworthstone/asupersync/blob/717afb4d736317c05ba0c785de2e55adc55b1144/docs/atpd_receiver_journal.md).
+
+This command group uses distinct TCP/mTLS live profiles. It is available in the
+current Unix source build; it is not part of the v0.3.8 prebuilt release or the
+Windows command surface. The source integration still needs its authorized RCH
+compilation and executable-transfer receipts; documentation is not evidence of
+runtime validation.
 
 ## Command Reference
 
