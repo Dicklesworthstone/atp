@@ -567,6 +567,15 @@ remain supported. Native SDK send reports are also checked against their nested
 receive receipt. The loopback smoke test additionally compares the delivered
 file with its source.
 
+In builds from `UPSTREAM_REV`, `recv` and `serve` retain the local receive report
+when files were fully committed but final receipt delivery or staging cleanup
+failed. Such a report keeps `committed: true` and `committed_paths`, and also
+includes `error` plus the specific `receipt_error`, `cleanup_error`, or
+`post_receive_error`. The files remain available for reconciliation; the error
+does not imply rollback. A one-shot receiver exits unsuccessfully, while a
+persistent server records the failure and continues accepting transfers. The
+report checker rejects these records even though local publication completed.
+
 For a persistent `serve` or `recv` process, use `--stream` to check each compact
 JSON report as it arrives, or to verify a saved newline-delimited report log:
 
