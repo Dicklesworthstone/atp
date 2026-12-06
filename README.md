@@ -801,6 +801,7 @@ release. Source builds have several deliberate behavior changes:
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
 | Authenticated live workflows | `atp live` on native Unix exposes mandatory-mTLS live streams, private committed inboxes, retained resumable sessions, durable journals, and explicit recovery through the same implementation as `atpd-live` |
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
+| Authenticated session status | Opt-in `atp live status` queries only the verified client's current resumable session, without opening sinks, restoring journals, consuming attempts, or refreshing retention |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
 | Native QUIC receive outcomes | Opt-in transport and SDK APIs retain the verified local report separately from final Proof exchange and staging-cleanup errors, including changed-chunk and already-in-sync transfers |
 | Native SDK send operations | `open_send_path` and `open_send_path_filtered` retain the actual transfer result alongside canonical task retirement, with a bounded progress snapshot and explicit cancellation/drain |
@@ -1152,6 +1153,50 @@ commit. This first native pull profile handles one selected byte stream and one
 connection attempt; it does not automatically resume, retry, browse remote
 paths, or mirror directories. Ordinary SSH file/directory pull remains available
 as `atp pull`.
+
+
+#### Inspect an authenticated resumable session
+
+Native Unix builds expose owner-bound status through `atp live status`.
+Enable it explicitly on the shared receiver:
+
+```bash
+atp live serve-resumable --config /srv/atp/receiver.json \
+  --max-sessions 32 --max-sessions-per-client 16 \
+  --max-session-keys 128 --attempts-per-session 8 --allow-status-queries
+
+atp live status --config /srv/atp/sender.json --stream-nonce STREAM_NONCE_HEX
+```
+
+The same flag also works with `serve-durable` and `serve-journaled`, alongside
+their required ledger/catalog options. Status defaults to disabled. Both
+endpoints use the existing explicit mutual-TLS settings, and the verified
+client certificate determines which session the caller can inspect.
+
+Replace `STREAM_NONCE_HEX` with the original session's exact 64 hexadecimal
+digits. Resumable, checkpoint, and journal sender reports now include
+`transfer.stream_nonce`, retaining the chosen or saved identifier through
+cancellation and failed recovery. To list identifiers from retained output:
+
+```bash
+jq -r 'select(.transfer.stream_nonce != null) | .transfer.stream_nonce' /srv/atp/attempts.jsonl
+```
+
+`unknown`, `active`, `idle`, and `retired` describe the current receiver
+process. An active snapshot can lag the worker, and `unknown` does not establish
+that an earlier process never accepted or committed the transfer. Queries do
+not restore disk history, allocate sessions, consume transfer attempts, or
+extend retention. They share the listener's connection limit, so leave
+headroom for queries during transfers.
+
+A successful status command confirms its authenticated observation. A
+receiver's stored commit receipt remains separate from the sender's final
+Proof; use the original recovery workflow after an uncertain delivery.
+The client cancels and joins its owned query on SIGINT/TERM and reports
+confirmed runtime drain. See the
+[authenticated status guide](https://github.com/Dicklesworthstone/asupersync/blob/d0eb8d07176141def55eba8d3e1c843592ca35f4/docs/atpd_live.md#authenticated-retained-session-status)
+for configuration, observations, and shutdown behavior.
+
 
 
 ## Command Reference
