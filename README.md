@@ -902,8 +902,9 @@ release. Source builds have several deliberate behavior changes:
 | SSH auto negotiation | An SSH push with `--transport auto` starts a QUIC receiver. A permitted retry starts a fresh receiver after the prior attempt reports a confirmed pre-transfer failure. A late SSH error preserves the verified sender receipt and returns a failure exit status. |
 | Durable QUIC retries | With `--quic-resume`, a retry can revalidate the retained ranges and the published file, then return a completion receipt without replacing matching output. SSH retries require the same pre-provisioned RQ authentication key on every invocation. |
 | SSH pushes to a free port | `atp send ./tree host:/inbox --transport rq --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and QUIC support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
+| First-copy QUIC file reuse | For a regular file, `--quic-delta-chunks` and `--quic-cdc-delta` can send one verified instance of repeated blocks when the destination is new or unrelated. Enable the same negotiated profile on both peers. |
 | First-copy QUIC tree reuse | When both peers negotiate `--quic-tree-delta`, the receiver can request one copy of repeated whole files and verify the reconstructed copies, even on an empty or unrelated destination tree. |
-| First-copy RQ reuse | For an authenticated regular-file delta, repeated chunks can be sent once even when the destination is absent or has no content in common. Both fixed-size SDK chunks and content-defined `--rq-cdc-delta` chunks preserve final file verification. |
+| First-copy RQ reuse | For an authenticated regular-file delta, repeated chunks can be sent once even when the destination is absent or has no content in common. Choose `--rq-delta-chunks` for fixed-size blocks or `--rq-cdc-delta` for content-defined blocks on both peers. An SSH push forwards the mode to its receiver. |
 | First-copy TCP reuse | When a new tree contains identical chunks, a delta-capable receiver can request each distinct chunk once and reconstruct every file. It chooses full streaming when the request would cost more than it saves. |
 | Sparse TCP receive and pull | Add `--sparse-files` to `atp recv`, `atp serve`, or `atp pull` on a Unix receiver to store long runs of zeros as holes during full transfers and delta reconstruction. For an SSH push the sender can forward this option to the receiver. |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
@@ -922,6 +923,23 @@ release. Source builds have several deliberate behavior changes:
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
 verification command above checks all three transport tiers after a build.
+
+### Push through an SSH-only connection (source builds)
+
+When the remote machine accepts SSH but its ATP port is unreachable, a Unix
+sender can carry the TCP transfer through the SSH connection:
+
+```bash
+atp send ./project user@receiver:/srv/inbox --ssh-tunnel --exclude '.git/'
+```
+
+The SSH account needs permission for TCP forwarding to remote loopback. ATP
+starts the receiver on a free loopback port and opens a second SSH session
+for the data stream. The sender uses a private local socket. Regular files,
+directories, selection rules, delta reuse and final receipt verification all
+use the TCP transfer protocol. The sender records `path: "ssh"` in the JSON.
+If an SSH process exits unsuccessfully after a verified receipt, the report
+includes the receipt and the error, and the command exits unsuccessfully.
 
 ### Automatic transport for SSH pushes (source builds)
 
