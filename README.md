@@ -891,6 +891,7 @@ release. Source builds have several deliberate behavior changes:
 | Authenticated RQ already-in-sync receipts | For single-file reuse, the receiver verifies the existing data and metadata and syncs the file and its parent directories before sending a signed zero-byte completion receipt. |
 | Native QUIC changed-chunk completion | If packets carrying the final Proof are lost after the receiver publishes a delta update, the receiver retransmits outstanding Proof stream data within its recovery deadline. A sender that receives the Proof can confirm the transfer without repeating the update. |
 | Native QUIC receive outcomes | Opt-in transport and SDK APIs retain the verified local report separately from final Proof exchange and staging-cleanup errors, including changed-chunk and already-in-sync transfers |
+| Native SDK receive observations | `NativeReceiver::spawn_observed` returns a scope-owned task and a cloneable observer. After joining the task, `observer.outcome()` retains the actual receive result, including committed paths and Proof or cleanup errors, even if late cancellation won the join. |
 | Native SDK send operations | `open_send_path` and `open_send_path_filtered` retain the actual transfer result alongside canonical task retirement, with a bounded progress snapshot and explicit cancellation/drain |
 | Native SDK upload results | `NativeUploadWriter::retained_report()` preserves a completed upload report and cleanup diagnostics even when late cancellation leaves the canonical task join cancelled |
 
