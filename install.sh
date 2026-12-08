@@ -503,7 +503,9 @@ set_artifact_url() {
   if [[ "$TARGET" == *-unknown-linux-musl ]] && command -v curl >/dev/null 2>&1; then
     local code
     code=$(http_status "$URL")
-    if [ "$code" != "200" ] && [ "$code" != "302" ]; then
+    # Only choose a less portable libc when the release really lacks musl.
+    # Timeouts, rate limits and failed HEAD requests still allow the GET below.
+    if [ "$code" = "404" ] || [ "$code" = "410" ]; then
       local gnu_target="${TARGET%musl}gnu"
       local gnu_url="https://github.com/${OWNER}/${REPO}/releases/download/${VERSION}/atp-${gnu_target}.tar.gz"
       local gnu_code

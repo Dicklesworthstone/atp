@@ -1014,7 +1014,10 @@ done
 printf '%s\n' "$url" >> "${NETWORK_LOG:?}"
 if [ "$write_code" -eq 1 ]; then
   case "$url" in
-    *aarch64-unknown-linux-musl.tar.gz) printf '404' ;;
+    *aarch64-unknown-linux-musl.tar.gz)
+      printf '%s' "${MUSL_PROBE_CODE:-404}"
+      [ "${MUSL_PROBE_CODE:-404}" != "000" ] || exit 28
+      ;;
     *aarch64-unknown-linux-gnu.tar.gz) printf '200' ;;
     *) printf '000' ;;
   esac
@@ -1024,7 +1027,7 @@ if [ "$output" = "/dev/null" ]; then
   exit 0
 fi
 case "$url" in
-  *aarch64-unknown-linux-gnu.tar.gz)
+  *aarch64-unknown-linux-gnu.tar.gz|*aarch64-unknown-linux-musl.tar.gz)
     cp "${FALLBACK_ARCHIVE:?}" "$output"
     exit 0
     ;;
@@ -1042,6 +1045,19 @@ assert_contains "aarch64-unknown-linux-gnu" "$LAST_OUTPUT"
 assert_contains "aarch64-unknown-linux-musl.tar.gz" "$LAST_NETWORK_LOG"
 assert_contains "aarch64-unknown-linux-gnu.tar.gz" "$LAST_NETWORK_LOG"
 pass "Linux aarch64 falls back from a missing musl asset to GNU"
+
+for probe_code in 000 429 503; do
+  RUN_PATH="$AARCH64_FALLBACK_BIN:$ORIGINAL_PATH"
+  RUN_FALLBACK_ARCHIVE="$FIXTURES/valid.tar.gz"
+  MUSL_PROBE_CODE="$probe_code" run_installer "aarch64-transient-$probe_code" \
+    --version v1.2.3 --checksum "$VALID_SUM" --dest "$dest" --force
+  expect_rc 0 "musl install after probe $probe_code"
+  assert_contains "aarch64-unknown-linux-musl" "$LAST_OUTPUT"
+  if grep -F 'aarch64-unknown-linux-gnu.tar.gz' "$LAST_NETWORK_LOG" >/dev/null; then
+    fail "transient musl status $probe_code selected a different platform build"
+  fi
+done
+pass "a transient musl probe failure still downloads and verifies the static build"
 
 SOURCE_BIN="$TEST_TMP/source-bin"
 mkdir -p "$SOURCE_BIN"
