@@ -307,10 +307,10 @@ def encode(report):
     return json.dumps(report, separators=(",", ":")).encode("utf-8")
 
 
-def stream(expected, records=None, body=None, source=None):
+def stream(expected, records=None, body=None, source=None, options=()):
     if body is None:
         body = b"".join(encode(report) + b"\n" for report in records)
-    args = [checker, "--stream"]
+    args = [checker, "--stream", *options]
     if source == "file":
         path = root / "stream.ndjson"
         path.write_bytes(body)
@@ -380,6 +380,18 @@ stream(1, [received, dict(pull, delivery_uncertain=True), received])
 stream(2, [dict(sent, sha_ok=None)])
 
 # The byte budget is per record; a rejected record must be drained to its LF.
+paths = [f"destination/project-{i:05d}/artifacts/validated/payload.bin" for i in range(22000)]
+tree_receipt = dict(received, files=len(paths), committed_paths=paths)
+assert limit < len(encode(tree_receipt)) < 2 * limit
+stream(2, [tree_receipt])
+large = ("--max-record-mib", "2")
+stream(0, [tree_receipt, stopped], options=large, source="file")
+stream(1, [dict(tree_receipt, committed=False)], options=large)
+output = stream(2, body=b"x" * (2 * limit + 1) + b"\n" + encode(received), options=large)
+assert output.count(b"VERDICT: PASS") == 1 and b"line 2:" in output, output
+for invalid in ("0", "65", "-1", "1.5", "unlimited"):
+    stream(2, [received], options=("--max-record-mib", invalid))
+
 base = encode(dict(received, padding=""))
 exact = encode(dict(received, padding="x" * (limit - len(base))))
 assert len(exact) == limit

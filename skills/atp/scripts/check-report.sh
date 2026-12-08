@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
 # Exit 0 = committed, 1 = failed or mismatched, 2 = unreadable/unknown report.
 usage() {
-  echo 'usage: check-report.sh [report.json | -] | --stream [reports.ndjson | -] | --pair tcp|rq|quic|live SENDER.json RECEIVER.json' >&2
+  echo 'usage: check-report.sh [report.json | -] | --stream [--max-record-mib 1..64] [reports.ndjson | -] | --pair tcp|rq|quic|live SENDER.json RECEIVER.json' >&2
   exit 2
 }
 
 mode=single
 tier=''
+max_record_mib=1
 if [[ ${1:-} == --pair ]]; then
   (( $# == 4 )) || usage
   mode=pair
   case $2 in tcp|rq|quic|live) tier=$2 ;; *) usage ;; esac
   exec 3<"$3" 4<"$4" || exit 2
 else
-  if [[ ${1:-} == --stream ]]; then mode=stream; shift; fi
+  if [[ ${1:-} == --stream ]]; then
+    mode=stream
+    shift
+    if [[ ${1:-} == --max-record-mib ]]; then
+      [[ ${2:-} =~ ^[1-9][0-9]?$ ]] && (( $2 <= 64 )) || usage
+      max_record_mib=$2
+      shift 2
+    fi
+  fi
   (( $# <= 1 )) || usage
   if [[ $# == 1 && $1 != - ]]; then
     exec 3<"$1" || exit 2
@@ -22,7 +31,7 @@ else
   fi
 fi
 
-exec python3 - "$mode" "$tier" <<'PY'
+exec python3 - "$mode" "$tier" "$max_record_mib" <<'PY'
 import json
 import re
 import sys
@@ -307,12 +316,11 @@ def check_stopped(report, label):
     return "server stopped; no shutdown-aborted receives reported"
 
 
-def check_stream(fd):
+def check_stream(fd, limit):
     # ATP emits one compact JSON object per line. Bound individual records as
     # well as total retained state; a server may keep this pipe open forever.
     # Drain a rejected line before parsing another, so its tail cannot become
     # a counterfeit report. Do not close a live server's pipe on a bad record.
-    limit = 1024 * 1024
     committed = failed = unknown = line_number = 0
     try:
         with open(fd, "rb") as stream:
@@ -376,9 +384,9 @@ def check_stream(fd):
 
 
 try:
-    mode, tier = sys.argv[1:]
+    mode, tier, max_record_mib = sys.argv[1:]
     if mode == "stream":
-        check_stream(3)
+        check_stream(3, int(max_record_mib) * 1024 * 1024)
     if mode == "single":
         verdict(0, check_report(read_report(3, "report"), "report"))
     verdict(0, check_pair(read_report(3, "sender"), read_report(4, "receiver"), tier))

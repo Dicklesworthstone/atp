@@ -590,9 +590,11 @@ atp serve ./inbox --transport quic --server-cert cert.pem --server-key key.pem \
 Stream verdicts are flushed immediately. The checker continues reading after
 failed or malformed records and returns a nonzero final status even if later
 reports pass. Explicit failures return 1; otherwise unknown or malformed
-evidence returns 2. Each record is bounded to 1 MiB, with oversized records
-rejected and drained before reading the next line. The ordinary single-report
-mode still accepts pretty-printed JSON.
+evidence returns 2. The default per-record limit is 1 MiB. A large directory
+transfer can exceed it because the receipt lists the committed paths. Use
+`check-report.sh --stream --max-record-mib 32 receipts.ndjson` for these logs.
+The option accepts 1 through 64 MiB. The checker drains an oversized record
+before reading the next one. Single-report mode also accepts pretty-printed JSON.
 
 An `atp_serve_stopped` record is a shutdown status, not a committed transfer.
 A positive `aborted_receives` count fails verification; an empty stream or a
