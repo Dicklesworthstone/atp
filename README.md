@@ -63,7 +63,7 @@ any of this.)
 | **Fail-closed verification** | SHA-256 over every file (and a Merkle-committed manifest for trees). Bytes are staged, verified, then committed; a failed transfer never leaves partially-written garbage in the destination |
 | **Fast on clean links too** | Adaptive path on the rq/quic transports: a BBR-style delivery-rate-sampled, gain-cycled stream on clean links (~946 Mbit/s on a 1 Gbit path), fountain spray under loss. atp beats tuned rsync on large clean transfers as well (500 MB: 4.52 s vs 5.13 s) |
 | **Small files & trees** | Trees are packed (2,000 small files → 1 wire entry) and Merkle-verified. 500 KB transfers run 2.9–4.8× faster than rsync across all four link regimes |
-| **Explicit security tiers** | Plain TCP is the unauthenticated default; raw UDP can use lab plaintext or per-symbol HMAC; QUIC provides TLS 1.3 with fail-closed certificate verification. `auto --no-delta` is a best-effort availability ladder and may select a weaker tier |
+| **Explicit security tiers** | Plain TCP is the unauthenticated default; raw UDP can use lab plaintext or per-symbol HMAC; QUIC provides TLS 1.3 with fail-closed certificate verification. v0.3.8's `auto --no-delta` may select a weaker tier; source builds require explicit permission for unencrypted fallback |
 | **rsync-like delta re-sync** | Content-defined chunking (FastCDC) + IBLT set reconciliation + sub-chunk rolling-checksum diffs move only what changed, and the reconstruction is still hash-verified, so a checksum collision can never commit wrong bytes |
 | **Multi-donor bonding** | N machines holding the same file feed one receiver simultaneously — disjoint slices of one fountain, donor-death repair reallocation, one `bond-pull` command (binaries after v0.3.7) |
 | **1-RTT startup** | QUIC handshake instead of ssh session setup: encrypted 500 KB transfers are **3–5× faster** than rsync-over-ssh |
@@ -287,9 +287,10 @@ The FEC spray is not always the right tool, so the path is chosen per transfer:
 - **Small trees** → consecutive small files are packed into single wire entries
   (2,000-file tree → 1 entry) so tiny files don't each pay a coding + round-trip
   floor; the Merkle commitment is still over the logical files on both sides.
-- `--transport auto` tries QUIC → RaptorQ/UDP → TCP and records each attempt in
-  the transfer report. (With delta planning enabled, which is the default, `auto`
-  goes straight to TCP; see [Limitations](#limitations).)
+- In source builds, `--transport auto` starts with QUIC for direct and SSH targets.
+  Explicit `--allow-plaintext-fallback` permits TCP, and adds RQ before TCP when
+  the caller configured RQ. The sender records transport attempts in its report.
+  The [release limitations](#limitations) describe the older v0.3.8 behavior.
 
 ### Verification cannot be turned off
 
@@ -350,9 +351,9 @@ have no `bond-` subcommands — both ends must be current).
 ## Security Model
 
 Plain TCP is the unauthenticated default. Direct RQ and QUIC modes are explicit.
-The `auto --no-delta` availability ladder tries QUIC, then RQ, then plaintext TCP,
+In the v0.3.8 prebuilt binary, `auto --no-delta` tries QUIC, then RQ, then plaintext TCP,
 including after certificate or authentication failures. Use an explicit transport
-whenever a minimum security tier matters.
+whenever a minimum security tier matters on that release. In source builds, auto stops on certificate or authentication failure.
 
 | Tier | Flags | What you get |
 |------|-------|--------------|
@@ -897,7 +898,9 @@ release. Source builds have several deliberate behavior changes:
 | Interrupted receiver journal writes | `atp live resume-receiver --recover-torn-tail` verifies the surviving history and retained data after an interrupted final append, then writes a separate `.recovered` journal. Supply the original data and, for compact journals, the original intent file. Subsequent restarts use the recovered path. |
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
 | Authenticated session status | Opt-in `atp live status` queries only the verified client's current resumable session, without opening sinks, restoring journals, consuming attempts, or refreshing retention |
+| SSH auto negotiation | An SSH push with `--transport auto` starts a QUIC receiver. A permitted retry starts a fresh receiver after the prior attempt reports a confirmed pre-transfer failure. A late SSH error preserves the verified sender receipt and returns a failure exit status. |
 | SSH pushes to a free port | `atp send ./tree host:/inbox --transport rq --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and QUIC support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
+| First-copy QUIC tree reuse | When both peers negotiate `--quic-tree-delta`, the receiver can request one copy of repeated whole files and verify the reconstructed copies, even on an empty or unrelated destination tree. |
 | First-copy TCP reuse | When a new tree contains identical chunks, a delta-capable receiver can request each distinct chunk once and reconstruct every file. It chooses full streaming when the request would cost more than it saves. |
 | Sparse TCP receive and pull | Add `--sparse-files` to `atp recv`, `atp serve`, or `atp pull` on a Unix receiver to store long runs of zeros as holes during full transfers and delta reconstruction. For an SSH push the sender can forward this option to the receiver. |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
@@ -916,6 +919,25 @@ release. Source builds have several deliberate behavior changes:
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
 verification command above checks all three transport tiers after a build.
+
+### Automatic transport for SSH pushes (source builds)
+
+For a QUIC-first push, give the remote receiver its certificate and key paths.
+Give the local sender the CA and the hostname covered by the certificate:
+
+```bash
+atp send ./project receiver.example:/srv/inbox --transport auto \\
+  --server-cert /etc/atp/receiver.pem --server-key /etc/atp/receiver.key \\
+  --ca ./team-ca.pem --server-name receiver.example
+```
+
+Add `--dry-run` to preview the selected files and permitted transports offline.
+With `--allow-plaintext-fallback`, a confirmed pre-transfer failure can permit
+TCP. RQ joins the retry order only when explicitly configured. Each attempt
+starts a fresh one-shot receiver and uses its actual listening port. TLS trust
+failures, lost SSH sessions, and uncertain transfer outcomes stop the operation.
+If SSH fails after the sender has verified its receipt, the JSON preserves that
+receipt and records the error. Check the exit status before retrying.
 
 ### Authenticated RQ control in the pinned source
 
