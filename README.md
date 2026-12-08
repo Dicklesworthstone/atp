@@ -887,6 +887,7 @@ release. Source builds have several deliberate behavior changes:
 | Strict RQ control | `--rq-authenticated-control` on `send`, `recv`, and `serve` requires authenticated control and fresh-session symbol keys for bounded single regular files; SSH startup forwards the requirement |
 | RQ logical-file commitments | Peers automatically negotiate unambiguous Merkle v2 commitments on prehashed transfers, checking logical paths, sizes, and content before publication or an already-in-sync reply |
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
+| Bonded pulls with unavailable donors | Pass `--min-donors N` to `bond-pull` or `bond-recv` to permit a verified subset to finish. The receiver requires that many successful enrollments. The default still requires all requested donors. |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
 | RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
