@@ -891,7 +891,7 @@ release. Source builds have several deliberate behavior changes:
 | RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
 | Compressed TCP delta resync | Up to four scoped blocking jobs decode requested chunks in wire order, validating requested offsets and bounding each decode by its requested chunk size; content hashes and complete reconstruction still gate publication |
 | Large TCP directories and delta plans | Matching peers negotiate manifests, chunk requests, and completion receipts up to 16 MiB each, split into bounded frames; optional delta detail falls back to verified full transfer when a peer or size limit prevents its use |
-| Selective source transfers | Repeatable `send --exclude PATTERN` applies before discovery descends into skipped trees, across TCP, RQ, QUIC, automatic selection, and dry-run |
+| Selective source transfers | `send` and `pull` accept ordered `--include`, `--exclude`, `--filter` and local `--filter-from FILE` rules, including during dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
 | Authenticated live workflows | `atp live` on native Unix exposes mandatory-mTLS live streams, private committed inboxes, retained resumable sessions, durable journals, and explicit recovery through the same implementation as `atpd-live` |
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
@@ -1015,6 +1015,24 @@ unwanted paths out of a transfer. Preview the selected tree before sending:
 ```bash
 atp send ./project 127.0.0.1:8472 \
   --exclude 'target/' --exclude '.git/' --exclude '*.tmp' --dry-run
+```
+
+To keep only `src/main.rs`, include its parent before the final exclusion:
+
+```bash
+atp send ./project 127.0.0.1:8472 \
+  --include '/src/' --include '/src/main.rs' --exclude '*' --dry-run
+```
+
+The first matching rule wins. `--filter '+ PATTERN'` and `--filter '- PATTERN'`
+can be mixed with either flag. Save one rule per line in a UTF-8 file and use
+`--filter-from ./backup.rules` to insert it at that point in the argument order.
+Blank lines and lines beginning with `#` are ignored. SSH pulls read the rule
+file locally and send its expanded patterns to the remote sender. Both hosts
+need source builds for include rules. For example:
+
+```bash
+atp pull storage:/srv/project ./backup --filter-from ./backup.rules --dry-run
 ```
 
 Remove `--dry-run` to send that selection to a listening receiver. The same
