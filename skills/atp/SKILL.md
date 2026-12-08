@@ -42,8 +42,8 @@ did not commit (`"committed": true` in the JSON report), it did not happen.
 TLS 1.3); `rq` as the fallback when QUIC is blocked. Never plain `tcp` for
 interactive sends** — the fountain-coded data plane is the entire point of
 atp; a tcp transfer is what rsync already does. QUIC/TLS is built into every
-atp binary (no feature flags, no extra install), and the ssh-bootstrap
-one-liner works with `--transport quic` too. The Choose a Transport table
+atp binary. For QUIC over SSH bootstrap, pass the remote receiver's
+`--server-cert` and `--server-key` paths to `atp send`. The Choose a Transport table
 below is generic protocol guidance, not permission to pick tcp for
 convenience.
 
@@ -152,6 +152,11 @@ run unauthenticated unless BOTH ends explicitly opt into the lab tier.
 atp recv ./inbox --listen 0.0.0.0:8472 --transport quic --once \
   --server-cert cert.pem --server-key key.pem
 atp send ./dataset receiver.example.com:8472 --transport quic \
+  --ca ca.pem --server-name receiver.example.com
+
+# SSH starts the QUIC receiver with its remote certificate and key.
+atp send ./dataset user@receiver.example.com:/backups/dataset --transport quic \
+  --server-cert /etc/atp/chain.pem --server-key /etc/atp/server.key \
   --ca ca.pem --server-name receiver.example.com
 
 # Authenticated fountain tier (rq — the fallback; one shared key, no certs)

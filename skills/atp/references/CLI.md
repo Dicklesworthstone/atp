@@ -14,7 +14,8 @@ then streams directly; needs `atp` on the remote PATH).
 | `--transport auto\|tcp\|rq\|quic` | default `tcp`. `auto` ladder = quic→rq→tcp, but only with `--no-delta`; with delta enabled auto stays on tcp |
 | `--rq-auth-key-hex HEX` / env `ATP_RQ_AUTH_KEY_HEX` | 32-byte hex key for per-symbol HMAC (rq tier). Ignored on quic (TLS AEAD covers it; ≥0.3.7 prints a notice) |
 | `--rq-allow-unauthenticated-lab` | lab tier: explicitly disable symbol auth; required on BOTH ends |
-| `--ca PATH` | PEM chain that must sign the receiver's cert (quic). Omit when the receiver's cert chains to a system trust root |
+| `--ca PATH` | Local PEM trust anchor for the receiver's QUIC certificate. Pass it explicitly with v0.3.7. |
+| `--server-cert REMOTE_PATH --server-key REMOTE_PATH` | Required on `atp send --transport quic` with an SSH target. The spawned receiver reads its certificate chain and private key from these paths on the remote host. |
 | `--server-name NAME` | must match a SAN in the receiver's cert; defaults to the target host |
 | `--bwlimit BYTES_PER_SEC` | hard pacing cap (quic/auto). Side effect worth knowing: any bwlimit routes QUIC transfers onto the datagram-spray tier instead of the reliable source stream |
 | `--max-bytes N` | transfer ceiling, default 4 GiB, fail-closed, must be raised on both ends |

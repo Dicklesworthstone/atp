@@ -13,21 +13,25 @@ Last verified: <date> — <size/what>, <transport>, committed, sha_ok,
 
     atp send SRC <user>@<host>:DEST \
       --data-host <ip> --transport quic \
+      --server-cert /absolute/remote/path/to/chain.pem \
+      --server-key /absolute/remote/path/to/server.key \
       --ca ~/.config/atp/<host>-ca.pem --server-name <san-name>
 
 Why each non-default flag:
 - --data-host <ip>: "<host>" is an ssh-config alias only; atp uses the
   target host for BOTH ssh and the direct data connection, so the data
   plane needs the resolvable IP.
-- --ca / --server-name: receiver's cert lives at <remote path>, CA trust
-  anchor copied locally to ~/.config/atp/<host>-ca.pem; SAN = <names>;
-  expires <date>.
+- --server-cert / --server-key: the SSH-started receiver reads these paths
+  on the remote host. Its SSH user needs read access to the chain and key.
+- --ca / --server-name: the sender reads this local CA certificate and
+  verifies the remote leaf for <san-name>. Leaf expires <date>.
 
 ## Fallback (rq, if QUIC/UDP 443-style blocking appears)
 
-    KEY=$(atp rq-keygen)   # share via <secrets channel>
-    atp send SRC <user>@<host>:DEST --data-host <ip> --transport rq \
-      --rq-auth-key-hex "$KEY"
+    atp send SRC <user>@<host>:DEST --data-host <ip> --transport rq
+
+SSH bootstrap provisions a per-transfer symbol key. Use this fallback only
+on a link suitable for unencrypted payloads.
 
 ## Quirks
 
