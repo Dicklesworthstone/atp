@@ -556,19 +556,18 @@ check_write_permissions() {
   fi
 }
 
-check_existing_install() {
-  INSTALLED_VERSION=""
-  # Only execute the installed binary when it can be reused. Explicit
-  # replacements must also repair binaries whose version probe hangs.
+can_reuse_install() {
+  # Called under the install lock. Explicit acquisition must never execute the
+  # existing binary, which may be broken or a different same-version build.
   if [ "$FORCE_INSTALL" -eq 1 ] || [ "$FROM_SOURCE" -eq 1 ] ||
-     [ -n "$OFFLINE_TARBALL" ] || [ -n "$ARTIFACT_URL" ] || [ -n "$CHECKSUM" ]; then
-    return 0
+     [ -n "$OFFLINE_TARBALL" ] || [ -n "$ARTIFACT_URL" ] || [ -n "$CHECKSUM" ] ||
+     [ -z "$VERSION" ] || [ ! -x "$DEST/$BIN_NAME" ]; then
+    return 1
   fi
-  if [ -x "$DEST/$BIN_NAME" ]; then
-    INSTALLED_VERSION=$("$DEST/$BIN_NAME" --version 2>/dev/null | head -1 || echo "")
-    if [ -n "$INSTALLED_VERSION" ]; then
-      info "Existing atp detected: $INSTALLED_VERSION"
-    fi
+  validate_binary "$DEST/$BIN_NAME" >/dev/null || return 1
+  if ! run_requested_self_test "$DEST/$BIN_NAME"; then
+    warn "Installed atp $VERSION failed its self-test; reinstalling"
+    return 1
   fi
   return 0
 }
@@ -585,14 +584,6 @@ check_network() {
     warn "Network preflight failed for $URL"
     warn "Continuing; the download may still fail"
   fi
-}
-
-preflight_checks() {
-  info "Running preflight checks"
-  check_disk_space
-  check_write_permissions
-  check_existing_install
-  check_network
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -947,7 +938,6 @@ run_requested_self_test() {
   fi
 
   SELF_TEST="FAILED"
-  err "Self-test failed: rq-keygen must return a 64-digit hexadecimal key; the existing installation was not replaced"
   return 1
 }
 
@@ -969,7 +959,10 @@ atomic_install() {
     return 1
   fi
   validate_binary "$STAGED_INSTALL" || return 1
-  run_requested_self_test "$STAGED_INSTALL" || return 1
+  if ! run_requested_self_test "$STAGED_INSTALL"; then
+    err "Self-test failed: rq-keygen must return a 64-digit hexadecimal key; the existing installation was not replaced"
+    return 1
+  fi
   if [ -d "$final_binary" ]; then
     err "Install target became a directory before replacement: $final_binary"
     return 1
@@ -1204,37 +1197,19 @@ fi
 
 detect_platform
 resolve_version
-set_artifact_url
-preflight_checks
+check_write_permissions
 acquire_lock
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/atp-install.XXXXXX")
 
-# Same-version online installs skip acquisition, but still honor --verify and
-# --easy-mode below. An explicit archive URL, offline archive or checksum must
-# be acquired, verified and installed even at the same version: the version
-# string does not identify its bytes or optional compiled codecs.
-SKIP_INSTALL=0
-if [ "$FORCE_INSTALL" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ] && [ "$BUILD_FEATURES" = atp-cli ] &&
-   [ -z "$OFFLINE_TARBALL" ] && [ -z "$ARTIFACT_URL" ] && [ -z "$CHECKSUM" ] &&
-   [ -n "$VERSION" ] && [ -n "$INSTALLED_VERSION" ]; then
-  installed_ver=""
-  case "$INSTALLED_VERSION" in
-    "atp "*) installed_ver="${INSTALLED_VERSION#atp }"; installed_ver="${installed_ver%% *}" ;;
-  esac
-  target_ver="${VERSION#v}"
-  if [ "$installed_ver" = "$target_ver" ]; then
-    ok "atp $VERSION is already installed at $DEST/$BIN_NAME"
-    info "Use --force to reinstall"
-    SKIP_INSTALL=1
-  fi
-fi
-
 BIN=""
-if [ "$SKIP_INSTALL" -eq 1 ]; then
-  validate_binary "$DEST/$BIN_NAME" || exit 1
-  run_requested_self_test "$DEST/$BIN_NAME" || exit 1
+if can_reuse_install; then
+  ok "atp $VERSION is already installed at $DEST/$BIN_NAME"
+  info "Use --force to reinstall"
 else
+  check_disk_space
+  set_artifact_url
+  check_network
   if [ -n "$OFFLINE_TARBALL" ]; then
     if [ ! -f "$OFFLINE_TARBALL" ]; then
       err "Offline tarball not found: $OFFLINE_TARBALL"

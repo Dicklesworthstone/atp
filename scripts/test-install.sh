@@ -878,6 +878,7 @@ run_installer same-version-path --version v1.2.3 --dest "$dest" --verify --easy-
 expect_rc 0 "same-version integration"
 assert_contains "Self-test passed" "$LAST_OUTPUT"
 assert_contains "already installed" "$LAST_OUTPUT"
+assert_no_network
 [ "$(sha256_file "$dest/atp")" = "$same_version_before" ] || fail "same-version online shortcut replaced the binary"
 printf -v quoted_dest '%q' "$dest"
 path_line="export PATH=${quoted_dest}:\$PATH"
@@ -898,7 +899,30 @@ expect_rc 0 "same-version integration repeat"
 assert_contains "already installed" "$LAST_OUTPUT"
 [ "$(grep -Fxc -- "$path_line" "$profile_home/.bashrc")" -eq 1 ] || fail "PATH line is not idempotent"
 [ "$(grep -Fxc -- "$path_line" "$profile_home/.zshrc")" -eq 1 ] || fail "zsh PATH line is not idempotent"
-pass "same-version online reuse still verifies and adds one exact shell-quoted PATH line"
+pass "healthy pinned release reuse verifies and configures PATH without network access"
+
+repair_dest="$TEST_TMP/dest-online-verify-repair"
+repair_metadata="$TEST_TMP/online-verify-repair-metadata"
+mkdir -p "$repair_dest" "$repair_metadata"
+make_binary "$repair_dest/atp" "1.2.3" 42
+printf '# distinct installed bytes\n' >> "$repair_dest/atp"
+repair_before=$(sha256_file "$repair_dest/atp")
+for candidate in fail-self-test valid; do
+  RUN_FALLBACK_ARCHIVE="$FIXTURES/$candidate.tar.gz"
+  printf '%s  %s\n' "$(sha256_file "$RUN_FALLBACK_ARCHIVE")" "$online_asset" > "$repair_metadata/SHA256SUMS"
+  RUN_CHECKSUM_FIXTURE_DIR="$repair_metadata"
+  RUN_PATH="$ONLINE_BIN:$ORIGINAL_PATH"
+  run_installer "online-repair-$candidate" --version v1.2.3 --dest "$repair_dest" --verify --no-skill
+  assert_contains "failed its self-test; reinstalling" "$LAST_OUTPUT"
+  if [ "$candidate" = valid ]; then
+    expect_rc 0 "repair unhealthy same-version installation"
+    cmp "$FIXTURES/valid/atp" "$repair_dest/atp" || fail "repair did not publish the healthy candidate"
+  else
+    expect_rc 1 "reject unhealthy replacement"
+    [ "$(sha256_file "$repair_dest/atp")" = "$repair_before" ] || fail "failed repair changed existing bytes"
+  fi
+done
+pass "online verification repairs a broken matching release only after its replacement passes"
 
 relative_origin="$TEST_TMP/relative-origin"
 profile_home="$TEST_TMP/relative-profile-home"
