@@ -205,6 +205,82 @@ for flag in ("sha_ok", "merkle_ok"):
 single(2, dict(pull, sender=dict(sender, delta_mode="already_in_sync")))
 # A dry run is planning evidence, never a completed transfer.
 single(2, dict(event="atp_pull_plan", path="ssh", transport="tcp", plan={"total_bytes": 17}))
+
+# Schema v1 of atpd_live::{report_json,completion_event} and pull::finish.
+# In both directions the actual data sender receives Proof; the actual data
+# receiver durably publishes and writes Proof without a peer acknowledgement.
+receipt = dict(bytes=17, epochs=2, stream_nonce="12"*32, chain="34"*32, sha256="56"*32)
+transfer = dict(status="complete", receipt=receipt, flushed_prefix_bytes=17, sink_written_bytes=0)
+sent = dict(schema_version=1, event="send_result", final_proof_direction="received",
+            transfer=transfer)
+received = dict(schema_version=1, event="completion", final_proof_direction="written_not_peer_acknowledged",
+                transfer=dict(transfer, sink_written_bytes=17),
+                publication=dict(state="durable", error=False, filename="received"))
+finished = dict(succeeded=True, worker_retired=True, worker_join_ok=True,
+                runtime_drained=True, profile="atp-live-pull/1")
+source = dict(sent, event="source_result", publication=None, **finished)
+pull = dict(received, event="pull_result", **finished)
+for sender, receiver in ((sent, received), (source, pull)):
+    single(0, sender)
+    single(0, receiver)
+    paired(0, "live", sender, receiver)
+    for field in ("stream_nonce", "chain", "sha256"):
+        changed = dict(receipt, **{field: "ff"*32})
+        paired(1, "live", sender, dict(receiver, transfer=dict(receiver["transfer"], receipt=changed)))
+        single(2, dict(sender, transfer=dict(transfer, receipt=dict(receipt, **{field: "invalid"}))))
+    for state in ("published", "committing", "staged"):
+        single(1, dict(receiver, publication=dict(state=state, error=False)))
+    single(2, dict(receiver, publication=None))
+    single(1, dict(receiver, publication=dict(state="durable", error=True)))
+    single(2, dict(sender, final_proof_direction="written_not_peer_acknowledged"))
+    single(1, dict(receiver, transfer=dict(receiver["transfer"], status="committed_without_proof")))
+    single(1, dict(sender, transfer=dict(transfer, status="commit_unconfirmed")))
+    single(1, dict(receiver, transfer=dict(status="join_failed")))
+    single(2, dict(sender, transfer=dict(transfer, status="unknown")))
+    single(1, dict(receiver, transfer=dict(transfer)))
+    single(1, dict(sender, transfer=dict(transfer, flushed_prefix_bytes=16)))
+    single(2, dict(sender, transfer=dict(transfer, receipt=dict(receipt, bytes=True))))
+    single(2, dict(sender, schema_version=True))
+    single(2, dict(sender, schema_version=2))
+    single(1, dict(sender, committed=False))
+    single(2, dict(sender, transfer=dict(transfer, receipt=None)))
+    empty = dict(transfer, receipt=dict(receipt, bytes=0, epochs=0), flushed_prefix_bytes=0)
+    paired(0, "live", dict(sender, transfer=empty), dict(receiver, transfer=empty))
+for endpoint in (source, pull):
+    for field in ("succeeded", "worker_retired", "worker_join_ok", "runtime_drained"):
+        single(1, dict(endpoint, **{field: False}))
+        single(2, dict(endpoint, **{field: 1}))
+    single(2, dict(endpoint, profile="atp-live/1"))
+paired(2, "live", source, received)
+paired(2, "live", received, sent)
+paired(2, "tcp", sent, received)
+single(1, dict(sent, transfer=dict(transfer, receipt=dict(receipt, epochs=0))))
+paired(1, "live", sent, dict(received, transfer=dict(received["transfer"], receipt=dict(receipt, epochs=1))))
+
+# Continuous service and one-shot pull output contain lifecycle records.
+# Readiness or shutdown alone must never count as completed delivery.
+push_ready = dict(event="ready", schema_version=1, profile="atp-live/1", application_commit=True)
+pull_ready = dict(event="ready", schema_version=1, profile="atp-live-pull/1",
+                  one_attempt=True, remote_path_selection=False)
+stopped = dict(event="stopped", schema_version=1, drained=True)
+for events, expected in (
+    ([push_ready, received, received, stopped], 0),
+    ([pull_ready, source, stopped], 0),
+    ([pull, stopped], 0),
+    ([pull_ready, stopped], 2),
+    ([push_ready, dict(received, transfer=dict(status="tls_failed")), received, stopped], 1),
+    ([dict(pull_ready, remote_path_selection=True), source, stopped], 1),
+    ([sent, dict(stopped, drained=False)], 1),
+    ([dict(push_ready, merkle_ok=False), sent], 1),
+    ([sent, dict(stopped, sha_ok=False)], 1),
+    ([sent, dict(stopped, committed=True)], 2),
+    ([sent, dict(stopped, drained=1)], 2),
+    ([dict(push_ready, profile="different"), sent], 2),
+    ([dict(event="status_result", schema_version=1, succeeded=True), stopped], 2),
+):
+    result = subprocess.run([checker, "--stream"], input="".join(json.dumps(e)+"\n" for e in events),
+                            capture_output=True, text=True)
+    assert result.returncode == expected, (events, result.stdout, result.stderr)
 PY
 
 # Persistent receivers produce compact JSON records independently. Exercise

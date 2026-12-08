@@ -1156,6 +1156,30 @@ connection attempt; it does not automatically resume, retry, browse remote
 paths, or mirror directories. Ordinary SSH file/directory pull remains available
 as `atp pull`.
 
+#### Verify live transfer reports
+
+Use `--stream` on the saved JSON lines from `live serve`, `live serve-source`,
+or `live pull`. Readiness and clean shutdown are lifecycle events. A passing
+stream requires at least one completed transfer. For `live send`, the
+single `send_result` can go directly into the checker. Retain the command
+exit status as well, since the sender emits its result before runtime shutdown.
+
+To verify both ends of one transfer, select the corresponding terminal records
+from each log. For example, after an authenticated download:
+
+```bash
+jq -c 'select(.event == "source_result")' source.ndjson > source-result.json
+jq -c 'select(.event == "pull_result")' download.ndjson > pull-result.json
+skills/atp/scripts/check-report.sh --pair live source-result.json pull-result.json
+```
+
+The same command accepts a `send_result` and its matching `completion` for a
+push. It checks that the receiving side reported durable publication and wrote
+final Proof, that the sending side received Proof, and that their receipts
+agree on the stream nonce, integrity chain, SHA-256, epoch count and byte
+count. A local commit with interrupted Proof delivery returns a failed
+verdict. A successful status query or recovery observation alone supplies no
+transfer verdict.
 
 #### Inspect an authenticated resumable session
 

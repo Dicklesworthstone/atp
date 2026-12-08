@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exit 0 = committed, 1 = failed or mismatched, 2 = unreadable/unknown report.
 usage() {
-  echo 'usage: check-report.sh [report.json | -] | --stream [reports.ndjson | -] | --pair tcp|rq|quic SENDER.json RECEIVER.json' >&2
+  echo 'usage: check-report.sh [report.json | -] | --stream [reports.ndjson | -] | --pair tcp|rq|quic|live SENDER.json RECEIVER.json' >&2
   exit 2
 }
 
@@ -10,7 +10,7 @@ tier=''
 if [[ ${1:-} == --pair ]]; then
   (( $# == 4 )) || usage
   mode=pair
-  case $2 in tcp|rq|quic) tier=$2 ;; *) usage ;; esac
+  case $2 in tcp|rq|quic|live) tier=$2 ;; *) usage ;; esac
   exec 3<"$3" 4<"$4" || exit 2
 else
   if [[ ${1:-} == --stream ]]; then mode=stream; shift; fi
@@ -24,6 +24,7 @@ fi
 
 exec python3 - "$mode" "$tier" <<'PY'
 import json
+import re
 import sys
 
 
@@ -106,9 +107,86 @@ def compare_totals(sender, receiver, label):
             verdict(1, f"{label}: {sent}/{received} totals differ")
 
 
+LIVE_RESULTS = ("send_result", "completion", "source_result", "pull_result")
+LIVE_RECEIPT_FIELDS = ("bytes", "epochs", "stream_nonce", "chain", "sha256")
+
+
+def live_schema(report, label):
+    if type(report.get("schema_version")) is not int or report["schema_version"] != 1:
+        verdict(2, f"{label}: unknown live report schema")
+    # Live events carry role-specific Proof evidence. Mixed-in legacy flags
+    # cannot override it or conceal an explicit failure on lifecycle records.
+    for field in ("committed", "sha_ok", "merkle_ok"):
+        if field in report:
+            verdict(1 if report[field] is False else 2,
+                    f"{label}: unexpected {field} on live event")
+
+
+def live_flag(report, field, expected, label):
+    if type(report.get(field)) is not bool:
+        verdict(2, f"{label}: missing or invalid {field}")
+    if report[field] != expected:
+        verdict(1, f"{label}: {field}={str(report[field]).lower()}")
+
+
+def check_live_result(report, label):
+    live_schema(report, label)
+    event = report["event"]
+    receiving = event in ("completion", "pull_result")
+    if event in ("pull_result", "source_result"):
+        if report.get("profile") != "atp-live-pull/1":
+            verdict(2, f"{label}: unknown live pull profile")
+        for field in ("succeeded", "worker_retired", "worker_join_ok", "runtime_drained"):
+            live_flag(report, field, True, label)
+
+    transfer = report.get("transfer")
+    if not isinstance(transfer, dict):
+        verdict(2, f"{label}: missing live transfer report")
+    status = transfer.get("status")
+    if status in ("committed_without_proof", "commit_unconfirmed", "commit_failed",
+                  "cancelled", "timeout", "tls_failed", "size_refused", "retention_refused",
+                  "transfer_failed", "join_failed"):
+        verdict(1, f"{label}: live transfer {status}")
+    if status != "complete":
+        verdict(2, f"{label}: unknown live transfer status")
+    direction = "written_not_peer_acknowledged" if receiving else "received"
+    if report.get("final_proof_direction") != direction:
+        verdict(2, f"{label}: missing or invalid final Proof direction")
+
+    receipt = transfer.get("receipt")
+    if not isinstance(receipt, dict):
+        verdict(2, f"{label}: missing live receipt")
+    for field in LIVE_RECEIPT_FIELDS[2:]:
+        if not isinstance(receipt.get(field), str) or not re.fullmatch("[0-9a-f]{64}", receipt[field]):
+            verdict(2, f"{label}: invalid live receipt {field}")
+    for obj, field in ((receipt, "bytes"), (receipt, "epochs"),
+                       (transfer, "flushed_prefix_bytes"), (transfer, "sink_written_bytes")):
+        if type(obj.get(field)) is not int or not 0 <= obj[field] < 2**64:
+            verdict(2, f"{label}: missing or invalid live {field}")
+    size = receipt["bytes"]
+    epochs = receipt["epochs"]
+    if bool(epochs) != bool(size) or epochs > size:
+        verdict(1, f"{label}: live byte and epoch totals disagree")
+    if transfer["flushed_prefix_bytes"] != size or transfer["sink_written_bytes"] != (size if receiving else 0):
+        verdict(1, f"{label}: live progress and receipt totals disagree")
+    if receiving:
+        publication = report.get("publication")
+        if not isinstance(publication, dict):
+            verdict(2, f"{label}: missing live publication")
+        live_flag(publication, "error", False, f"{label} publication")
+        if publication.get("state") in ("published", "committing", "staged"):
+            verdict(1, f"{label}: live publication is not durable")
+        if publication.get("state") != "durable":
+            verdict(2, f"{label}: missing or invalid live publication state")
+        return f"published {size} verified bytes durably; final Proof written"
+    return f"received final Proof for {size} verified bytes"
+
+
 def check_report(report, label, live_sender=False):
     check_evidence(report, label)
     event = report.get("event")
+    if event in LIVE_RESULTS:
+        return check_live_result(report, label)
     if event == "atp_pull":
         # A local commit may survive a lost receipt or a failed SSH sender.
         # Require the aggregate and both endpoints to confirm the same pull
@@ -176,6 +254,18 @@ def check_report(report, label, live_sender=False):
 
 
 def check_pair(sender, receiver, tier, label=""):
+    if tier == "live":
+        roles = sender.get("event"), receiver.get("event")
+        if roles not in (("send_result", "completion"), ("source_result", "pull_result")):
+            verdict(2, "expected live sender/receiver results for the same workflow")
+        check_report(sender, "sender")
+        check_report(receiver, "receiver")
+        sent = sender["transfer"]["receipt"]
+        received = receiver["transfer"]["receipt"]
+        for field in LIVE_RECEIPT_FIELDS:
+            if sent[field] != received[field]:
+                verdict(1, f"sender and receiver live receipts disagree on {field}")
+        return f"receiver durably published {sent['bytes']} bytes and sender received matching final Proof"
     transfer_ids = []
     for report, role, event in ((sender, "sender", "atp_send"),
                                 (receiver, "receiver", "atp_receive")):
@@ -245,7 +335,24 @@ def check_stream(fd):
                     continue
                 try:
                     report = parse_report(data, label)
-                    if report.get("event") == "atp_serve_stopped":
+                    event = report.get("event")
+                    if event in ("ready", "stopped"):
+                        check_evidence(report, label)
+                        live_schema(report, label)
+                        if event == "stopped":
+                            live_flag(report, "drained", True, label)
+                            detail = "live runtime drained"
+                        else:
+                            profile = report.get("profile")
+                            if profile == "atp-live/1":
+                                live_flag(report, "application_commit", True, label)
+                            elif profile == "atp-live-pull/1":
+                                live_flag(report, "one_attempt", True, label)
+                                live_flag(report, "remote_path_selection", False, label)
+                            else:
+                                verdict(2, f"{label}: unknown live ready profile")
+                            detail = f"{profile} listener ready"
+                    elif event == "atp_serve_stopped":
                         detail = check_stopped(report, label)
                     else:
                         detail = check_report(report, label)
