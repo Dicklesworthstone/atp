@@ -533,6 +533,25 @@ EXE
   test ! -s "$work/source.curl"
   grep -qx "# source=$explicit_revision features=atp-cli,zstd" "$HOME/.local/bin/atp"
 
+  source_case "$default_revision" atp-cli,atp-local ''
+  if rows=$(bash "$source_fleet" --with-local-sync source-mac win-source source-linux); then
+    echo 'fleet accepted a local-sync build on an unsupported platform' >&2; exit 1
+  fi
+  expected=$(printf '%s\tFAILED\t--with-local-sync requires Linux/glibc\n' source-mac win-source
+    source_rows source-linux)
+  test "$rows" = "$expected"
+  test "$(cat "$work/source.builds")" = "$(source_builds source-linux)"
+  test ! -s "$work/source.curl"
+
+  source_case "$explicit_revision" atp-cli,zstd,atp-local ''
+  for first in --with-zstd --with-local-sync; do
+    if [[ $first == --with-zstd ]]; then second=--with-local-sync; else second=--with-zstd; fi
+    : > "$work/source.builds"
+    rows=$(bash "$source_fleet" "$first" --source-rev "$explicit_revision" "$second" source-linux)
+    test "$rows" = "$(source_rows source-linux)"
+    test "$(cat "$work/source.builds")" = "$(source_builds source-linux)"
+  done
+
   source_case "$tagged_revision" atp-cli v0.7.0
   rows=$(bash "$source_fleet" --version 0.7.0 --from-source source-linux win-source)
   test "$rows" = "$(source_rows source-linux win-source)"
@@ -580,6 +599,7 @@ cases = [
     ["--from-source", "--version", "main", "source-linux"],
     ["--from-source", "--offline", bundle, "source-linux"],
     ["--with-zstd", "--offline", bundle, "source-linux"],
+    ["--with-local-sync", "--offline", bundle, "source-linux"],
     ["--from-source", "-oProxyCommand=bad"],
 ]
 for args in cases:

@@ -4,7 +4,7 @@ set -uo pipefail
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 usage() {
-  echo 'usage: fleet-install.sh --list | [--jobs N] [--timeout SECONDS] [--version vX.Y.Z] [--offline DIR | --from-source | --with-zstd] [--source-rev SHA] (--all | HOST...)' >&2
+  echo 'usage: fleet-install.sh --list | [--jobs N] [--timeout SECONDS] [--version vX.Y.Z] [--offline DIR | --from-source] [--with-zstd] [--with-local-sync] [--source-rev SHA] (--all | HOST...)' >&2
   echo '  --jobs 1..64 (default 1); --timeout 1..86400 (default 300, or 3600 for source builds)' >&2
   echo '  Rollouts require Python 3.6+ on a Unix/macOS controller; remote Windows hosts are supported.' >&2
   exit 2
@@ -33,7 +33,8 @@ bundle=""
 jobs=1
 host_timeout=""
 source_mode=0
-source_features=atp-cli
+with_zstd=0
+with_local_sync=0
 source_revision=""
 source_stage=""
 while [ "$#" -gt 0 ]; do
@@ -56,7 +57,8 @@ while [ "$#" -gt 0 ]; do
       bundle=$(cd -- "$2" && pwd -P) || exit 2
       shift 2 ;;
     --from-source) source_mode=1; shift ;;
-    --with-zstd) source_mode=1; source_features=atp-cli,zstd; shift ;;
+    --with-zstd) source_mode=1; with_zstd=1; shift ;;
+    --with-local-sync) source_mode=1; with_local_sync=1; shift ;;
     --source-rev)
       [[ "${2:-}" =~ ^[0-9a-f]{40}$ ]] || usage
       source_mode=1
@@ -65,6 +67,9 @@ while [ "$#" -gt 0 ]; do
     *) break ;;
   esac
 done
+source_features=atp-cli
+if [ "$with_zstd" -eq 1 ]; then source_features+=,zstd; fi
+if [ "$with_local_sync" -eq 1 ]; then source_features+=,atp-local; fi
 case "${1:-}" in
   --all)
     [ "$#" -eq 1 ] || usage
@@ -175,7 +180,8 @@ cat > "$installer"
 [ -s "$installer" ] || { echo "empty source installer" >&2; exit 1; }
 unset VERSION CHECKSUM ARTIFACT_URL OWNER REPO UPSTREAM_OWNER UPSTREAM_REPO
 args=(--source-rev "$revision" --dest "$HOME/.local/bin" --quiet --no-gum --no-skill --verify)
-if [ "$features" = atp-cli,zstd ]; then args+=(--with-zstd); fi
+case ",$features," in *,zstd,*) args+=(--with-zstd) ;; esac
+case ",$features," in *,atp-local,*) args+=(--with-local-sync) ;; esac
 if [ "$tag" != none ]; then args+=(--version "$tag"); fi
 bash "$installer" "${args[@]}"
 actual=$("$HOME/.local/bin/atp" --version)
@@ -419,6 +425,10 @@ run_host() {
 
   status=0
   if [ "$source_mode" -eq 1 ]; then
+    if [[ $source_features == *,atp-local && ( $platform == windows || $os != Linux ) ]]; then
+      printf '%s\tFAILED\t--with-local-sync requires Linux/glibc\n' "$h"
+      return 1
+    fi
     if [[ $platform == windows ]]; then
       install_source_windows "$h" > "$remote_log" 2>&1 || status=$?
     else

@@ -503,6 +503,9 @@ skills/atp/scripts/fleet-install.sh --jobs 3 --timeout 5400 --from-source linux-
 # Build the same revision with negotiated Zstandard compression on every peer
 skills/atp/scripts/fleet-install.sh --with-zstd linux-box windows-box
 
+# Build reviewed local directory commands on selected Linux/glibc hosts
+skills/atp/scripts/fleet-install.sh --with-local-sync linux-box backup-box
+
 # Reproduce an explicitly selected upstream revision
 skills/atp/scripts/fleet-install.sh --source-rev "$(cat UPSTREAM_REV)" linux-box windows-box
 ```
@@ -515,6 +518,10 @@ use this checkout's pin, or ATP's `main` pin when run from an installed skill.
 Add `--version vX.Y.Z` to select that release's source pin and validate the
 resulting executable version. An explicit `--source-rev` overrides pin lookup
 while retaining any requested version check.
+
+Combine `--with-zstd` and `--with-local-sync` to enable both features on
+Linux/glibc. A mixed rollout reports unsupported hosts individually and
+continues installing on eligible hosts.
 
 Each successful source row reports the installed version, source revision, and
 requested feature set. Source requests rebuild even if the existing version

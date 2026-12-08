@@ -109,7 +109,9 @@ can outlive its SSH session.
 
 For matching source builds, use `scripts/fleet-install.sh --from-source <picks…>`;
 use `--with-zstd` to build the negotiated compression codec on every selected
-peer. The controller stages the installers and resolves one source pin before
+peer. Add `--with-local-sync` to deploy the local directory commands to selected
+Linux/glibc hosts. It can be combined with `--with-zstd`. The controller
+stages the installers and resolves one source pin before
 the rollout. `--source-rev SHA` selects an exact upstream commit; `--version`
 selects a release pin and checks the executable version. Source rollouts require
 native build tools and outbound access on each host, rebuild matching versions,
