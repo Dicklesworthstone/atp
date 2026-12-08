@@ -1118,7 +1118,7 @@ cat > "$SOURCE_BIN/rustc" <<'EOF'
 #!/bin/sh
 printf 'rustc %s\n' "$*" >> "${SOURCE_LOG:?}"
 printf 'rustc-toolchain %s\n' "${RUSTUP_TOOLCHAIN-unset}" >> "${SOURCE_LOG:?}"
-printf '%s\n' 'rustc 1.99.0 (fake)' 'host: x86_64-unknown-linux-gnu'
+printf '%s\n' 'rustc 1.99.0 (fake)' "host: ${SOURCE_TEST_HOST:-x86_64-unknown-linux-gnu}"
 EOF
 cat > "$SOURCE_BIN/cargo" <<'EOF'
 #!/bin/sh
@@ -1394,6 +1394,50 @@ expect_rc 2 "zstd with custom archive"
 assert_contains "--with-zstd requires a source build" "$LAST_OUTPUT"
 assert_no_network
 pass "zstd requests reject conflicting offline and custom archives"
+
+# A same-version prebuilt binary does not advertise its Cargo features.
+for profile in local local-first zstd-first; do
+  case "$profile" in
+    local) options=(--with-local-sync); features=atp-cli,atp-local ;;
+    local-first) options=(--with-local-sync --with-zstd); features=atp-cli,zstd,atp-local ;;
+    zstd-first) options=(--with-zstd --with-local-sync); features=atp-cli,zstd,atp-local ;;
+  esac
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  RUN_SOURCE_PIN="$SOURCE_RELEASE_PIN"
+  run_installer "source-features-$profile" "${options[@]}" --version v1.2.3 --dest "$dest" --verify --no-skill
+  expect_rc 0 "source profile $profile"
+  assert_contains "fetch -q --depth 1 origin $SOURCE_RELEASE_PIN" "$LAST_SOURCE_LOG"
+  assert_contains "--features $features --target-dir" "$LAST_SOURCE_LOG"
+  assert_contains "Self-test passed" "$LAST_OUTPUT"
+done
+pass "local sync requests build the pinned CLI, with optional compression in either flag order"
+
+for conflict in offline artifact checksum; do
+  case "$conflict" in
+    offline) options=(--offline "$FIXTURES/valid.tar.gz") ;;
+    artifact) RUN_ARTIFACT_URL="https://invalid.test/atp.tar.gz"; options=() ;;
+    checksum) options=(--checksum "$VALID_SUM") ;;
+  esac
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  run_installer "local-conflict-$conflict" --with-local-sync \
+    ${options[@]+"${options[@]}"} --dest "$dest" --no-skill
+  expect_rc 2 "local sync conflicts with $conflict"
+  assert_no_network
+  [ ! -s "$LAST_SOURCE_LOG" ] || fail "conflicting $conflict reached source build tools"
+done
+pass "local sync rejects archive inputs before acquisition"
+
+before=$(sha256_file "$dest/atp")
+for host in x86_64-unknown-linux-musl aarch64-apple-darwin; do
+  RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
+  SOURCE_TEST_HOST="$host" run_installer "local-$host" --with-local-sync \
+    --source-rev "$SOURCE_RELEASE_PIN" --dest "$dest" --no-skill
+  expect_rc 1 "local sync on $host"
+  assert_contains "Linux/glibc" "$LAST_OUTPUT"
+  if grep -q '^cargo ' "$LAST_SOURCE_LOG"; then fail "attempted unsupported $host build"; fi
+  [ "$(sha256_file "$dest/atp")" = "$before" ] || fail "unsupported host replaced atp"
+done
+pass "local sync preserves an existing install on unsupported Rust hosts"
 
 RUN_PATH="$SOURCE_BIN:$ORIGINAL_PATH"
 RUN_SOURCE_CONFIG="$TEST_TMP/source-cargo-config.toml"

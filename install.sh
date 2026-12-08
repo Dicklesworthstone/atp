@@ -18,6 +18,7 @@
 #                      downloading a prebuilt binary (slow: full Rust build)
 #   --source-rev SHA   Build one exact upstream commit (implies --from-source)
 #   --with-zstd        Build from source with negotiated zstd transfer compression
+#   --with-local-sync  Build local directory sync, mirror and recovery (Linux/glibc)
 #   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
 #   --checksum SHA256  Expected archive SHA-256 (required for offline/custom
 #                      artifacts unless --no-verify is used)
@@ -48,6 +49,8 @@ FROM_SOURCE=0
 FROM_SOURCE_EXPLICIT=0
 SOURCE_REVISION=""
 BUILD_FEATURES=atp-cli
+WITH_LOCAL_SYNC=0
+SOURCE_FEATURE_OPTION=""
 SYSTEM=0
 NO_GUM=0
 NO_CHECKSUM=0
@@ -167,6 +170,8 @@ Options:
   --source-rev SHA   Build an exact lowercase 40-hex upstream commit
                      (implies --from-source; --version checks the built version)
   --with-zstd        Build from source with negotiated zstd transfer compression
+  --with-local-sync  Build from source with local-sync, local-mirror and
+                     local-recover on Linux/glibc. May be combined with --with-zstd.
   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
   --checksum SHA256  Expected archive SHA-256 (offline/custom artifacts)
   --quiet            Suppress non-error output
@@ -323,7 +328,8 @@ while [ $# -gt 0 ]; do
     --source-rev)
       require_option_value "$1" $# "${2:-}"
       SOURCE_REVISION="$2"; FROM_SOURCE=1; FROM_SOURCE_EXPLICIT=1; shift 2 ;;
-    --with-zstd) BUILD_FEATURES=atp-cli,zstd; shift ;;
+    --with-zstd) BUILD_FEATURES=atp-cli,zstd; SOURCE_FEATURE_OPTION=$1; shift ;;
+    --with-local-sync) WITH_LOCAL_SYNC=1; SOURCE_FEATURE_OPTION=$1; shift ;;
     --offline) require_option_value "$1" $# "${2:-}"; OFFLINE_TARBALL="$2"; shift 2 ;;
     --checksum) require_option_value "$1" $# "${2:-}"; CHECKSUM="$2"; shift 2 ;;
     --quiet) QUIET=1; shift ;;
@@ -354,9 +360,16 @@ if [ -n "$SOURCE_REVISION" ]; then
   fi
 fi
 
-if [ "$BUILD_FEATURES" = atp-cli,zstd ]; then
+if [ "$WITH_LOCAL_SYNC" -eq 1 ]; then
+  BUILD_FEATURES+=,atp-local
+  if [ -n "$CHECKSUM" ]; then
+    err "--with-local-sync builds from source and cannot use an archive checksum"
+    exit 2
+  fi
+fi
+if [ -n "$SOURCE_FEATURE_OPTION" ]; then
   if [ -n "$OFFLINE_TARBALL" ] || [ -n "$ARTIFACT_URL" ]; then
-    err "--with-zstd requires a source build and cannot be combined with --offline or ARTIFACT_URL"
+    err "$SOURCE_FEATURE_OPTION requires a source build and cannot be combined with --offline or ARTIFACT_URL"
     exit 2
   fi
   FROM_SOURCE=1
@@ -1159,6 +1172,10 @@ build_from_source() {
   host_target=$(cd "$src" && rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
   if [ -z "$host_target" ]; then
     err "Could not determine the active Rust host target"
+    exit 1
+  fi
+  if [ "$WITH_LOCAL_SYNC" -eq 1 ] && [[ "$host_target" != *-linux-gnu* ]]; then
+    err "--with-local-sync requires Linux/glibc, got $host_target"
     exit 1
   fi
   info "Compiling atp (release, --features $BUILD_FEATURES)..."

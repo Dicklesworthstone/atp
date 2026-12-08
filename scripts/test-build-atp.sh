@@ -419,6 +419,41 @@ expect_rc 0 "native zstd build"
 assert_contains "--features atp-cli,zstd --target-dir" "$LAST_LOG_DIR/cargo.log"
 pass "zstd build enables both the CLI and transfer codec"
 
+for profile in local local-first zstd-first; do
+  case "$profile" in
+    local) options=(--with-local-sync); features=atp-cli,atp-local ;;
+    local-first) options=(--with-local-sync --with-zstd); features=atp-cli,zstd,atp-local ;;
+    zstd-first) options=(--with-zstd --with-local-sync); features=atp-cli,zstd,atp-local ;;
+  esac
+  out_dir="$TEST_TMP/out-$profile"
+  run_build "$profile" "${options[@]}" --out "$out_dir"
+  expect_rc 0 "build profile $profile"
+  assert_contains "--features $features --target-dir" "$LAST_LOG_DIR/cargo.log"
+  [ "$("$out_dir/atp" --version)" = "atp 9.9.9" ] || fail "$profile build did not install its binary"
+done
+pass "local sync builds enable the CLI and optional compression in either flag order"
+
+run_build local-gnu-cross --with-local-sync --target aarch64-unknown-linux-gnu --out "$TEST_TMP/out-local-gnu-cross"
+expect_rc 0 "local sync on a supported GNU cross target"
+assert_contains "--features atp-cli,atp-local --target-dir" "$LAST_LOG_DIR/cross.log"
+assert_contains "--target aarch64-unknown-linux-gnu" "$LAST_LOG_DIR/cross.log"
+pass "local sync can be cross-built for a supported Linux/glibc target"
+
+for target in x86_64-unknown-linux-musl aarch64-apple-darwin; do
+  for mode in native explicit; do
+    options=()
+    if [ "$mode" = native ]; then RUN_HOST_TARGET="$target"; else options=(--target "$target"); fi
+    out_dir="$TEST_TMP/out-local-$mode-$target"
+    run_build "local-$mode-$target" --with-local-sync ${options[@]+"${options[@]}"} --out "$out_dir"
+    expect_rc 1 "local sync on $mode $target"
+    assert_contains "Linux/glibc" "$LAST_OUTPUT"
+    assert_empty_or_missing "$LAST_LOG_DIR/cargo.log"
+    assert_empty_or_missing "$LAST_LOG_DIR/cross.log"
+    [ ! -e "$out_dir/atp" ] || fail "unsupported $target binary was installed"
+  done
+done
+pass "local sync refuses non-glibc and non-Linux build targets before compiling"
+
 for defaults in environment config; do
   out_dir="$TEST_TMP/out-$defaults-defaults"
   redirected_dir="$TEST_TMP/redirected $defaults artifacts"

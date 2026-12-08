@@ -12,6 +12,7 @@
 #                                        # otherwise clone the pinned rev to a temp dir
 #   scripts/build-atp.sh --pinned        # always clone the pinned UPSTREAM_REV
 #   scripts/build-atp.sh --with-zstd     # enable negotiated transfer compression
+#   scripts/build-atp.sh --with-local-sync # build local directory sync, mirror and recovery (Linux/glibc)
 #   scripts/build-atp.sh --out DIR       # copy the built binary to DIR (default ./dist)
 #   scripts/build-atp.sh --target TRIPLE # target build (also requires its linker/C toolchain)
 #
@@ -28,12 +29,14 @@ REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 OUT_DIR="$REPO_ROOT/dist"
 PINNED=0
 BUILD_FEATURES=atp-cli
+WITH_LOCAL_SYNC=0
 TARGET=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --pinned) PINNED=1; shift ;;
     --with-zstd) BUILD_FEATURES=atp-cli,zstd; shift ;;
+    --with-local-sync) WITH_LOCAL_SYNC=1; shift ;;
     --out)
       [ "$#" -ge 2 ] || { echo "--out requires a directory" >&2; exit 2; }
       OUT_DIR="$2"
@@ -125,13 +128,20 @@ else
   echo "==> build CARGO_HOME: $CARGO_HOME"
 fi
 
-BUILD_ARGS=(build --release --locked --bin atp --features "$BUILD_FEATURES")
 HOST_TARGET="$(cd "$SRC" && rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
 if [ -z "$HOST_TARGET" ]; then
   echo "could not determine the active Rust host target" >&2
   exit 1
 fi
 BUILT_TARGET="${TARGET:-$HOST_TARGET}"
+if [ "$WITH_LOCAL_SYNC" -eq 1 ]; then
+  if [[ "$BUILT_TARGET" != *-linux-gnu* ]]; then
+    echo "--with-local-sync requires a Linux/glibc target, got $BUILT_TARGET" >&2
+    exit 1
+  fi
+  BUILD_FEATURES+=,atp-local
+fi
+BUILD_ARGS=(build --release --locked --bin atp --features "$BUILD_FEATURES")
 BUILD_DRIVER="cargo"
 # ARM and musl are native targets on their own hosts. Do not require cross's
 # container toolchain there merely because our x86_64 GNU release host needs it.

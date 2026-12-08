@@ -761,6 +761,54 @@ Use `--compress auto` to let either sender choose when to compress. The v0.3.8
 source pin predates the codec. Building from source compiles the full
 asupersync runtime.
 
+### Local directory sync, mirror and recovery (Linux/glibc source builds)
+
+To reconcile two directories on the same machine, build the standalone binary
+with the local directory commands. The option also works with `--with-zstd`.
+
+```bash
+scripts/build-atp.sh --pinned --with-local-sync    # produces dist/atp
+# Or install into ~/.local/bin from this checkout:
+bash install.sh --with-local-sync --verify
+```
+
+**One-way mirror.** The source is authoritative. Preview first, inspect every
+decision and its `review_id`, then use that ID to apply the reviewed plan.
+For example, to copy missing files into an existing destination:
+
+```bash
+atp local-mirror /work/source /work/destination
+atp local-mirror /work/source /work/destination \
+  --apply REVIEW_ID --staging-dir /work/staging > /work/mirror-receipt.json
+```
+
+Use existing, absolute, symlink-free paths. Keep the staging directory private,
+outside both roots, and on their filesystem for this example. ATP refuses a
+stale review ID. Replacing a file requires both `--allow-overwrite` and
+`--allow-permission-change`. Moving destination-only entries into quarantine
+requires `--allow-delete`.
+
+**Two-way sync.** `local-sync` tracks the common history in a private state
+directory outside both roots. Initialize history once, then preview against
+that history before applying changes. Review conflicting files before choosing
+a side with `--prefer-local PATH` or `--prefer-remote PATH`.
+
+```bash
+atp local-sync /work/left /work/right --state-dir /work/state --initialize
+atp local-sync /work/left /work/right --state-dir /work/state
+atp local-sync /work/left /work/right --state-dir /work/state \
+  --apply --approve-review REVIEW_ID --staging-dir /work/staging > /work/sync-receipt.json
+```
+
+**Recovery.** Keep the application receipt and staging directory. To preview
+restoring the originals retained by the mirror above, run
+`atp local-recover /work/mirror-receipt.json /work/source /work/destination`.
+Review the retained and current file identities, then pass `--apply` with the
+**recovery** review ID. Recovery operates on quarantined originals. Newly
+copied files and saved sync history stay in place. These commands require
+exclusive access to both trees while they run. Run each command with
+`--help` for metadata limitations, filesystem placement and operation limits.
+
 ### Pinned source and prebuilt release versions
 
 The current `UPSTREAM_REV` selects the **0.7.0 source line**, including newer
