@@ -581,7 +581,17 @@ includes `error` plus the specific `receipt_error`, `cleanup_error`, or
 `post_receive_error`. The files remain available for reconciliation; the error
 does not imply rollback. A one-shot receiver exits unsuccessfully, while a
 persistent server records the failure and continues accepting transfers. The
-report checker rejects these records even though local publication completed.
+default checker returns failure for these records.
+
+After an interrupted transfer, run
+`skills/atp/scripts/check-report.sh --local-commit receiver.json` to check what
+the receiver recorded as published. This also accepts the `atp_pull` report
+from an SSH pull. It checks the receiver’s transfer ID, counters, committed
+paths and any reported integrity flags. When a recognized failure occurred
+after publication, it lists the affected stage. Exit 0 in this mode confirms
+the receiver’s recorded local publication. Use the ordinary paired check to
+confirm end-to-end completion. The underlying report contains the paths to
+inspect before deciding whether to resend.
 
 For a persistent `serve` or `recv` process, use `--stream` to check each compact
 JSON report as it arrives, or to verify a saved newline-delimited report log:
@@ -886,7 +896,7 @@ release. Source builds have several deliberate behavior changes:
 | Authenticated live workflows | `atp live` on native Unix exposes mandatory-mTLS live streams, private committed inboxes, retained resumable sessions, durable journals, and explicit recovery through the same implementation as `atpd-live` |
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
 | Authenticated session status | Opt-in `atp live status` queries only the verified client's current resumable session, without opening sinks, restoring journals, consuming attempts, or refreshing retention |
-| SSH pushes to a free port | `atp send ./tree host:/inbox --transport quic --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and RQ support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
+| SSH pushes to a free port | `atp send ./tree host:/inbox --transport rq --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and QUIC support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
 | TCP and native QUIC already-in-sync receipts | Before confirming reuse, the receiver syncs and hashes each existing file through the same open handle, checks its length, digest and metadata, and syncs the parent directories. Give ATP exclusive access to the destination tree during the transfer. |
 | Authenticated RQ changed chunks | For a single-file update with a usable baseline, the receiver requests each distinct missing chunk once. It verifies the received bytes before writing every matching offset. The signed payload total counts the bytes transferred. This applies to both fixed-size and content-defined chunks. |

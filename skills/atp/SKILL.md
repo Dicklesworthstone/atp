@@ -23,6 +23,7 @@ dependencies:
 | Verify atp works in this environment | `scripts/smoke.sh` for authenticated RQ, or `scripts/smoke.sh --transport all` for TCP, RQ, and QUIC |
 | Send/receive a file or tree | Canonical Invocations below — pick the row from Choose a Transport first |
 | Judge whether a transfer succeeded | exit code 0, or pipe the report into `scripts/check-report.sh` |
+| Check what was published locally after an interrupted receive or SSH pull | `scripts/check-report.sh --local-commit receiver.json` checks the receiver’s recorded publication and identifies later errors. |
 | Decode an error message | Failure→Fix table, then [TROUBLESHOOTING.md](references/TROUBLESHOOTING.md) |
 | Look up a flag's exact semantics | [CLI.md](references/CLI.md) |
 | Set up keys/certs, tune a lossy link, benchmark | [OPERATIONS.md](references/OPERATIONS.md) |

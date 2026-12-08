@@ -92,6 +92,46 @@ def paired(expected, tier, sender, receiver):
     assert result.returncode == expected, (sender, receiver, result.returncode, result.stdout, result.stderr)
 
 
+def local_commit(expected, report, detail=""):
+    result = subprocess.run([checker, "--local-commit", "-"], input=json.dumps(report),
+                            text=True, capture_output=True)
+    assert result.returncode == expected, (report, result.stdout, result.stderr)
+    assert detail in result.stdout, result.stdout
+
+
+for transport in ("tcp", "rq", "quic"):
+    received = dict(event="atp_receive", transport=transport, transfer_id="transfer-1",
+                    committed=True, committed_paths=["inbox/empty", "inbox/full"],
+                    bytes_received=0, files=2)
+    local_commit(0, received, "2 committed paths, 0 transfer payload bytes")
+    for field, stage in (("receipt_error", "Proof delivery"), ("cleanup_error", "staging cleanup"),
+                         ("post_receive_error", "post-receive work")):
+        late = dict(received, error="after commit", **{field: "after commit"})
+        single(1, late)
+        local_commit(0, late, stage)
+        local_commit(1, dict(late, error="different unclassified failure"))
+    local_commit(0, dict(received, receipt_error="no Proof", cleanup_error="not removed",
+                         error="no Proof"), "Proof delivery, staging cleanup")
+    local_commit(1, dict(received, reason="integrity failure"))
+    local_commit(1, dict(received, sha_ok=False))
+    local_commit(1, dict(received, committed=False))
+    for overrides in ({"event": "atp_send"}, {"transport": "unknown"}, {"transfer_id": ""},
+                      {"committed_paths": []}, {"committed_paths": [False]}, {"files": True},
+                      {"cleanup_error": 1}, {"bytes_received": -1}):
+        local_commit(2, dict(received, **overrides))
+
+received = dict(received, transport="tcp")
+pull_record = dict(event="atp_pull", path="ssh", transport="tcp", receiver=received,
+                   committed=True, remote_exit_ok=False, delivery_uncertain=True, error="SSH exited")
+single(1, pull_record)
+local_commit(0, pull_record, "SSH pull delivery uncertain")
+local_commit(2, dict(pull_record, receiver=dict(received, transport="quic")))
+local_commit(2, dict(pull_record, receiver=None))
+local_commit(1, dict(pull_record, committed=False))
+local_commit(2, dict(pull_record, delivery_uncertain="yes"))
+local_commit(1, dict(pull_record, receiver=dict(received, error="integrity check")))
+local_commit(0, dict(received, files=0, committed_paths=[]))
+
 valid = dict(event="atp_send", committed=True, sha_ok=True, merkle_ok=True)
 for reason in ("destination integrity failed", ""):
     single(1, dict(valid, reason=reason))

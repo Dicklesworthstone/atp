@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exit 0 = committed, 1 = failed or mismatched, 2 = unreadable/unknown report.
 usage() {
-  echo 'usage: check-report.sh [report.json | -] | --stream [--max-record-mib 1..64] [reports.ndjson | -] | --pair tcp|rq|quic|live SENDER.json RECEIVER.json' >&2
+  echo 'usage: check-report.sh [report.json | -] | --local-commit [receiver.json | -] | --stream [--max-record-mib 1..64] [reports.ndjson | -] | --pair tcp|rq|quic|live SENDER.json RECEIVER.json' >&2
   exit 2
 }
 
@@ -14,7 +14,10 @@ if [[ ${1:-} == --pair ]]; then
   case $2 in tcp|rq|quic|live) tier=$2 ;; *) usage ;; esac
   exec 3<"$3" 4<"$4" || exit 2
 else
-  if [[ ${1:-} == --stream ]]; then
+  if [[ ${1:-} == --local-commit ]]; then
+    mode=local_commit
+    shift
+  elif [[ ${1:-} == --stream ]]; then
     mode=stream
     shift
     if [[ ${1:-} == --max-record-mib ]]; then
@@ -262,6 +265,69 @@ def check_report(report, label, live_sender=False):
     return ", ".join(details)
 
 
+def check_local_commit(report):
+    # The SSH pull envelope retains the receiver's own report even if SSH
+    # exited unsuccessfully or the peer did not confirm delivery.
+    pull = report.get("event") == "atp_pull"
+    if pull:
+        if report.get("path") != "ssh" or report.get("transport") != "tcp":
+            verdict(2, "unrecognized SSH pull envelope")
+        if report.get("committed") is False:
+            verdict(1, "pull did not report complete local publication")
+        if (report.get("committed") is not True
+                or type(report.get("remote_exit_ok")) is not bool
+                or type(report.get("delivery_uncertain")) is not bool):
+            verdict(2, "incomplete SSH pull result")
+        if report.get("error") is not None and not isinstance(report["error"], str):
+            verdict(2, "invalid SSH pull error")
+        uncertain = (report["delivery_uncertain"] or not report["remote_exit_ok"]
+                     or report.get("error") is not None)
+        report = report.get("receiver")
+        if not isinstance(report, dict) or report.get("transport") != "tcp":
+            verdict(2, "pull has no matching local TCP receiver report")
+
+    if report.get("event") != "atp_receive" or report.get("transport") not in ("tcp", "rq", "quic"):
+        verdict(2, "expected a TCP, RQ or QUIC receiver report")
+    if report.get("committed") is False:
+        verdict(1, "receiver did not report complete local publication")
+    identifier = report.get("transfer_id")
+    if not isinstance(identifier, str) or not identifier.strip():
+        verdict(2, "missing receiver transfer ID")
+    if "files" not in report or "bytes_received" not in report:
+        verdict(2, "missing receiver counters")
+    paths = report.get("committed_paths")
+    if not isinstance(paths, list) or any(not isinstance(p, str) or not p for p in paths):
+        verdict(2, "missing or invalid committed paths")
+
+    # The ordinary CLI copies its first terminal error into 'error'. Only
+    # discount it when the report independently identifies that exact error as
+    # occurring after publication. Preserve all integrity and failure checks.
+    stages = []
+    messages = []
+    for field, stage in (("receipt_error", "Proof delivery"),
+                         ("cleanup_error", "staging cleanup"),
+                         ("post_receive_error", "post-receive work")):
+        if report.get(field) is not None:
+            if not isinstance(report[field], str) or not report[field]:
+                verdict(2, f"invalid receiver {field}")
+            stages.append(stage)
+            messages.append(report[field])
+    evidence = report
+    if messages and report.get("error") == messages[0]:
+        evidence = report.copy()
+        del evidence["error"]
+    check_report(evidence, "receiver")
+    if report["files"] and not paths:
+        verdict(2, "receiver reports files without a committed path")
+    detail = (f"{report['transport']} receiver reported local publication; "
+              f"{len(paths)} committed paths, {report['bytes_received']} transfer payload bytes")
+    if stages:
+        detail += "; later failure in " + ", ".join(stages)
+    if pull and uncertain:
+        detail += "; SSH pull delivery uncertain"
+    return detail
+
+
 def check_pair(sender, receiver, tier, label=""):
     if tier == "live":
         roles = sender.get("event"), receiver.get("event")
@@ -387,6 +453,8 @@ try:
     mode, tier, max_record_mib = sys.argv[1:]
     if mode == "stream":
         check_stream(3, int(max_record_mib) * 1024 * 1024)
+    if mode == "local_commit":
+        verdict(0, check_local_commit(read_report(3, "receiver")))
     if mode == "single":
         verdict(0, check_report(read_report(3, "report"), "report"))
     verdict(0, check_pair(read_report(3, "sender"), read_report(4, "receiver"), tier))
