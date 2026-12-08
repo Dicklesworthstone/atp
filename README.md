@@ -761,7 +761,7 @@ Use `--compress auto` to let either sender choose when to compress. The v0.3.8
 source pin predates the codec. Building from source compiles the full
 asupersync runtime.
 
-### Local directory sync, mirror and recovery (Linux/glibc source builds)
+### Local directory sync, mirror, recovery and watch (Linux/glibc source builds)
 
 To reconcile two directories on the same machine, build the standalone binary
 with the local directory commands. The option also works with `--with-zstd`.
@@ -778,8 +778,9 @@ For example, to copy missing files into an existing destination:
 
 ```bash
 atp local-mirror /work/source /work/destination
-atp local-mirror /work/source /work/destination \
-  --apply REVIEW_ID --staging-dir /work/staging > /work/mirror-receipt.json
+(set -C
+ atp local-mirror /work/source /work/destination \
+   --apply REVIEW_ID --staging-dir /work/staging > /work/mirror-receipt.json)
 ```
 
 Use existing, absolute, symlink-free paths. Keep the staging directory private,
@@ -796,18 +797,44 @@ a side with `--prefer-local PATH` or `--prefer-remote PATH`.
 ```bash
 atp local-sync /work/left /work/right --state-dir /work/state --initialize
 atp local-sync /work/left /work/right --state-dir /work/state
-atp local-sync /work/left /work/right --state-dir /work/state \
-  --apply --approve-review REVIEW_ID --staging-dir /work/staging > /work/sync-receipt.json
+(set -C
+ atp local-sync /work/left /work/right --state-dir /work/state \
+   --apply --approve-review REVIEW_ID --staging-dir /work/staging > /work/sync-receipt.json)
 ```
 
-**Recovery.** Keep the application receipt and staging directory. To preview
+**Recovery.** Give each application receipt a fresh path and keep it with its
+staging directory. The examples use `set -C` to protect previous receipts. To preview
 restoring the originals retained by the mirror above, run
 `atp local-recover /work/mirror-receipt.json /work/source /work/destination`.
 Review the retained and current file identities, then pass `--apply` with the
 **recovery** review ID. Recovery operates on quarantined originals. Newly
-copied files and saved sync history stay in place. These commands require
+copied files and saved sync history stay in place. Give the mirror, sync and recovery commands
 exclusive access to both trees while they run. Run each command with
 `--help` for metadata limitations, filesystem placement and operation limits.
+
+**Watch for changes.** With an initialized history, `local-watch` reports
+settled changes to either directory, one JSON event per line. The initial pair
+counts as the first review. A second review waits for another settled change.
+
+```bash
+atp local-watch /work/left /work/right --state-dir /work/state --max-reviews 2
+```
+
+To apply future changes, grant a finite number of attempts and retain the
+event stream at a fresh path. This example grants three attempts, including
+the initial pair. It allows new files. Overwrite and deletion require separate
+flags. A conflict stops application so the operator can review it.
+
+```bash
+(set -C
+ atp local-watch /work/left /work/right --state-dir /work/state \
+   --apply-changes --max-applications 3 --staging-dir /work/staging \
+   > /work/watch-events.ndjson)
+```
+
+SIGINT or SIGTERM stops observation and lets an application already in progress
+finish and report its outcome. The watch observes settled states by polling.
+Writers must pause during each application.
 
 ### Pinned source and prebuilt release versions
 

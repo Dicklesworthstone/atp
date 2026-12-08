@@ -12,7 +12,7 @@
 #                                        # otherwise clone the pinned rev to a temp dir
 #   scripts/build-atp.sh --pinned        # always clone the pinned UPSTREAM_REV
 #   scripts/build-atp.sh --with-zstd     # enable negotiated transfer compression
-#   scripts/build-atp.sh --with-local-sync # build local directory sync, mirror and recovery (Linux/glibc)
+#   scripts/build-atp.sh --with-local-sync # build local sync, mirror, recovery and watch (Linux/glibc)
 #   scripts/build-atp.sh --out DIR       # copy the built binary to DIR (default ./dist)
 #   scripts/build-atp.sh --target TRIPLE # target build (also requires its linker/C toolchain)
 #

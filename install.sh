@@ -18,7 +18,7 @@
 #                      downloading a prebuilt binary (slow: full Rust build)
 #   --source-rev SHA   Build one exact upstream commit (implies --from-source)
 #   --with-zstd        Build from source with negotiated zstd transfer compression
-#   --with-local-sync  Build local directory sync, mirror and recovery (Linux/glibc)
+#   --with-local-sync  Build local sync, mirror, recovery and watch (Linux/glibc)
 #   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
 #   --checksum SHA256  Expected archive SHA-256 (required for offline/custom
 #                      artifacts unless --no-verify is used)
@@ -170,8 +170,8 @@ Options:
   --source-rev SHA   Build an exact lowercase 40-hex upstream commit
                      (implies --from-source; --version checks the built version)
   --with-zstd        Build from source with negotiated zstd transfer compression
-  --with-local-sync  Build from source with local-sync, local-mirror and
-                     local-recover on Linux/glibc. May be combined with --with-zstd.
+  --with-local-sync  Build local-sync, local-mirror, local-recover and local-watch
+                     on Linux/glibc. May be combined with --with-zstd.
   --offline TARBALL  Install from a local atp-<target>.tar.gz (no network)
   --checksum SHA256  Expected archive SHA-256 (offline/custom artifacts)
   --quiet            Suppress non-error output
