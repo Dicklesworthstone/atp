@@ -884,10 +884,10 @@ release. Source builds have several deliberate behavior changes:
 | `--transport auto` | Keeps encrypted QUIC unless `--allow-plaintext-fallback` explicitly permits a downgrade; `--no-delta` alone does not permit it |
 | RQ authentication key input | Supports `--rq-auth-key-stdin`, keeping the key out of command arguments |
 | RQ delta negotiation | Uses authenticated framed control; the legacy plaintext delta sidecar opt-in is rejected |
-| Strict RQ control | `--rq-authenticated-control` on `send`, `recv`, and `serve` requires authenticated control and fresh-session symbol keys for bounded single regular files; SSH startup forwards the requirement |
+| Strict RQ control | `--rq-authenticated-control` on `send`, `recv`, and `serve` requires authenticated control and fresh-session symbol keys for files and directories. Matching peers negotiate authenticated full transfers for trees and files outside the chunk limits. SSH startup forwards the requirement |
 | RQ logical-file commitments | Peers automatically negotiate unambiguous Merkle v2 commitments on prehashed transfers, checking logical paths, sizes, and content before publication or an already-in-sync reply |
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
-| Bonded pulls with unavailable donors | Pass `--min-donors N` to `bond-pull` or `bond-recv` to permit a verified subset to finish. The receiver requires that many successful enrollments. The default still requires all requested donors. |
+| Bonded pulls with unavailable donors | Pass `--min-donors N` to `bond-pull` or `bond-recv` to permit a verified subset to finish. The receiver requires that many successful enrollments. The default requires all requested donors to enroll. After enrollment, surviving donors can repair missing data if another donor stays connected but stops contributing. |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
 | RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
@@ -900,7 +900,7 @@ release. Source builds have several deliberate behavior changes:
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
 | Authenticated session status | Opt-in `atp live status` queries only the verified client's current resumable session, without opening sinks, restoring journals, consuming attempts, or refreshing retention |
 | SSH auto negotiation | An SSH push with `--transport auto` starts a QUIC receiver. A permitted retry starts a fresh receiver after the prior attempt reports a confirmed pre-transfer failure. A late SSH error preserves the verified sender receipt and returns a failure exit status. |
-| Durable QUIC retries | With `--quic-resume`, a retry can revalidate the retained ranges and the published file, then return a completion receipt without replacing matching output. SSH retries require the same pre-provisioned RQ authentication key on every invocation. |
+| Durable QUIC retries | With `--quic-resume`, a retry can revalidate the retained ranges and the published file, then return a completion receipt without replacing matching output. The receiver also retains verified ranges it reconstructed from the destination or repeated chunks. A later retry can restore a missing output from that complete cache. SSH retries require the same pre-provisioned RQ authentication key on every invocation. |
 | SSH pushes to a free port | `atp send ./tree host:/inbox --transport rq --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and QUIC support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
 | First-copy QUIC file reuse | For a regular file, `--quic-delta-chunks` and `--quic-cdc-delta` can send one verified instance of repeated blocks when the destination is new or unrelated. Enable the same negotiated profile on both peers. |
 | First-copy QUIC tree reuse | When both peers negotiate `--quic-tree-delta`, the receiver can request one copy of repeated whole files and verify the reconstructed copies, even on an empty or unrelated destination tree. |
@@ -987,12 +987,13 @@ atp send ./payload.bin receiver.example.com:8472 \
   --transport rq --rq-authenticated-control
 ```
 
-This mode authenticates possession of the shared key; control and data remain
-unencrypted. It supports bounded single regular files. Directories, symlinks,
-special files, unsupported manifests, and peers selecting legacy control are
-refused. A matching destination uses a signed already-in-sync completion;
-otherwise the full file is sent. Add `--rq-cdc-delta` on both peers to enable
-content-defined chunk reuse. Authenticated negotiation requires delta support,
+This mode authenticates possession of the shared key. Control and data travel
+unencrypted. Matching peers can transfer a directory tree or a regular file
+beyond the chunk-manifest limits using authenticated full-object transfer.
+The sender checks the receiver's capability before sending that manifest.
+For a bounded regular file, a matching destination can return a signed
+already-in-sync receipt. Add `--rq-cdc-delta` on both peers for content-defined
+chunk reuse, or `--rq-delta-chunks` for fixed-size chunk reuse. Authenticated negotiation requires delta support,
 so `--no-delta` and `--rq-allow-unauthenticated-lab` conflict with the option.
 It also requires explicit `--transport rq`, preventing an automatic transport
 change from dropping the requirement. The v0.3.8 prebuilt binaries do not
