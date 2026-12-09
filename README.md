@@ -887,7 +887,7 @@ release. Source builds have several deliberate behavior changes:
 | Strict RQ control | `--rq-authenticated-control` on `send`, `recv`, and `serve` requires authenticated control and fresh-session symbol keys for files and directories. Matching peers negotiate authenticated full transfers for trees and files outside the chunk limits. SSH startup forwards the requirement |
 | RQ logical-file commitments | Peers automatically negotiate unambiguous Merkle v2 commitments on prehashed transfers, checking logical paths, sizes, and content before publication or an already-in-sync reply |
 | Sender bandwidth cap | `atp send --bwlimit BYTES_PER_SEC` applies to TCP, RQ, and QUIC |
-| Bonded pulls with unavailable donors | Pass `--min-donors N` to `bond-pull` or `bond-recv` to permit a verified subset to finish. The receiver requires that many successful enrollments. The default requires all requested donors to enroll. After enrollment, surviving donors can repair missing data if another donor stays connected but stops contributing. |
+| Bonded pulls with unavailable donors | Pass `--min-donors N` to `bond-pull` or `bond-recv` to permit a verified subset to finish. The receiver requires that many successful enrollments. The default requires all requested donors to enroll. After enrollment, surviving donors can repair missing data if another donor stays connected but stops contributing. Repairs skip completed blocks and allocate fresh symbols against the outstanding deficit. |
 | Bonded donor bandwidth cap | `bond-donate --bwlimit` limits one donor; `bond-pull --bwlimit` forwards the same per-donor limit to every donor, over UDP or the control stream |
 | RQ completion receipts | Full-object senders and bonded donors require a committed receipt with successful SHA/Merkle checks, no failure reason, and exact logical byte/file totals |
 | RQ receive staging buffers | Ordinary and bonded receivers allocate source-coalescing buffers only when needed and release them after completion; the existing 128-entry cache policy bounds their requested capacity to 32 MiB per transfer, with no such buffers for larger manifests |
@@ -895,6 +895,7 @@ release. Source builds have several deliberate behavior changes:
 | Large TCP directories and delta plans | Matching peers negotiate manifests, chunk requests, and completion receipts up to 16 MiB each, split into bounded frames; optional delta detail falls back to verified full transfer when a peer or size limit prevents its use |
 | Selective source transfers | `send` and `pull` accept ordered `--include`, `--exclude`, `--filter` and local `--filter-from FILE` rules, including during dry-run |
 | SSH file and directory pulls | `atp pull user@host:/path ./dest` runs the remote sender through an SSH reverse tunnel, with exclusions, delta reuse, bandwidth limits, and a retained local completion receipt |
+| Durable pipeline inputs | On Unix, `atp checkpoint prepare --stdin --name FILE` retains a finite producer's bytes in a private spool. The producer can exit before the receiver is available. |
 | Authenticated live workflows | `atp live` on native Unix exposes mandatory-mTLS live streams, private committed inboxes, retained resumable sessions, durable journals, and explicit recovery through the same implementation as `atpd-live` |
 | Interrupted receiver journal writes | `atp live resume-receiver --recover-torn-tail` verifies the surviving history and retained data after an interrupted final append, then writes a separate `.recovered` journal. Supply the original data and, for compact journals, the original intent file. Subsequent restarts use the recovered path. |
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
@@ -903,7 +904,7 @@ release. Source builds have several deliberate behavior changes:
 | Durable QUIC retries | With `--quic-resume`, a retry can revalidate the retained ranges and the published file, then return a completion receipt without replacing matching output. The receiver also retains verified ranges it reconstructed from the destination or repeated chunks. A later retry can restore a missing output from that complete cache. SSH retries require the same pre-provisioned RQ authentication key on every invocation. |
 | SSH pushes to a free port | `atp send ./tree host:/inbox --transport rq --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and QUIC support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
 | First-copy QUIC file reuse | For a regular file, `--quic-delta-chunks` and `--quic-cdc-delta` can send one verified instance of repeated blocks when the destination is new or unrelated. Enable the same negotiated profile on both peers. |
-| First-copy QUIC tree reuse | When both peers negotiate `--quic-tree-delta`, the receiver can request one copy of repeated whole files and verify the reconstructed copies, even on an empty or unrelated destination tree. |
+| First-copy QUIC tree reuse | When both peers negotiate `--quic-tree-delta`, the receiver can request one copy of repeated whole files and verify the reconstructed copies, even on an empty or unrelated destination tree. A later resync also finds files rotated among different-sized manifest paths, including packed members. |
 | First-copy RQ reuse | For an authenticated regular-file delta, repeated chunks can be sent once even when the destination is absent or has no content in common. Choose `--rq-delta-chunks` for fixed-size blocks or `--rq-cdc-delta` for content-defined blocks on both peers. An SSH push forwards the mode to its receiver. |
 | First-copy TCP reuse | When a new tree contains identical chunks, a delta-capable receiver can request each distinct chunk once and reconstruct every file. It chooses full streaming when the request would cost more than it saves. |
 | Sparse TCP receive and pull | Add `--sparse-files` to `atp recv`, `atp serve`, or `atp pull` on a Unix receiver to store long runs of zeros as holes during full transfers and delta reconstruction. For an SSH push the sender can forward this option to the receiver. |
@@ -923,6 +924,27 @@ release. Source builds have several deliberate behavior changes:
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
 verification command above checks all three transport tiers after a build.
+
+### Prepare a piped upload for later delivery (Unix source builds)
+
+`checkpoint prepare` can read standard input through EOF, verify its size
+against `--max-bytes`, and retain the bytes and their SHA-256 before contacting
+a receiver. Give the output its destination filename and use an existing
+private spool directory:
+
+```bash
+set -o pipefail
+install -d -m 700 "$HOME/.atp-spool"
+tar -cf - ./project | atp checkpoint prepare --stdin --name project.tar \
+  --spool-dir "$HOME/.atp-spool" --remote 192.0.2.10:8472 \
+  --server-name receiver.example --peer-id backup --ca ./team-ca.pem
+```
+
+Check that the pipeline succeeded before sending. The checkpoint records the
+bytes it received through EOF. Use the returned `checkpoint.directory` with
+`atp checkpoint send DIRECTORY` and the same remote address, server name,
+peer ID and trust configuration. A stalled producer can reach the input idle
+timeout, and oversized or timed-out input does not publish a checkpoint.
 
 ### Push through an SSH-only connection (source builds)
 
