@@ -948,8 +948,22 @@ timeout, and oversized or timed-out input does not publish a checkpoint.
 
 ### Push through an SSH-only connection (source builds)
 
-When the remote machine accepts SSH but its ATP port is unreachable, a Unix
-sender can carry the TCP transfer through the SSH connection:
+When both Unix endpoints have this source build, use `--ssh-stdio` to send a
+file or directory through one remote command, including on SSH servers with
+TCP forwarding disabled:
+
+```bash
+atp send ./project user@receiver:/srv/inbox --ssh-stdio --exclude '.git/'
+```
+
+The local sender finishes source preflight before starting SSH. The remote ATP
+process reads and writes protocol frames on the command's standard streams.
+It needs a POSIX shell and write access to the destination. No ATP listener is
+opened. The sender's JSON identifies this path as `ssh-stdio` and retains its
+verified receipt if SSH exits unsuccessfully afterward.
+
+For a remote ATP that only supports a listening receiver, a Unix sender can
+use the existing SSH forwarding mode:
 
 ```bash
 atp send ./project user@receiver:/srv/inbox --ssh-tunnel --exclude '.git/'
