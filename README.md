@@ -901,7 +901,7 @@ release. Source builds have several deliberate behavior changes:
 | Authenticated outbound downloads | `atp live serve-source` and `atp live pull` move a locally selected source over mandatory mTLS, with an outbound receiving connection, verified no-clobber publication, and retained commit/Proof outcomes |
 | Authenticated session status | Opt-in `atp live status` queries only the verified client's current resumable session, without opening sinks, restoring journals, consuming attempts, or refreshing retention |
 | SSH auto negotiation | An SSH push with `--transport auto` starts a QUIC receiver. A permitted retry starts a fresh receiver after the prior attempt reports a confirmed pre-transfer failure. A late SSH error preserves the verified sender receipt and returns a failure exit status. |
-| Durable QUIC retries | With `--quic-resume`, a retry can revalidate the retained ranges and the published file, then return a completion receipt without replacing matching output. The receiver also retains verified ranges it reconstructed from the destination or repeated chunks. A later retry can restore a missing output from that complete cache. SSH retries require the same pre-provisioned RQ authentication key on every invocation. |
+| Durable QUIC retries | With `--quic-resume`, a retry can revalidate the retained ranges and the published file, then return a completion receipt without replacing matching output. The receiver also retains verified ranges it reconstructed from the destination or repeated chunks. A later retry can restore a missing output from that complete cache. For a regular file up to 1 GiB and 4,096 chunks, matching peers can also combine `--quic-cdc-delta` and `--quic-resume` to retain verified content-defined chunks across interruptions. SSH retries require the same pre-provisioned RQ authentication key on every invocation. |
 | SSH pushes to a free port | `atp send ./tree host:/inbox --transport rq --remote-listen 0.0.0.0:0` uses the port the receiver actually bound. TCP and QUIC support the same option. The chosen port must be reachable on the data host. All usual authentication and transport options still apply. |
 | First-copy QUIC file reuse | For a regular file, `--quic-delta-chunks` and `--quic-cdc-delta` can send one verified instance of repeated blocks when the destination is new or unrelated. Enable the same negotiated profile on both peers. |
 | First-copy QUIC tree reuse | When both peers negotiate `--quic-tree-delta`, the receiver can request one copy of repeated whole files and verify the reconstructed copies, even on an empty or unrelated destination tree. A later resync also finds files rotated among different-sized manifest paths, including packed members. |
@@ -911,7 +911,7 @@ release. Source builds have several deliberate behavior changes:
 | TCP receive outcomes | Additive outcome APIs retain verified local publication independently of final receipt-delivery errors; SSH pull uses them for full, delta, and already-in-sync transfers |
 | TCP and native QUIC already-in-sync receipts | Before confirming reuse, the receiver syncs and hashes each existing file through the same open handle, checks its length, digest and metadata, and syncs the parent directories. Give ATP exclusive access to the destination tree during the transfer. |
 | Authenticated RQ changed chunks | For a single-file update with a usable baseline, the receiver requests each distinct missing chunk once. It verifies the received bytes before writing every matching offset. The signed payload total counts the bytes transferred. This applies to both fixed-size and content-defined chunks. |
-| Authenticated RQ already-in-sync receipts | For single-file reuse, the receiver verifies the existing data and metadata and syncs the file and its parent directories before sending a signed zero-byte completion receipt. |
+| Authenticated RQ already-in-sync receipts | For single-file reuse, the receiver verifies the existing data and metadata and syncs the file and its parent directories before sending a signed zero-byte completion receipt. Strict authenticated peers using Merkle v2 can also confirm a matching directory tree, including packed and fragmented regular files. They recheck source contents and sync and rehash destination files before reporting zero payload. A changed tree or unsupported link topology takes the full-transfer path. |
 | TCP delta resync | With a usable receiver baseline, a changed-chunk transfer requests each distinct missing chunk once and reuses it at every matching position. A change limited to supported file metadata can be published from verified local bytes with zero file payload on the wire. |
 | Native QUIC changed chunks | When updating from a usable baseline, the receiver requests each distinct missing chunk once, including equal content in different files or packed directory members. It rehashes staged bytes while filling additional positions. Durable resume continues to track individual positions. |
 | Native QUIC changed-chunk completion | If packets carrying the final Proof are lost after the receiver publishes a delta update, the receiver retransmits outstanding Proof stream data within its recovery deadline. A sender that receives the Proof can confirm the transfer without repeating the update. |
@@ -924,6 +924,20 @@ release. Source builds have several deliberate behavior changes:
 Use matching source versions on both peers and inspect `atp send --help` and
 `atp recv --help` from the built binary when choosing flags. The loopback
 verification command above checks all three transport tiers after a build.
+
+### Distribute a pinned artifact across an SSH fleet
+
+Start with one host that has the release file. From a controller running Node.js 20 or later, supply the SHA-256 from your release record and the hosts that need a copy:
+
+```bash
+node skills/atp/scripts/fleet-seed.mjs \
+  --seed build@seed --file /srv/releases/release.tar --sha256 "$RELEASE_SHA256" \
+  --jobs 4 deploy@edge1 deploy@edge2 deploy@edge3 deploy@edge4
+```
+
+Each recipient pulls the regular file into the same absolute path using `atp bond-pull --expect-file-sha256`. ATP checks the donor's advertised filename and digest before starting and verifies the staged bytes before publishing. Once the controller receives a successful exit and a matching commit receipt over the requested SSH route, that recipient can serve the next host. Each donor supplies one recipient at a time, up to `--jobs` transfers across the fleet. The payload travels between the two hosts. The controller records one JSON result per recipient and a final count, and exits unsuccessfully if a recipient failed or was left unstarted.
+
+Install the pinned ATP source build on all participating Unix hosts. Use `--atp /path/to/atp` if needed. The controller needs noninteractive SSH access and known host keys for the recipients. Each recipient needs its own SSH access to potential donors, including promoted recipients, plus write access to its destination. Donors must permit SSH remote port forwarding to loopback. Supply SSH aliases consistently across hosts. The controller disables SSH agent forwarding. An interrupted command can leave the file already published on the recipient. The controller promotes only recipients whose completion it confirmed.
 
 ### Prepare a piped upload for later delivery (Unix source builds)
 
@@ -946,7 +960,7 @@ bytes it received through EOF. Use the returned `checkpoint.directory` with
 peer ID and trust configuration. A stalled producer can reach the input idle
 timeout, and oversized or timed-out input does not publish a checkpoint.
 
-### Push through an SSH-only connection (source builds)
+### Transfer through an SSH-only connection (source builds)
 
 When both Unix endpoints have this source build, use `--ssh-stdio` to send a
 file or directory through one remote command, including on SSH servers with
@@ -956,7 +970,15 @@ TCP forwarding disabled:
 atp send ./project user@receiver:/srv/inbox --ssh-stdio --exclude '.git/'
 ```
 
-The local sender finishes source preflight before starting SSH. The remote ATP
+To pull from a remote Unix source through one SSH command, run:
+
+```bash
+atp pull user@sender:/srv/project ./inbox --ssh-stdio --exclude '.git/'
+```
+
+The remote account needs read access to the source. The local receiver verifies the result and keeps its completion receipt even if the SSH process later exits unsuccessfully. Add `--dry-run` to preview selected paths.
+
+For a push, the local sender finishes source preflight before starting SSH. The remote ATP
 process reads and writes protocol frames on the command's standard streams.
 It needs a POSIX shell and write access to the destination. No ATP listener is
 opened. The sender's JSON identifies this path as `ssh-stdio` and retains its
