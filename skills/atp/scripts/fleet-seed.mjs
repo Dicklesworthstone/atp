@@ -7,17 +7,19 @@ const execSsh = promisify(execFile);
 
 // Recipients pull from the donor over their own connection. Only the small
 // verified completion report travels back through the controller.
-export function fleetOptions({ seed, file, sha256, jobs = '4', timeout = '3600', atp = 'atp' }, recipients) {
+export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
+    timeout = '3600', atp = 'atp' }, recipients) {
+  const seeds = Array.isArray(seed) ? seed : [seed];
   const host = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
-  if (![seed, ...recipients].every(h => typeof h === 'string' && host.test(h))) {
+  if (![...seeds, ...recipients].every(h => typeof h === 'string' && host.test(h))) {
     throw new Error('use SSH host aliases or [user@]host names');
   }
-  const names = [seed, ...recipients].map(h => {
+  const names = [...seeds, ...recipients].map(h => {
     const at = h.lastIndexOf('@') + 1;
     return h.slice(at).toLowerCase();
   });
-  if (!recipients.length || new Set(names).size !== names.length) {
-    throw new Error('specify a seed and at least one distinct recipient');
+  if (!seeds.length || !recipients.length || new Set(names).size !== names.length) {
+    throw new Error('specify at least one seed and one recipient, all on distinct hosts');
   }
   if (typeof file !== 'string' || !file.startsWith('/') || /[\x00-\x1f\x7f\\]/.test(file)
       || file.slice(1).split('/').some(part => !part || part === '.' || part === '..')) {
@@ -36,13 +38,14 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', timeout = '3600',
     }
     return n;
   }
-  return { seed, file, directory: file.slice(0, file.lastIndexOf('/')) || '/',
+  return { seed: seeds[0], seeds: [...seeds], file, directory: file.slice(0, file.lastIndexOf('/')) || '/',
     sha256: sha256.toLowerCase(), jobs: limit(jobs, 128, '--jobs'),
+    donorsPerTransfer: limit(donorsPerTransfer, 1024, '--donors-per-transfer'),
     timeout: limit(timeout, 2147483, '--timeout'), atp, recipients };
 }
 
 export function pullCommand(config, donor) {
-  const args = [config.atp, 'bond-pull', '--donors', donor,
+  const args = [config.atp, 'bond-pull', '--donors', Array.isArray(donor) ? donor.join(',') : donor,
     '--transport', 'ssh', '--listen', '127.0.0.1:0', '--remote-shell', 'posix',
     '--remote-atp', config.atp, '--expect-file-sha256', config.sha256,
     '--', config.file, config.directory];
@@ -52,17 +55,21 @@ export function pullCommand(config, donor) {
 export function verifiedReceipt(output, donor, digest) {
   const report = JSON.parse(output);
   const receiver = report?.receiver;
+  const expected = new Set(Array.isArray(donor) ? donor : [donor]);
+  function allExpected(hosts) {
+    return Array.isArray(hosts) && hosts.length === expected.size
+      && new Set(hosts).size === expected.size && hosts.every(host => expected.has(host));
+  }
   if (report?.event !== 'atp_bond_pull' || report.transport !== 'rq'
       || report.transport_preference !== 'ssh' || report.verified_file_sha256 !== digest
-      || report.error != null || report.descriptor_host !== donor
-      || !Array.isArray(report.donor_hosts) || report.donor_hosts.length !== 1
-      || report.donor_hosts[0] !== donor || !Array.isArray(report.donors)
-      || report.donors.length !== 1 || report.donors[0]?.host !== donor
-      || report.donors[0].ssh_tunnel?.live_forward_wired !== true
-      || report.donors[0].ssh_tunnel?.symbol_transport !== 'control-stream'
+      || report.error != null || !expected.has(report.descriptor_host)
+      || !allExpected(report.donor_hosts) || !Array.isArray(report.donors)
+      || !allExpected(report.donors.map(leg => leg?.host))
+      || !report.donors.every(leg => leg.ssh_tunnel?.live_forward_wired === true
+        && leg.ssh_tunnel?.symbol_transport === 'control-stream')
       || receiver?.event !== 'atp_bond_receive'
       || receiver.transport !== 'rq' || receiver.committed !== true || receiver.files !== 1
-      || receiver.enrolled_donors !== 1 || typeof receiver.transfer_id !== 'string'
+      || receiver.enrolled_donors !== expected.size || typeof receiver.transfer_id !== 'string'
       || !/^[a-f0-9]{32}$/.test(receiver.transfer_id)
       || !Number.isSafeInteger(receiver.bytes_received) || receiver.bytes_received < 0) {
     throw new Error('receiver did not confirm a committed pull of the pinned artifact');
@@ -73,64 +80,123 @@ export function verifiedReceipt(output, donor, digest) {
 // Each donor owns one upload slot. A host becomes available to donate only
 // after its own process exits successfully and its receiver receipt validates.
 export async function distribute(config, pull, emit, signal) {
-  const available = [config.seed];
+  const available = [...(config.seeds ?? [config.seed])];
   const active = new Map();
+  const retries = [];
   let next = 0, committed = 0, failed = 0;
-  while (next < config.recipients.length || active.size) {
-    while (!signal?.aborted && next < config.recipients.length
-        && active.size < config.jobs && available.length) {
-      const recipient = config.recipients[next++];
-      const donor = available.shift();
+
+  function finish(result) {
+    emit({ event: 'atp_fleet_recipient', donor: result.donors[0], ...result });
+    if (result.receipt) committed++;
+    else failed++;
+  }
+
+  while (next < config.recipients.length || retries.length || active.size) {
+    while (!signal?.aborted && active.size < config.jobs && available.length) {
+      const waiting = config.recipients.length - next + retries.length;
+      if (!waiting) break;
+      const slots = Math.min(config.jobs - active.size, waiting);
+      // One recipient's failed route can still work from a different host.
+      const index = retries.findIndex(task => available.some(host => !task.excluded.has(host)));
+      let task;
+      if (index >= 0) {
+        [task] = retries.splice(index, 1);
+      } else if (next < config.recipients.length) {
+        task = { recipient: config.recipients[next++], excluded: new Set() };
+      } else {
+        break;
+      }
+      const eligible = available.filter(host => !task.excluded.has(host));
+      const width = Math.min(config.donorsPerTransfer ?? 1, Math.ceil(eligible.length / slots));
+      const donors = eligible.slice(0, width);
+      const reserved = new Set(donors);
+      for (let i = available.length - 1; i >= 0; i--) {
+        if (reserved.has(available[i])) available.splice(i, 1);
+      }
+      const donor = donors.length === 1 ? donors[0] : donors;
+      const recipient = task.recipient;
       const job = Promise.resolve().then(() => pull(config, donor, recipient, signal))
         .then(output => verifiedReceipt(output, donor, config.sha256))
-        .then(receipt => ({ donor, recipient, receipt }),
-          error => ({ donor, recipient, error: String(error.message || error) }));
+        .then(receipt => ({ task, donors, recipient, receipt }),
+          error => ({ task, donors, recipient, error: String(error?.message || error),
+            rejected: error instanceof PreflightFailure ? error.hosts : undefined }));
       active.set(recipient, job);
     }
     if (!active.size) break;
-    const result = await Promise.race(active.values());
+    const { task, rejected, ...result } = await Promise.race(active.values());
     active.delete(result.recipient);
-    if (result.receipt) {
-      available.push(result.recipient);
-      committed++;
+    if (rejected) {
+      for (const host of rejected) task.excluded.add(host);
+      task.lastFailure = result;
+      retries.push(task);
+      emit({ event: 'atp_fleet_preflight_failed', ...result, failed_donor_hosts: rejected });
     } else {
-      failed++;
+      if (result.receipt) available.push(result.recipient);
+      finish(result);
     }
-    available.push(result.donor);
-    emit({ event: 'atp_fleet_recipient', ...result });
+    available.push(...result.donors);
   }
+  for (const task of retries) finish(task.lastFailure);
   return { event: 'atp_fleet_complete', sha256: config.sha256, committed, failed,
     unstarted: config.recipients.slice(next) };
 }
 
-const help = 'Usage: fleet-seed.mjs --seed HOST --file /srv/artifact --sha256 HEX [--jobs N] [--timeout SECONDS] [--atp PATH] RECIPIENT...';
+const help = 'Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--jobs N] [--donors-per-transfer N] [--timeout SECONDS] [--atp PATH] RECIPIENT...';
+
+class PreflightFailure extends Error {
+  constructor(message, hosts) {
+    super(message);
+    this.hosts = hosts;
+  }
+}
+
+function rejectedPreflightDonors(error, config, donor, signal) {
+  // A disconnect or timeout can follow publication. Only the engine's
+  // complete exit-1 record identifies an attempt that never opened a receiver.
+  if (error.code !== 1 || error.signal || error.killed || signal?.aborted) return;
+  let report;
+  try { report = JSON.parse(error.stdout); } catch { return; }
+  const hosts = Array.isArray(donor) ? donor : [donor];
+  if (report?.event !== 'atp_bond_pull_preflight_failed' || report.phase !== 'reference_preflight'
+      || report.receiver_started !== false || report.source !== config.file
+      || report.expected_file_sha256 !== config.sha256 || !Array.isArray(report.donor_hosts)
+      || report.donor_hosts.length !== hosts.length || !hosts.every((h, i) => report.donor_hosts[i] === h)
+      || !Array.isArray(report.failed_donor_hosts) || !report.failed_donor_hosts.length
+      || !report.failed_donor_hosts.every(h => hosts.includes(h))
+      || new Set(report.failed_donor_hosts).size !== report.failed_donor_hosts.length) return;
+  return report.failed_donor_hosts;
+}
 
 async function runPull(config, donor, recipient, signal) {
+  // Each donor contributes a route report, SSH diagnostics and receiver ingress stats.
+  const maxBuffer = (1 << 20) + 16384 * (Array.isArray(donor) ? donor.length : 1);
   try {
     const { stdout } = await execSsh('ssh', [
       '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
       '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no',
       '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '--', recipient,
       pullCommand(config, donor),
-    ], { signal, timeout: config.timeout * 1000, killSignal: 'SIGKILL', maxBuffer: 1 << 20 });
+    ], { signal, timeout: config.timeout * 1000, killSignal: 'SIGKILL', maxBuffer });
     return stdout;
   } catch (error) {
-    // A late SSH exit may follow publication. Neither retry nor promote a
-    // recipient without a successful command and a verified local outcome.
     const detail = String(error.stderr || '').trim().slice(-2048);
-    throw new Error('SSH pull failed (' + (error.signal || error.code || error.name) + ')'
-      + (detail ? ': ' + detail : ''));
+    const message = 'SSH pull failed (' + (error.signal || error.code || error.name) + ')'
+      + (detail ? ': ' + detail : '');
+    const rejected = rejectedPreflightDonors(error, config, donor, signal);
+    if (rejected) throw new PreflightFailure(message, rejected);
+    throw new Error(message);
   }
 }
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-    seed: { type: 'string' }, file: { type: 'string' }, sha256: { type: 'string' },
+    seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
+    'donors-per-transfer': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) { console.log(help); return; }
-  const config = fleetOptions(values, positionals);
+  const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();
   process.once('SIGINT', interrupt);
