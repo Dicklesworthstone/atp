@@ -76,6 +76,52 @@ test('abort stops scheduling recipients even when the active pull completes', as
   assert.deepEqual(result.unstarted, ['r2','r3']);
 });
 
+test('contradictory success evidence never promotes a recipient into the donor pool', async () => {
+  for (const scope of ['aggregate', 'receiver']) {
+    for (const field of ['error', 'reason', 'receipt_error', 'cleanup_error', 'post_receive_error']) {
+      for (const value of ['verification failed', '', false, 0, {}]) {
+        const report = JSON.parse(receipt('seed'));
+        (scope === 'receiver' ? report.receiver : report)[field] = value;
+        assert.throws(() => verifiedReceipt(JSON.stringify(report), 'seed', digest), /committed pull/);
+      }
+    }
+    for (const field of ['committed', 'sha_ok', 'merkle_ok']) {
+      for (const value of [false, null, 1, 'true']) {
+        const report = JSON.parse(receipt('seed'));
+        (scope === 'receiver' ? report.receiver : report)[field] = value;
+        assert.throws(() => verifiedReceipt(JSON.stringify(report), 'seed', digest), /committed pull/);
+      }
+    }
+  }
+  const rows = [], donors = [];
+  const result = await distribute(fleetOptions(options, ['bad', 'good']), (_, donor, host) => {
+    donors.push(donor);
+    const report = JSON.parse(receipt(donor));
+    if (host === 'bad') report.receiver.sha_ok = false;
+    else report.donors[0].exit_ok = false; // A donor's late exit cannot undo the receiver's commit.
+    return JSON.stringify(report);
+  }, row => rows.push(row));
+  assert.deepEqual(donors, ['seed', 'seed']);
+  assert.deepEqual([result.committed, result.failed], [1, 1]);
+  assert.ok(rows[0].error);
+  assert.ok(rows[1].receipt);
+});
+
+test('ambiguous JSON fails closed, including escaped duplicate fields in nested receipts', () => {
+  const good = receipt('seed');
+  for (const output of [
+    good.replace('"committed":true', '"committed":false,"committed":true'),
+    good.replace('"committed":true', '"comm\\u0069tted":false,"committed":true'),
+    good.replace('"transport":"rq"', '"transport":"tcp","transport":"rq"'),
+    good.replace('"verified_file_sha256":', '"verified_file_sha256":"wrong","verified_file_sha256":'),
+  ]) assert.throws(() => verifiedReceipt(output, 'seed', digest), /duplicate JSON field/);
+  const report = JSON.parse(good);
+  report.note = 'text with {"committed": false, "committed": true} and an escaped quote "';
+  report.receiver.reason = null;
+  report.receiver.sha_ok = true;
+  assert.equal(verifiedReceipt(JSON.stringify(report), 'seed', digest).bytes_received, 80);
+});
+
 test('multi-donor receipts bind every wired leg and the descriptor to the selected set', () => {
   const donors = ['a', 'b', 'c'];
   const good = JSON.parse(receipt(donors));
@@ -209,6 +255,7 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     "  if (mode === 'wrong-host') fail.failed_donor_hosts = ['unrelated'];",
     "  if (mode === 'wrong-path') fail.source += '.other';",
     "  if (mode === 'mixed') console.log('{}');",
+    "  if (mode === 'duplicate-status') { console.log(JSON.stringify(fail).replace('\"receiver_started\":false', '\"receiver_started\":true,\"receiver_started\":false')); process.exit(1); }",
     "  console.log(JSON.stringify(fail)); process.exit(mode === 'disconnect' ? 255 : 1);",
     "}",
     "console.log(JSON.stringify({event:'atp_bond_pull', transport:'rq', transport_preference:'ssh',",
@@ -218,7 +265,7 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     "    enrolled_donors:donors.length, bytes_received:80, transfer_id:'a1'.repeat(16)}}));",
   ].join('\n');
   writeFileSync(join(dir, 'ssh'), fixture, {mode: 0o700});
-  for (const mode of ['retry', 'exhausted', 'started', 'wrong-pin', 'wrong-host', 'wrong-path', 'mixed', 'disconnect']) {
+  for (const mode of ['retry', 'exhausted', 'started', 'wrong-pin', 'wrong-host', 'wrong-path', 'mixed', 'disconnect', 'duplicate-status']) {
     const attempts = join(dir, mode);
     const result = spawnSync(process.execPath, [script, '--seed', 'bad', '--seed', 'second',
       '--donors-per-transfer', '2', '--file', options.file, '--sha256', digest, 'recipient'], {

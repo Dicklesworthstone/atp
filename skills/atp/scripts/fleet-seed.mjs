@@ -52,8 +52,37 @@ export function pullCommand(config, donor) {
   return args.map(word => "'" + word.replaceAll("'", "'\\''") + "'").join(' ');
 }
 
-export function verifiedReceipt(output, donor, digest) {
+function parseReport(output) {
   const report = JSON.parse(output);
+  // JSON.parse keeps the last duplicate key. A contradictory receipt or a
+  // forged pre-transfer rejection must not become successful by key order.
+  const objects = [];
+  let previous;
+  for (const [token] of output.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:]/g)) {
+    if (token === '{') objects.push(new Set());
+    else if (token === '[') objects.push(null);
+    else if (token === '}' || token === ']') objects.pop();
+    else if (token === ':') {
+      const key = JSON.parse(previous);
+      const keys = objects.at(-1);
+      if (keys.has(key)) throw new Error('duplicate JSON field in ATP report: ' + key);
+      keys.add(key);
+    }
+    previous = token;
+  }
+  return report;
+}
+
+function consistentSuccess(report) {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return false;
+  return ['error', 'reason', 'receipt_error', 'cleanup_error', 'post_receive_error']
+    .every(field => report[field] == null)
+    && ['committed', 'sha_ok', 'merkle_ok']
+      .every(field => !Object.hasOwn(report, field) || report[field] === true);
+}
+
+export function verifiedReceipt(output, donor, digest) {
+  const report = parseReport(output);
   const receiver = report?.receiver;
   const expected = new Set(Array.isArray(donor) ? donor : [donor]);
   function allExpected(hosts) {
@@ -62,7 +91,8 @@ export function verifiedReceipt(output, donor, digest) {
   }
   if (report?.event !== 'atp_bond_pull' || report.transport !== 'rq'
       || report.transport_preference !== 'ssh' || report.verified_file_sha256 !== digest
-      || report.error != null || !expected.has(report.descriptor_host)
+      || !consistentSuccess(report) || !consistentSuccess(receiver)
+      || !expected.has(report.descriptor_host)
       || !allExpected(report.donor_hosts) || !Array.isArray(report.donors)
       || !allExpected(report.donors.map(leg => leg?.host))
       || !report.donors.every(leg => leg.ssh_tunnel?.live_forward_wired === true
@@ -155,7 +185,7 @@ function rejectedPreflightDonors(error, config, donor, signal) {
   // complete exit-1 record identifies an attempt that never opened a receiver.
   if (error.code !== 1 || error.signal || error.killed || signal?.aborted) return;
   let report;
-  try { report = JSON.parse(error.stdout); } catch { return; }
+  try { report = parseReport(error.stdout); } catch { return; }
   const hosts = Array.isArray(donor) ? donor : [donor];
   if (report?.event !== 'atp_bond_pull_preflight_failed' || report.phase !== 'reference_preflight'
       || report.receiver_started !== false || report.source !== config.file
