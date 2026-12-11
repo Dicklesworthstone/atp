@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { bootstrapCommand, parseReport, prepareSnapshot, removeSnapshot,
+  verifiedBootstrapReceipt } from './fleet-bootstrap.mjs';
 
 // A detached supervisor remains the process-group leader until it has stopped
 // SSH and its ProxyCommand descendants. Node reaps children before emitting
@@ -49,7 +51,7 @@ function superviseSsh() {
   }
 }
 
-function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = '' }) {
+function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = '', env }) {
   if (process.platform === 'win32') {
     return Promise.reject(new Error('fleet-seed requires a POSIX controller for SSH process-group cleanup'));
   }
@@ -95,7 +97,7 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
     try {
       supervisor = spawn(process.execPath, ['--input-type=commonjs', '-e',
         '(' + superviseSsh.toString() + ')()', JSON.stringify({ command, args, timeout })], {
-        detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'], env,
       });
     } catch (cause) {
       failure = cause;
@@ -158,7 +160,7 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // Recipients pull from the donor over their own connection. Only the small
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
-    timeout = '3600', atp = 'atp', resume = false }, recipients) {
+    minDonors, bwlimit, timeout = '3600', atp = 'atp', resume = false, source, localAtp }, recipients) {
   const seeds = Array.isArray(seed) ? seed : [seed];
   const host = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
   if (![...seeds, ...recipients].every(h => typeof h === 'string' && host.test(h))) {
@@ -168,8 +170,8 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     const at = h.lastIndexOf('@') + 1;
     return h.slice(at).toLowerCase();
   });
-  if (!seeds.length || !recipients.length || new Set(names).size !== names.length) {
-    throw new Error('specify at least one seed and one recipient, all on distinct hosts');
+  if (!seeds.length || (!recipients.length && source === undefined) || new Set(names).size !== names.length) {
+    throw new Error('specify distinct seed and recipient hosts; recipients may be omitted only with --source');
   }
   if (typeof file !== 'string' || !file.startsWith('/') || /[\x00-\x1f\x7f\\]/.test(file)
       || file.slice(1).split('/').some(part => !part || part === '.' || part === '..')) {
@@ -181,6 +183,13 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
   if (typeof atp !== 'string' || !atp || atp.startsWith('-') || /[\x00-\x1f\x7f]/.test(atp)) {
     throw new Error('--atp must name the ATP executable on the remote hosts');
   }
+  if (source !== undefined && (typeof source !== 'string' || !source || /[\x00-\x1f\x7f]/.test(source))) {
+    throw new Error('--source must name a local regular file');
+  }
+  if (localAtp !== undefined && (source === undefined || typeof localAtp !== 'string' || !localAtp
+      || localAtp.startsWith('-') || /[\x00-\x1f\x7f]/.test(localAtp))) {
+    throw new Error('--local-atp requires --source and must name the local ATP executable');
+  }
   if (typeof resume !== 'boolean') throw new Error('--resume must be a boolean');
   function limit(input, max, label) {
     const n = Number(input);
@@ -189,10 +198,14 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     }
     return n;
   }
+  const width = limit(donorsPerTransfer, 1024, '--donors-per-transfer');
   return { seed: seeds[0], seeds: [...seeds], file, directory: file.slice(0, file.lastIndexOf('/')) || '/',
     sha256: sha256.toLowerCase(), jobs: limit(jobs, 128, '--jobs'),
-    donorsPerTransfer: limit(donorsPerTransfer, 1024, '--donors-per-transfer'),
-    timeout: limit(timeout, 2147483, '--timeout'), atp, resume, recipients };
+    donorsPerTransfer: width,
+    minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
+    bwlimit: bwlimit === undefined ? undefined : limit(bwlimit, Number.MAX_SAFE_INTEGER, '--bwlimit'),
+    timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source,
+    localAtp: localAtp ?? 'atp', recipients };
 }
 
 const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
@@ -200,8 +213,10 @@ const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 export function pullCommand(config, donor) {
   const args = [config.atp, 'bond-pull', '--donors', Array.isArray(donor) ? donor.join(',') : donor,
     '--transport', 'ssh', '--listen', '127.0.0.1:0', '--remote-shell', 'posix',
-    '--remote-atp', config.atp, '--expect-file-sha256', config.sha256,
-    '--', config.file, config.directory];
+    '--remote-atp', config.atp, '--expect-file-sha256', config.sha256];
+  if (config.minDonors !== undefined) args.push('--min-donors', String(config.minDonors));
+  if (config.bwlimit !== undefined) args.push('--bwlimit', String(config.bwlimit));
+  args.push('--', config.file, config.directory);
   return args.map(shellQuote).join(' ');
 }
 
@@ -224,27 +239,6 @@ export function probeCommand(config) {
     'os.execvp(executable, [executable, "__bond-descriptor", "--rq-auth-key-stdin", "--", source])',
   ].join('\n');
   return ['python3', '-c', script, config.file, config.atp, config.sha256].map(shellQuote).join(' ');
-}
-
-function parseReport(output) {
-  const report = JSON.parse(output);
-  // JSON.parse keeps the last duplicate key. A contradictory receipt or a
-  // forged pre-transfer rejection must not become successful by key order.
-  const objects = [];
-  let previous;
-  for (const [token] of output.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:]/g)) {
-    if (token === '{') objects.push(new Set());
-    else if (token === '[') objects.push(null);
-    else if (token === '}' || token === ']') objects.pop();
-    else if (token === ':') {
-      const key = JSON.parse(previous);
-      const keys = objects.at(-1);
-      if (keys.has(key)) throw new Error('duplicate JSON field in ATP report: ' + key);
-      keys.add(key);
-    }
-    previous = token;
-  }
-  return report;
 }
 
 function consistentSuccess(report) {
@@ -317,30 +311,56 @@ async function reconcile(config, probe, emit, signal) {
     uninspected: config.recipients.slice(next) };
 }
 
-export function verifiedReceipt(output, donor, digest) {
+export function verifiedReceipt(output, donor, digest, minimum) {
   const report = parseReport(output);
   const receiver = report?.receiver;
   const expected = new Set(Array.isArray(donor) ? donor : [donor]);
+  const required = minimum === undefined ? expected.size : minimum;
+  const skipped = [];
+  let launched = 0;
   function allExpected(hosts) {
     return Array.isArray(hosts) && hosts.length === expected.size
       && new Set(hosts).size === expected.size && hosts.every(host => expected.has(host));
   }
+  function validLeg(leg) {
+    if (leg && !Object.hasOwn(leg, 'stage') && leg.error == null
+        && (leg.transport === 'ssh' || (minimum === undefined && leg.transport === undefined))
+        && (minimum === undefined || typeof leg.exit_ok === 'boolean')
+        && leg.ssh_tunnel?.live_forward_wired === true
+        && leg.ssh_tunnel?.symbol_transport === 'control-stream') {
+      launched++;
+      return true;
+    }
+    // These are the native SSH-only failures that omit a launched donor leg.
+    // A late exit from a wired leg is separate from the receiver's commit.
+    if (minimum === undefined || !leg || !['reference_preflight', 'launch'].includes(leg.stage)
+        || leg.exit_ok !== false || typeof leg.error !== 'string' || !leg.error.trim()
+        || Object.keys(leg).some(key => !['host', 'stage', 'exit_ok', 'error'].includes(key))) return false;
+    skipped.push({ host: leg.host, stage: leg.stage, error: leg.error });
+    return true;
+  }
   if (report?.event !== 'atp_bond_pull' || report.transport !== 'rq'
       || report.transport_preference !== 'ssh' || report.verified_file_sha256 !== digest
       || !consistentSuccess(report) || !consistentSuccess(receiver)
+      || !Number.isSafeInteger(required) || required < 1 || required > expected.size
+      || ((minimum !== undefined || Object.hasOwn(report, 'minimum_donors'))
+        && report.minimum_donors !== required)
       || !expected.has(report.descriptor_host)
       || !allExpected(report.donor_hosts) || !Array.isArray(report.donors)
       || !allExpected(report.donors.map(leg => leg?.host))
-      || !report.donors.every(leg => leg.ssh_tunnel?.live_forward_wired === true
-        && leg.ssh_tunnel?.symbol_transport === 'control-stream')
+      || !report.donors.every(validLeg)
       || receiver?.event !== 'atp_bond_receive'
       || receiver.transport !== 'rq' || receiver.committed !== true || receiver.files !== 1
-      || receiver.enrolled_donors !== expected.size || typeof receiver.transfer_id !== 'string'
+      || !Number.isSafeInteger(receiver.enrolled_donors)
+      || receiver.enrolled_donors < required || receiver.enrolled_donors > launched
+      || typeof receiver.transfer_id !== 'string'
       || !/^[a-f0-9]{32}$/.test(receiver.transfer_id)
       || !Number.isSafeInteger(receiver.bytes_received) || receiver.bytes_received < 0) {
     throw new Error('receiver did not confirm a committed pull of the pinned artifact');
   }
-  return { transfer_id: receiver.transfer_id, bytes_received: receiver.bytes_received };
+  return { transfer_id: receiver.transfer_id, bytes_received: receiver.bytes_received,
+    ...(minimum === undefined ? {} : { minimum_donors: required,
+      enrolled_donors: receiver.enrolled_donors, skipped_donors: skipped }) };
 }
 
 // Each donor owns one upload slot. A host becomes available to donate only
@@ -348,6 +368,7 @@ export function verifiedReceipt(output, donor, digest) {
 // or a resume inspection verifies the pinned artifact already on that host.
 export async function distribute(config, pull, emit, signal, probe = runProbe) {
   const available = [...(config.seeds ?? [config.seed])];
+  const minimum = config.minDonors ?? 1;
   const active = new Map();
   const retries = [];
   let next = 0, committed = 0, failed = 0, alreadyPresent = 0;
@@ -368,12 +389,12 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   }
 
   while (next < recipients.length || retries.length || active.size) {
-    while (!signal?.aborted && active.size < config.jobs && available.length) {
+    while (!signal?.aborted && active.size < config.jobs && available.length >= minimum) {
       const waiting = recipients.length - next + retries.length;
       if (!waiting) break;
-      const slots = Math.min(config.jobs - active.size, waiting);
+      const slots = Math.min(config.jobs - active.size, waiting, Math.floor(available.length / minimum));
       // One recipient's failed route can still work from a different host.
-      const index = retries.findIndex(task => available.some(host => !task.excluded.has(host)));
+      const index = retries.findIndex(task => available.filter(host => !task.excluded.has(host)).length >= minimum);
       let task;
       if (index >= 0) {
         [task] = retries.splice(index, 1);
@@ -383,7 +404,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
         break;
       }
       const eligible = available.filter(host => !task.excluded.has(host));
-      const width = Math.min(config.donorsPerTransfer ?? 1, Math.ceil(eligible.length / slots));
+      const width = Math.min(config.donorsPerTransfer ?? 1, Math.max(minimum, Math.ceil(eligible.length / slots)));
       const donors = eligible.slice(0, width);
       const reserved = new Set(donors);
       for (let i = available.length - 1; i >= 0; i--) {
@@ -392,7 +413,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
       const donor = donors.length === 1 ? donors[0] : donors;
       const recipient = task.recipient;
       const job = Promise.resolve().then(() => pull(config, donor, recipient, signal))
-        .then(output => verifiedReceipt(output, donor, config.sha256))
+        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors))
         .then(receipt => ({ task, donors, recipient, receipt }),
           error => ({ task, donors, recipient, error: String(error?.message || error),
             rejected: error instanceof PreflightFailure ? error.hosts : undefined }));
@@ -412,13 +433,24 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
     }
     available.push(...result.donors);
   }
-  for (const task of retries) finish(task.lastFailure);
+  for (const task of retries) {
+    const result = { ...task.lastFailure };
+    if (config.minDonors !== undefined && !signal?.aborted) {
+      result.error += '; fewer than ' + minimum + ' eligible donors remain for this recipient';
+    }
+    finish(result);
+  }
   const unstarted = new Set([...recipients.slice(next), ...uninspected]);
-  return { event: 'atp_fleet_complete', sha256: config.sha256, committed, failed,
+  const summary = { event: 'atp_fleet_complete', sha256: config.sha256, committed, failed,
     already_present: alreadyPresent, unstarted: config.recipients.filter(host => unstarted.has(host)) };
+  if (config.minDonors !== undefined && !signal?.aborted && summary.unstarted.length) {
+    summary.unstarted_reason = 'need at least ' + minimum + ' available verified donors; only '
+      + available.length + ' remain';
+  }
+  return summary;
 }
 
-const help = 'Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--resume] [--jobs N] [--donors-per-transfer N] [--timeout SECONDS] [--atp PATH] RECIPIENT...\n\n--resume inspects recipients using Python 3 and ATP before transferring. Matching regular files are reused; only missing paths are sent. Conflicts or failed inspections are left untouched. Requires exclusive access to artifact paths. The controller requires POSIX and Node.js 20+.';
+const help = 'Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]\n\n--source verifies a private local snapshot, inspects seeds, and uploads only missing seed files through SSH. Matching seed files are reused; conflicts fail. Requires a local ATP source build and Python 3 on seeds. --local-atp selects the local executable; --atp selects remote ATP. Recipients may be omitted with --source.\n\n--min-donors permits a verified subset of the selected donors to complete a transfer; the default requires all selected donors. --bwlimit caps each donor’s encoded symbol bytes per second, including repairs (not the initial --source uploads).\n\n--resume inspects recipients using Python 3 and ATP before transferring. Matching regular files are reused; only missing paths are sent. Conflicts or failed inspections are left untouched. Requires exclusive access to artifact paths. The controller requires POSIX and Node.js 20+.';
 
 class PreflightFailure extends Error {
   constructor(message, hosts) {
@@ -481,29 +513,131 @@ async function runProbe(config, recipient, signal) {
   } catch (error) {
     const detail = String(error.stderr || '').trim().slice(-2048);
     throw new Error('SSH inspection failed (' + (error.signal || error.code || error.name) + ')'
-      + (detail ? ': ' + detail : '') + '; --resume requires Python 3 and a matching ATP source build on each recipient');
+      + (detail ? ': ' + detail : '') + '; file inspection requires Python 3 and a matching ATP source build on the host');
   }
+}
+
+async function runBootstrap(config, snapshot, host, signal) {
+  const { command, args } = bootstrapCommand(config, snapshot, host);
+  try {
+    const { stdout } = await execSsh(command, args, {
+      signal, timeout: config.timeout * 1000, maxBuffer: 1 << 20,
+      env: { ...process.env, PATH: snapshot.sshPath + ':' + (process.env.PATH ?? '') },
+    });
+    return stdout;
+  } catch (error) {
+    const detail = String(error.stderr || '').trim().slice(-2048);
+    throw new Error('Seed upload failed: ' + error.message + (detail ? ': ' + detail : ''));
+  }
+}
+
+// Seed creation has its own outcomes: an upload is not admitted to the donor
+// pool until a subsequent read-only inspection proves the exact pinned file.
+export async function seedFleet(config, pull, emit, signal, operations = {}) {
+  const probe = operations.probe ?? runProbe;
+  if (!config.source) return distribute(config, pull, emit, signal, probe);
+  const seeds = config.seeds ?? [config.seed];
+  const stats = { seed_committed: 0, seed_already_present: 0, seed_failed: 0, seed_unstarted: [] };
+  let snapshot;
+  try {
+    const prepare = operations.prepare ?? prepareSnapshot;
+    snapshot = await prepare(config.source, config.file.slice(config.file.lastIndexOf('/') + 1),
+      config.sha256, signal);
+  } catch (error) {
+    const message = 'Local artifact preparation failed: ' + String(error?.message || error);
+    emit({ event: 'atp_fleet_prepare_failed', error: message });
+    return { event: 'atp_fleet_complete', sha256: config.sha256, committed: 0,
+      already_present: 0, failed: 0, unstarted: [...config.recipients],
+      ...stats, seed_unstarted: [...seeds], error: message };
+  }
+
+  const ready = [], active = new Map();
+  const workers = new AbortController();
+  const cancelWorkers = () => workers.abort();
+  signal?.addEventListener('abort', cancelWorkers, { once: true });
+  if (signal?.aborted) cancelWorkers();
+  let next = 0, cleanupError, coordinated = false;
+  const checkAbort = () => {
+    if (workers.signal.aborted) throw new Error('seed preparation cancelled');
+  };
+  const checkSize = verification => {
+    if (verification.bytes !== snapshot.bytes) throw new Error('seed descriptor size differs from the verified local artifact');
+  };
+  async function prepareSeed(host) {
+    checkAbort();
+    const before = inspectedArtifact(await probe(config, host, workers.signal), config);
+    if (before.state === 'already_present') {
+      checkSize(before.verification);
+      return { status: 'already_present', verification: before.verification };
+    }
+    checkAbort();
+    const send = operations.send ?? runBootstrap;
+    const receipt = verifiedBootstrapReceipt(await send(config, snapshot, host, workers.signal), snapshot.bytes);
+    checkAbort();
+    const after = inspectedArtifact(await probe(config, host, workers.signal), config);
+    if (after.state !== 'already_present') throw new Error('uploaded seed did not confirm the pinned artifact');
+    checkSize(after.verification);
+    return { status: 'committed', receipt, verification: after.verification };
+  }
+  try {
+    while (next < seeds.length || active.size) {
+      while (!workers.signal.aborted && next < seeds.length && active.size < config.jobs) {
+        const host = seeds[next++];
+        active.set(host, Promise.resolve().then(() => prepareSeed(host))
+          .then(result => ({ seed: host, ...result }),
+            error => ({ seed: host, status: 'failed', error: String(error?.message || error) })));
+      }
+      if (!active.size) break;
+      const result = await Promise.race(active.values());
+      active.delete(result.seed);
+      if (result.status === 'failed') stats.seed_failed++;
+      else {
+        ready.push(result.seed);
+        if (result.status === 'committed') stats.seed_committed++;
+        else stats.seed_already_present++;
+      }
+      emit({ event: 'atp_fleet_seed', ...result });
+    }
+    stats.seed_unstarted = seeds.slice(next);
+    coordinated = true;
+  } finally {
+    // Every worker resolves to an outcome, so ordinary failures and aborts
+    // drain the active set. Also retain the snapshot if emitting a row throws
+    // until the remaining uploads have retired.
+    if (!coordinated) workers.abort();
+    await Promise.allSettled(active.values());
+    try { await (operations.cleanup ?? removeSnapshot)(snapshot); }
+    catch (error) { cleanupError = String(error?.message || error); }
+    signal?.removeEventListener('abort', cancelWorkers);
+  }
+  // An empty verified seed set must stay empty; --resume may still discover
+  // complete recipients that can donate without trusting any failed seed.
+  const result = await distribute({ ...config, seeds: ready }, pull, emit, signal, probe);
+  return { ...result, ...stats, ...(cleanupError ? { cleanup_error: cleanupError } : {}) };
 }
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
-    'donors-per-transfer': { type: 'string' },
+    'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     resume: { type: 'boolean' },
+    source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) { console.log(help); return; }
-  const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'] }, positionals);
+  const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
+    minDonors: values['min-donors'], localAtp: values['local-atp'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
   try {
     const print = row => console.log(JSON.stringify(row));
-    const result = await distribute(config, runPull, print, controller.signal);
+    const result = await seedFleet(config, runPull, print, controller.signal);
     print(result);
-    if (result.failed || result.unstarted.length || controller.signal.aborted) process.exitCode = 1;
+    if (result.failed || result.unstarted.length || result.seed_failed || result.seed_unstarted?.length
+        || result.error || result.cleanup_error || controller.signal.aborted) process.exitCode = 1;
   } finally {
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);

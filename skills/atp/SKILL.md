@@ -136,6 +136,28 @@ another donor. Repeat `--seed HOST` for more initial copies, or use
 `--donors-per-transfer N` to combine free donors. Each recipient needs SSH
 access to all potential donors, including recipients promoted after completion.
 
+To tolerate an unavailable extra donor, combine `--donors-per-transfer 3` with
+`--min-donors 2`. The scheduler reserves at least two donors for every started
+recipient, and promotion still requires a verified native commit and explicit
+outcomes for all selected donors. Without the minimum option, all selected
+donors must enroll. Insufficient capacity leaves recipients unstarted with a
+reason. `--bwlimit BYTES_PER_SEC` caps each donor's encoded symbol traffic,
+including repairs; total fleet traffic can reach the active donor count times
+the cap, with additional SSH overhead.
+
+Add `--source ./local-release.tar` to prepare the selected seeds automatically.
+The controller needs the matching ATP source build (`--local-atp PATH` chooses
+it separately from remote `--atp`), and seeds need Python 3. A private snapshot
+is hashed against the supplied release digest before SSH and uses the remote
+filename; reserve temporary space for one full artifact copy. Matching seed
+files are reused, only missing seed paths receive an outbound SSH-stdio upload,
+and a fresh remote descriptor must verify the exact file after uploading.
+Strict host-key checking remains enabled. Seed preparation is bounded by
+`--jobs`, requires no inbound SSH access to the controller, and can run alone
+by omitting recipients. `--bwlimit` applies to later bonded transfers, not
+these initial uploads. Seed outcomes are reported separately; a failed or
+unstarted seed produces a failure exit even if healthy seeds finish recipients.
+
 After interruption, first ensure remote transfers have stopped, then rerun
 the same list with `--resume`. This requires Python 3 on recipients. Fresh
 read-only inspection skips exact matching regular files and admits those hosts

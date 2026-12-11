@@ -1,0 +1,369 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { access, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { bootstrapCommand, parseReport, prepareSnapshot, removeSnapshot,
+  verifiedBootstrapReceipt } from '../skills/atp/scripts/fleet-bootstrap.mjs';
+
+const posix = { skip: process.platform === 'win32' };
+const sha256 = data => createHash('sha256').update(data).digest('hex');
+
+async function fixture(run, fakeSsh = true) {
+  const directory = await mkdtemp(join(tmpdir(), 'atp-bootstrap-test-'));
+  const originalPath = process.env.PATH, originalTemp = process.env.TMPDIR;
+  const search = join(directory, "operator's ssh tools"), source = join(directory, "original's name.bin");
+  const data = Buffer.from('a pinned release, before any host is contacted\n');
+  await mkdir(search, { mode: 0o700 });
+  await writeFile(join(search, 'ssh'), '#!/bin/sh\nprintf \'%s\\n\' "$@"\n', { mode: 0o700 });
+  await writeFile(source, data, { mode: 0o600 });
+  process.env.TMPDIR = directory;
+  if (fakeSsh) process.env.PATH = search;
+  try {
+    await run({ directory, search, source, data, originalPath });
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalTemp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTemp;
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test('bootstrap snapshots use the destination name and retain pinned bytes after source changes', posix, async () => {
+  await fixture(async ({ directory, source, data }) => {
+    const before = await readdir(directory);
+    const snapshot = await prepareSnapshot(source, "release's pinned name.bin", sha256(data).toUpperCase());
+    assert.ok(Object.isFrozen(snapshot));
+    assert.equal(snapshot.bytes, data.length);
+    assert.equal(basename(snapshot.file), "release's pinned name.bin");
+    assert.equal((await stat(snapshot.directory)).mode & 0o777, 0o700);
+    assert.equal((await stat(join(snapshot.directory, 'payload'))).mode & 0o777, 0o700);
+    assert.equal((await stat(snapshot.sshPath)).mode & 0o777, 0o700);
+    assert.equal((await stat(snapshot.file)).mode & 0o777, 0o400);
+    assert.equal((await stat(join(snapshot.sshPath, 'ssh'))).mode & 0o777, 0o700);
+    assert.notEqual((await stat(snapshot.file)).ino, (await stat(source)).ino);
+    await writeFile(source, 'a different release after preparation');
+    for (const host of ['first', 'second']) {
+      const invocation = bootstrapCommand({ localAtp: '/local/atp', atp: '/remote/atp',
+        directory: '/srv/releases' }, snapshot, host);
+      assert.deepEqual(await readFile(invocation.args.at(-2)), data);
+    }
+    assert.notDeepEqual(await readFile(source), data);
+    await assert.rejects(removeSnapshot({ directory }), /unowned/);
+    await removeSnapshot(snapshot);
+    await removeSnapshot(snapshot);
+    await assert.rejects(access(snapshot.directory), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(directory), before);
+    assert.equal(await readFile(source, 'utf8'), 'a different release after preparation');
+  });
+});
+
+test('bad pins, symlinks and nonregular inputs never leave a usable snapshot', posix, async () => {
+  await fixture(async ({ directory, source, data }) => {
+    const link = join(directory, 'alias'), folder = join(directory, 'folder');
+    await symlink(source, link);
+    await mkdir(folder);
+    const before = await readdir(directory);
+    await assert.rejects(prepareSnapshot(source, 'release.bin', '0'.repeat(64)), /SHA-256/);
+    await assert.rejects(prepareSnapshot(link, 'release.bin', sha256(data)), { code: 'ELOOP' });
+    await assert.rejects(prepareSnapshot(folder, 'release.bin', sha256(data)), /regular file/);
+    for (const name of ['', '.', '..', '../escape', '/escape', 'a/b', 'a\\b', 'a\nb']) {
+      await assert.rejects(prepareSnapshot(source, name, sha256(data)), /basename/);
+    }
+    await assert.rejects(prepareSnapshot(source, 'release.bin', 'bad-pin'), /pinned SHA-256/);
+    assert.deepEqual(await readdir(directory), before);
+    assert.deepEqual(await readFile(source), data);
+  });
+});
+
+test('preparation cancellation interrupts a streaming copy and removes its private partial snapshot',
+  { ...posix, timeout: 15000 }, async () => {
+    await fixture(async ({ directory, source, data }) => {
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await assert.rejects(prepareSnapshot(source, 'release.bin', sha256(data), preAborted.signal), { name: 'AbortError' });
+      const large = join(directory, 'large-source'), size = 128 * 1024 * 1024;
+      const handle = await open(large, 'wx', 0o600);
+      await handle.truncate(size);
+      await handle.close();
+      const zero = Buffer.alloc(64 * 1024), hash = createHash('sha256');
+      for (let copied = 0; copied < size; copied += zero.length) hash.update(zero);
+      const controller = new AbortController(), before = await readdir(directory);
+      const pending = prepareSnapshot(large, 'release.bin', hash.digest('hex'), controller.signal)
+        .then(snapshot => ({ snapshot }), error => ({ error }));
+      let copied = false;
+      const deadline = Date.now() + 5000;
+      while (!copied && Date.now() < deadline) {
+        for (const name of await readdir(directory)) {
+          if (!name.startsWith('atp-fleet-bootstrap-')) continue;
+          try {
+            const partial = await stat(join(directory, name, 'payload', 'release.bin'));
+            if (partial.size > 0 && partial.size < size) copied = true;
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+        }
+        if (!copied) await pause(1);
+      }
+      controller.abort();
+      const result = await pending;
+      if (result.snapshot) await removeSnapshot(result.snapshot);
+      assert.equal(copied, true, 'abort after some bytes are written, not just before preparation');
+      assert.equal(result.error?.name, 'AbortError');
+      assert.deepEqual(await readdir(directory), before);
+      assert.equal((await stat(large)).size, size);
+    });
+  });
+
+test('the private SSH shim fixes options before ATP arguments and quotes the original executable', posix, async () => {
+  await fixture(async ({ source, data }) => {
+    const snapshot = await prepareSnapshot(source, 'ssh', sha256(data));
+    try {
+      const trailing = ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'ForwardAgent=yes',
+        '--', 'operator@seed', "a remote command with 'quotes'"];
+      const result = spawnSync(join(snapshot.sshPath, 'ssh'), trailing, {
+        encoding: 'utf8', timeout: 2000, env: { ...process.env, PATH: snapshot.sshPath },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const args = result.stdout.trimEnd().split('\n');
+      assert.deepEqual(args.slice(-trailing.length), trailing);
+      assert.ok(args.indexOf('StrictHostKeyChecking=yes') < args.indexOf('StrictHostKeyChecking=accept-new'));
+      assert.ok(args.indexOf('ForwardAgent=no') < args.indexOf('ForwardAgent=yes'));
+      for (const required of ['BatchMode=yes', 'ClearAllForwardings=yes', 'ControlPath=none',
+        'ControlMaster=no', 'ControlPersist=no', 'PermitLocalCommand=no']) assert.ok(args.includes(required));
+      assert.deepEqual(await readFile(snapshot.file), data, 'an artifact named ssh must not collide with the shim');
+    } finally { await removeSnapshot(snapshot); }
+  });
+});
+
+test('OpenSSH keeps strict fleet policy even when ATP appends accept-new', posix, async () => {
+  await fixture(async ({ source, data, originalPath }) => {
+    const snapshot = await prepareSnapshot(source, 'release.bin', sha256(data));
+    try {
+      // -G evaluates configuration only. /dev/null excludes user config and
+      // bootstrap.invalid is never contacted by this regression test.
+      const result = spawnSync(join(snapshot.sshPath, 'ssh'), ['-G', '-F', '/dev/null',
+        '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ForwardAgent=yes', 'bootstrap.invalid'], {
+        encoding: 'utf8', timeout: 3000,
+        env: { ...process.env, PATH: snapshot.sshPath + delimiter + (originalPath ?? '/usr/bin:/bin') },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /^stricthostkeychecking (?:true|yes)$/m);
+      assert.match(result.stdout, /^forwardagent (?:false|no)$/m);
+      assert.match(result.stdout, /^clearallforwardings (?:true|yes)$/m);
+    } finally { await removeSnapshot(snapshot); }
+  }, false);
+});
+
+test('bootstrap argv keeps local and remote executables distinct and transfers into the parent directory', () => {
+  const snapshot = { file: "/private/payload/release's file.bin" };
+  const config = { localAtp: "/local tools/atp's binary", atp: "/remote tools/atp's binary", directory: '/srv/releases' };
+  assert.deepEqual(bootstrapCommand(config, snapshot, 'deploy@seed'), {
+    command: config.localAtp, args: ['send', '--ssh-stdio', '--transport', 'tcp', '--no-delta',
+      '--remote-shell', 'posix', '--remote-atp', config.atp, '--', snapshot.file, 'deploy@seed:/srv/releases'],
+  });
+  assert.equal(bootstrapCommand({ atp: 'remote-atp', directory: '/' }, snapshot, 'seed').command, 'atp');
+});
+
+function receipt(bytes = 17) {
+  return { event: 'atp_send', transport: 'tcp', path: 'ssh-stdio', committed: true,
+    sha_ok: true, merkle_ok: true, files: 1, bytes_sent: bytes, symbols_sent: 0,
+    feedback_rounds: 0, transfer_id: '12'.repeat(16), merkle_root: '34'.repeat(32), peer: '127.0.0.1:0' };
+}
+
+test('bootstrap receipt validation requires a complete matching full-file SSH-stdio transfer', () => {
+  assert.deepEqual(verifiedBootstrapReceipt(JSON.stringify(receipt()), 17), {
+    transfer_id: '12'.repeat(16), bytes_sent: 17, merkle_root: '34'.repeat(32),
+  });
+  assert.equal(verifiedBootstrapReceipt(JSON.stringify(receipt(0)), 0).bytes_sent, 0);
+  const edits = [r => { r.event = 'atp_receive'; }, r => { r.transport = 'rq'; },
+    r => { r.path = 'ssh'; }, r => { r.files = 2; }, r => { r.bytes_sent = 16; },
+    r => { r.symbols_sent = 1; }, r => { r.feedback_rounds = 1; },
+    r => { r.transfer_id = 'not-a-transfer'; }, r => { r.merkle_root = ''; },
+    r => { r.peer = 'remote:8472'; }, r => { r.receipt = { committed: true }; },
+    r => { r.receiver = { committed: true }; }, r => { r.missing = true; }];
+  for (const field of ['committed', 'sha_ok', 'merkle_ok']) {
+    for (const value of [false, null, 1]) edits.push(r => { r[field] = value; });
+    edits.push(r => { delete r[field]; });
+  }
+  for (const field of ['error', 'reason', 'receipt_error', 'cleanup_error', 'post_receive_error',
+    'ssh_receiver_error', 'ssh_tunnel_error']) {
+    for (const value of ['failed after commit', false, '']) edits.push(r => { r[field] = value; });
+  }
+  for (const edit of edits) {
+    const report = receipt(); edit(report);
+    assert.throws(() => verifiedBootstrapReceipt(JSON.stringify(report), 17));
+  }
+  for (const bytes of [-1, 2 ** 53, NaN, '17', true]) {
+    assert.throws(() => verifiedBootstrapReceipt(JSON.stringify(receipt()), bytes));
+  }
+  for (const output of ['null', '[]', '{}', JSON.stringify(receipt()) + '\n{}']) {
+    assert.throws(() => verifiedBootstrapReceipt(output, 17));
+  }
+});
+
+test('the shared JSON parser rejects contradictory duplicate fields, including escaped and nested keys', () => {
+  const valid = JSON.stringify(receipt());
+  for (const output of [
+    valid.replace('"committed":true', '"committed":false,"committed":true'),
+    valid.replace('"committed":true', '"\\u0063ommitted":false,"committed":true'),
+    valid.replace('"files":1', '"files":0,"\\u0066iles":1'),
+    valid.slice(0, -1) + ',"metrics":{"bytes":1,"bytes":2}}',
+  ]) assert.throws(() => verifiedBootstrapReceipt(output, 17), /duplicate JSON field/);
+  const value = { first: { same: 1 }, second: [{ same: 2 }], text: 'quoted "key":{} [] \\value' };
+  assert.deepEqual(parseReport(JSON.stringify(value)), value);
+});
+
+test('the source CLI bootstraps and reconciles real files without overwriting conflicts or trusting a failed sender',
+  { ...posix, timeout: 30000 }, async () => {
+    await fixture(async ({ directory, search, source, data, originalPath }) => {
+      const localAtp = join(directory, "local ATP's sender"), remoteAtp = join(directory, "remote ATP's receiver");
+      const remote = join(directory, 'remote release directory'), staging = join(directory, 'private snapshots');
+      const calls = join(directory, 'events.ndjson');
+      const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+      await mkdir(remote);
+      await mkdir(staging, { mode: 0o700 });
+      const executable = async (path, code) => writeFile(path, '#!' + process.execPath + '\n' + code, { mode: 0o700 });
+      await executable(join(search, 'ssh'), String.raw`
+const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process'), assert = require('node:assert/strict');
+const args = process.argv.slice(2), end = args.indexOf('--'), options = [];
+assert.ok(end >= 0);
+for (let i = 0; i < end; i++) {
+  if (args[i] === '-o') options.push(args[++i]);
+  else if (args[i].startsWith('-o')) options.push(args[i].slice(2));
+}
+const first = options.find(option => option.startsWith('StrictHostKeyChecking='));
+assert.equal(first, 'StrictHostKeyChecking=yes', 'ATP accept-new must not override fleet host-key policy');
+const host = args[end + 1], command = args[end + 2];
+fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify({type:'ssh', host,
+  phase:command.includes('__receive')?'upload':'probe', first}) + '\n');
+const result = cp.spawnSync('/bin/sh', ['-c', command], {stdio:'inherit', env:process.env});
+if (result.error) throw result.error;
+process.exit(result.status ?? 91);
+`);
+      await executable(localAtp, String.raw`
+const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process'), assert = require('node:assert/strict');
+const args = process.argv.slice(2), arg = name => args[args.indexOf(name) + 1];
+assert.equal(args[0], 'send');
+assert.ok(args.includes('--ssh-stdio') && args.includes('--no-delta'));
+assert.equal(arg('--transport'), 'tcp');
+assert.equal(arg('--remote-shell'), 'posix');
+const snapshot = args.at(-2), target = args.at(-1), split = target.indexOf(':');
+const host = target.slice(0, split), destination = path.join(target.slice(split + 1), path.basename(snapshot));
+assert.equal(fs.statSync(snapshot).mode & 0o777, 0o400);
+const bytes = fs.readFileSync(snapshot);
+fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify({type:'send', snapshot, destination, bytes:bytes.length}) + '\n');
+const quote = word => "'" + word.replaceAll("'", "'\\''") + "'";
+const command = [arg('--remote-atp'), '__receive', destination].map(quote).join(' ');
+const sent = cp.spawnSync('ssh', ['-o', 'StrictHostKeyChecking=accept-new', '--', host, command], {input:bytes, encoding:'utf8'});
+if (sent.stderr) process.stderr.write(sent.stderr);
+if (sent.error) throw sent.error;
+if (sent.status !== 0) process.exit(sent.status ?? 92);
+console.log(JSON.stringify({event:'atp_send', transport:'tcp', path:'ssh-stdio', committed:true, sha_ok:true, merkle_ok:true,
+  files:1, bytes_sent:bytes.length, symbols_sent:0, feedback_rounds:0, transfer_id:'12'.repeat(16), merkle_root:'34'.repeat(32), peer:'127.0.0.1:0'}));
+if (process.env.TEST_MODE === 'late-failure') {
+  console.error('injected sender failure after publication');
+  process.exit(23);
+}
+`);
+      await executable(remoteAtp, String.raw`
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), assert = require('node:assert/strict');
+const args = process.argv.slice(2), log = row => fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify(row) + '\n');
+if (args[0] === '__receive') {
+  const bytes = fs.readFileSync(0);
+  fs.mkdirSync(path.dirname(args[1]), {recursive:true});
+  fs.writeFileSync(args[1], bytes);
+  log({type:'receive', file:args[1], bytes:bytes.length});
+} else if (args[0] === '__bond-descriptor') {
+  assert.deepEqual(args.slice(1, 3), ['--rq-auth-key-stdin', '--']);
+  const key = fs.readFileSync(0, 'utf8');
+  assert.match(key, /^[a-f0-9]{64}\n$/);
+  const file = args[3], content = fs.readFileSync(file), name = path.basename(file);
+  log({type:'descriptor', file});
+  console.log(JSON.stringify({transfer_id:'ab'.repeat(16), root_name:name, is_directory:false, total_bytes:content.length,
+    merkle_root_hex:'cd'.repeat(32), metadata:{version:1, commitment_hex:'ef'.repeat(32), entries:[]},
+    entries:[{index:0, rel_path:name, size:content.length, sha256_hex:crypto.createHash('sha256').update(content).digest('hex')}],
+    symbol_size:1400, max_block_size:524288,
+    auth_key_id:'rq-auth-sha256:' + crypto.createHash('sha256').update(Buffer.from(key.trim(), 'hex')).digest('hex').slice(0, 16)}));
+} else {
+  log({type:'unexpected', command:args[0]});
+  process.exit(94);
+}
+`);
+      const events = async () => {
+        try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
+        catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+      };
+      const run = async (file, { digest = sha256(data), mode = 'success', recipients = [] } = {}) => {
+        const before = (await events()).length;
+        const result = spawnSync(process.execPath, [script, '--source', source, '--seed', 'seed',
+          '--file', file, '--sha256', digest, '--local-atp', localAtp, '--atp', remoteAtp,
+          '--timeout', '5', ...recipients], {
+          encoding: 'utf8', timeout: 10000,
+          env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
+            TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode },
+        });
+        assert.equal(result.signal, null, result.stderr);
+        assert.equal(result.error, undefined);
+        const rows = result.stdout.trim().split('\n').map(JSON.parse);
+        assert.deepEqual(await readdir(staging), [], 'every attempt must clean its private snapshot');
+        return { ...result, rows, summary: rows.at(-1), events: (await events()).slice(before) };
+      };
+      const target = join(remote, "deployed release's file.bin");
+      const initial = await run(target);
+      assert.equal(initial.status, 0, initial.stderr + initial.stdout);
+      assert.deepEqual([initial.summary.seed_committed, initial.summary.seed_already_present, initial.summary.seed_failed], [1, 0, 0]);
+      assert.deepEqual(await readFile(target), data);
+      assert.notEqual(basename(target), basename(source));
+      assert.equal(initial.events.filter(row => row.type === 'send').length, 1);
+      assert.deepEqual(initial.events.filter(row => row.type === 'ssh').map(row => row.phase), ['probe', 'upload', 'probe']);
+      const uploaded = initial.events.find(row => row.type === 'send');
+      assert.equal(basename(uploaded.snapshot), basename(target));
+      assert.notEqual(uploaded.snapshot, source);
+      await assert.rejects(access(uploaded.snapshot), { code: 'ENOENT' });
+
+      const reused = await run(target);
+      assert.equal(reused.status, 0, reused.stderr + reused.stdout);
+      assert.deepEqual([reused.summary.seed_committed, reused.summary.seed_already_present], [0, 1]);
+      assert.equal(reused.events.filter(row => row.type === 'descriptor').length, 1);
+      assert.ok(!reused.events.some(row => ['send', 'receive'].includes(row.type)));
+
+      const conflicting = join(remote, 'conflicting.bin');
+      await writeFile(conflicting, 'existing unrelated artifact');
+      const conflict = await run(conflicting);
+      assert.equal(conflict.status, 1, conflict.stderr + conflict.stdout);
+      assert.equal(conflict.summary.seed_failed, 1);
+      assert.equal(await readFile(conflicting, 'utf8'), 'existing unrelated artifact');
+      assert.ok(!conflict.events.some(row => ['send', 'receive'].includes(row.type)));
+
+      const wrong = join(remote, 'wrong-local-pin.bin');
+      const wrongPin = await run(wrong, { digest: '0'.repeat(64) });
+      assert.equal(wrongPin.status, 1, wrongPin.stderr + wrongPin.stdout);
+      assert.equal(wrongPin.rows[0].event, 'atp_fleet_prepare_failed');
+      assert.deepEqual(wrongPin.events, [], 'a mismatched local digest must not start SSH or ATP');
+      await assert.rejects(access(wrong), { code: 'ENOENT' });
+
+      const ambiguous = join(remote, 'published-before-error.bin');
+      const failed = await run(ambiguous, { mode: 'late-failure', recipients: ['edge'] });
+      assert.equal(failed.status, 1, failed.stderr + failed.stdout);
+      assert.deepEqual([failed.summary.seed_committed, failed.summary.seed_failed, failed.summary.committed], [0, 1, 0]);
+      assert.deepEqual(failed.summary.unstarted, ['edge']);
+      assert.deepEqual(await readFile(ambiguous), data, 'publication can survive a failed sender process');
+      assert.equal(failed.events.filter(row => row.type === 'send').length, 1);
+      assert.ok(!failed.events.some(row => row.type === 'descriptor' || row.type === 'unexpected'));
+      assert.match(failed.rows.find(row => row.event === 'atp_fleet_seed').error, /status 23/);
+
+      const recovered = await run(ambiguous);
+      assert.equal(recovered.status, 0, recovered.stderr + recovered.stdout);
+      assert.deepEqual([recovered.summary.seed_committed, recovered.summary.seed_already_present, recovered.summary.seed_failed], [0, 1, 0]);
+      assert.equal(recovered.events.filter(row => row.type === 'descriptor').length, 1);
+      assert.ok(!recovered.events.some(row => ['send', 'receive'].includes(row.type)));
+      assert.ok((await events()).filter(row => row.type === 'ssh').every(row => row.first === 'StrictHostKeyChecking=yes'));
+      assert.deepEqual(await readFile(source), data);
+    });
+  });

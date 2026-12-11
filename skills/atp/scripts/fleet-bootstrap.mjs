@@ -1,0 +1,162 @@
+import { createHash } from 'node:crypto';
+import { constants, createWriteStream } from 'node:fs';
+import { access, chmod, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+// Only a state returned by this module can authorize removal of a snapshot.
+// Keeping the owned path separately also prevents callers from redirecting
+// cleanup by modifying the returned fields.
+const snapshots = new WeakMap();
+const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
+
+async function findSsh(signal) {
+  for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(delimiter)) {
+    signal?.throwIfAborted();
+    const candidate = resolve(directory || '.', 'ssh');
+    try {
+      if (!(await stat(candidate)).isFile()) continue;
+      await access(candidate, constants.X_OK);
+      return await realpath(candidate);
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
+    }
+  }
+  throw new Error('cannot find an executable ssh on the controller PATH');
+}
+
+export async function removeSnapshot(state) {
+  if (state == null) return;
+  if (!snapshots.has(state)) throw new Error('refusing to remove an unowned bootstrap snapshot');
+  const directory = snapshots.get(state);
+  if (directory == null) return;
+  await rm(directory, { recursive: true, force: true });
+  snapshots.set(state, null);
+}
+
+export async function prepareSnapshot(source, targetBasename, expectedSha, signal) {
+  signal?.throwIfAborted();
+  if (process.platform === 'win32' || !Number.isInteger(constants.O_NOFOLLOW)) {
+    throw new Error('local fleet bootstrap requires a POSIX controller with no-follow file opens');
+  }
+  if (typeof source !== 'string' || !source || source.includes('\0')) {
+    throw new Error('--source must name a local regular file');
+  }
+  if (typeof targetBasename !== 'string' || !targetBasename || ['.', '..'].includes(targetBasename)
+      || /[/\\\x00-\x1f\x7f]/.test(targetBasename)) {
+    throw new Error('bootstrap target must have one regular-file basename');
+  }
+  if (typeof expectedSha !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
+    throw new Error('bootstrap requires a pinned SHA-256');
+  }
+  const ssh = await findSsh(signal);
+  let input, state;
+  try {
+    signal?.throwIfAborted();
+    // O_NONBLOCK lets fstat reject a FIFO or device without waiting for a
+    // writer. O_NOFOLLOW rejects a symlink at the opened source itself.
+    input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!(await input.stat()).isFile()) throw new Error('--source must be a regular file, not a directory or special file');
+    signal?.throwIfAborted();
+    const directory = await mkdtemp(join(tmpdir(), 'atp-fleet-bootstrap-'));
+    state = { directory, file: join(directory, 'payload', targetBasename), bytes: 0,
+      sshPath: join(directory, 'bin') };
+    snapshots.set(state, directory);
+    await chmod(directory, 0o700);
+    await mkdir(join(directory, 'payload'), { mode: 0o700 });
+    await mkdir(state.sshPath, { mode: 0o700 });
+    signal?.throwIfAborted();
+    const hash = createHash('sha256');
+    const digest = new Transform({
+      transform(chunk, encoding, callback) {
+        const bytes = state.bytes + chunk.length;
+        if (!Number.isSafeInteger(bytes)) {
+          callback(new Error('local bootstrap source exceeds the supported byte count'));
+          return;
+        }
+        state.bytes = bytes;
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
+    await pipeline(input.createReadStream(), digest,
+      createWriteStream(state.file, { flags: 'wx', mode: 0o600 }), { signal });
+    await input.close();
+    input = undefined;
+    if (hash.digest('hex') !== expectedSha.toLowerCase()) {
+      throw new Error('local --source SHA-256 does not match the pinned artifact');
+    }
+    await chmod(state.file, 0o400);
+    // ATP currently supplies accept-new before its raw SSH options. OpenSSH
+    // keeps the first value, so enforce fleet policy before ATP's arguments.
+    // Resolve the original executable before installing this private PATH shim.
+    const strict = ['-T', '-x', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none', '-o', 'ControlPersist=no', '-o', 'ConnectTimeout=15',
+      '-o', 'ForwardX11=no', '-o', 'PermitLocalCommand=no', '-o', 'RequestTTY=no',
+      '-o', 'RemoteCommand=none'];
+    await writeFile(join(state.sshPath, 'ssh'), '#!/bin/sh\nexec '
+      + [ssh, ...strict].map(shellQuote).join(' ') + ' "$@"\n', { flag: 'wx', mode: 0o700 });
+    signal?.throwIfAborted();
+    return Object.freeze(state);
+  } catch (error) {
+    const cleanup = [];
+    if (input) {
+      try { await input.close(); } catch (failure) { cleanup.push(failure); }
+    }
+    try { await removeSnapshot(state); } catch (failure) { cleanup.push(failure); }
+    if (cleanup.length) {
+      throw new AggregateError([error, ...cleanup], error.message
+        + '; local snapshot cleanup failed: ' + cleanup.map(failure => failure.message).join('; '));
+    }
+    throw error;
+  }
+}
+
+export function bootstrapCommand(config, snapshot, host) {
+  return { command: config.localAtp ?? 'atp', args: ['send', '--ssh-stdio', '--transport', 'tcp',
+    '--no-delta', '--remote-shell', 'posix', '--remote-atp', config.atp,
+    '--', snapshot.file, host + ':' + config.directory] };
+}
+
+export function parseReport(output) {
+  const report = JSON.parse(output);
+  // JSON.parse keeps the last duplicate key. A contradictory receipt or a
+  // forged pre-transfer rejection must not become successful by key order.
+  const objects = [];
+  let previous;
+  for (const [token] of output.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]:]/g)) {
+    if (token === '{') objects.push(new Set());
+    else if (token === '[') objects.push(null);
+    else if (token === '}' || token === ']') objects.pop();
+    else if (token === ':') {
+      const key = JSON.parse(previous);
+      const keys = objects.at(-1);
+      if (keys.has(key)) throw new Error('duplicate JSON field in ATP report: ' + key);
+      keys.add(key);
+    }
+    previous = token;
+  }
+  return report;
+}
+
+export function verifiedBootstrapReceipt(output, bytes) {
+  const report = parseReport(output);
+  const hex = (value, length) => typeof value === 'string'
+    && value.length === length && /^[0-9a-f]+$/.test(value);
+  if (!report || typeof report !== 'object' || Array.isArray(report)
+      || report.event !== 'atp_send' || report.transport !== 'tcp' || report.path !== 'ssh-stdio'
+      || !['committed', 'sha_ok', 'merkle_ok'].every(field => report[field] === true)
+      || !['error', 'reason', 'receipt_error', 'cleanup_error', 'post_receive_error',
+        'ssh_receiver_error', 'ssh_tunnel_error'].every(field => report[field] == null)
+      || ['receiver', 'receipt', 'missing'].some(field => Object.hasOwn(report, field))
+      || !Number.isSafeInteger(bytes) || bytes < 0 || report.bytes_sent !== bytes
+      || report.files !== 1 || report.symbols_sent !== 0 || report.feedback_rounds !== 0
+      || !hex(report.transfer_id, 32) || !hex(report.merkle_root, 64)
+      || report.peer !== '127.0.0.1:0') {
+    throw new Error('sender did not confirm a complete verified SSH-stdio bootstrap');
+  }
+  return { transfer_id: report.transfer_id, bytes_sent: report.bytes_sent, merkle_root: report.merkle_root };
+}

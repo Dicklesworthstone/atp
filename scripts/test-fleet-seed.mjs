@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { distribute, fleetOptions, inspectedArtifact, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
+import { distribute, fleetOptions, inspectedArtifact, seedFleet, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
@@ -295,6 +295,210 @@ test('resume of a complete fleet makes no transfers and cancellation drains prob
   assert.equal(rows.length, 1);
 });
 
+function minimumReceipt(donor, minimum, skipped = []) {
+  const report = JSON.parse(receipt(donor));
+  report.minimum_donors = minimum;
+  report.donors = report.donors.map(leg => skipped.includes(leg.host)
+    ? { host: leg.host, stage: 'launch', exit_ok: false, error: 'donor unavailable' }
+    : { ...leg, transport: 'ssh', exit_ok: true });
+  report.receiver.enrolled_donors -= skipped.length;
+  return report;
+}
+
+test('minimum donor receipts bind the threshold, launched SSH legs and exact skipped outcomes', () => {
+  const donors = ['a', 'b', 'c'];
+  const report = minimumReceipt(donors, 2, ['c']);
+  // The reference donor can provide its descriptor and then fail to launch.
+  assert.equal(report.descriptor_host, 'c');
+  const confirmed = verifiedReceipt(JSON.stringify(report), donors, digest, 2);
+  assert.equal(confirmed.enrolled_donors, 2);
+  assert.deepEqual(confirmed.skipped_donors.map(leg => leg.host), ['c']);
+  assert.throws(() => verifiedReceipt(JSON.stringify(report), donors, digest));
+  report.donors[0].exit_ok = false;
+  assert.equal(verifiedReceipt(JSON.stringify(report), donors, digest, 2).bytes_received, 80);
+
+  for (const edit of [
+    r => { delete r.minimum_donors; }, r => { r.minimum_donors = 1; },
+    r => { r.receiver.enrolled_donors = 1; }, r => { r.receiver.enrolled_donors = 3; },
+    r => { r.receiver.enrolled_donors = 2.5; }, r => { r.receiver.enrolled_donors = '2'; },
+    r => { r.donors[2].stage = 'after_commit'; }, r => { r.donors[2].exit_ok = true; },
+    r => { r.donors[2].error = ''; }, r => { r.donors[2].error = null; },
+    r => { r.donors[2].report = { committed: true }; },
+    r => { r.donors[2].ssh_tunnel = r.donors[0].ssh_tunnel; },
+    r => { r.donors[0].transport = 'ip'; }, r => { delete r.donors[0].transport; },
+    r => { r.donors[0].ssh_tunnel.symbol_transport = 'udp'; },
+    r => { r.donors[2].host = 'unrequested'; },
+  ]) {
+    const invalid = minimumReceipt(donors, 2, ['c']);
+    edit(invalid);
+    assert.throws(() => verifiedReceipt(JSON.stringify(invalid), donors, digest, 2), /committed pull/);
+  }
+  for (const minimum of [0, -1, 4, 1.5, '2', null]) {
+    assert.throws(() => verifiedReceipt(JSON.stringify(report), donors, digest, minimum));
+  }
+  for (const minDonors of ['0', '-1', '1.5', '3', '9007199254740993']) {
+    assert.throws(() => fleetOptions({ ...options, donorsPerTransfer: '2', minDonors }, ['r']));
+  }
+  for (const bwlimit of ['0', '-1', '1.5', '9007199254740992', '1e6']) {
+    assert.throws(() => fleetOptions({ ...options, bwlimit }, ['r']));
+  }
+  assert.equal(fleetOptions({ ...options, bwlimit: '9007199254740991' }, ['r']).bwlimit,
+    Number.MAX_SAFE_INTEGER);
+  assert.equal(fleetOptions(options, ['r']).minDonors, undefined);
+});
+
+test('minimum donor scheduling reserves complete groups and waits for active capacity', async () => {
+  const seeds = ['a', 'b', 'c', 'd', 'e'];
+  const config = fleetOptions({ ...options, seed: seeds, jobs: '3', donorsPerTransfer: '4', minDonors: '2' },
+    ['first', 'second', 'third', 'fourth']);
+  const uploading = new Set(), groups = new Map(), promoted = new Set(seeds);
+  let releaseFirst;
+  const holdFirst = new Promise(resolve => { releaseFirst = resolve; });
+  const result = await distribute(config, async (_, donor, recipient) => {
+    const hosts = [].concat(donor);
+    assert.ok(hosts.length >= 2 && hosts.length <= 4);
+    assert.ok(hosts.every(host => promoted.has(host) && !uploading.has(host)));
+    hosts.forEach(host => uploading.add(host));
+    groups.set(recipient, hosts);
+    if (recipient === 'first') await holdFirst;
+    if (recipient === 'third') releaseFirst();
+    hosts.forEach(host => uploading.delete(host));
+    return JSON.stringify(minimumReceipt(hosts, 2));
+  }, row => { if (row.receipt) promoted.add(row.recipient); });
+  assert.equal(groups.get('first').length, 3);
+  assert.equal(groups.get('second').length, 2);
+  assert.ok(groups.get('third').includes('second'));
+  assert.deepEqual([result.committed, result.failed, result.unstarted.length], [4, 0, 0]);
+  assert.equal(uploading.size, 0);
+
+  const insufficient = fleetOptions({ ...options, donorsPerTransfer: '3', minDonors: '2' }, ['x', 'y']);
+  const waiting = await distribute(insufficient, () => assert.fail('must not lower the minimum'), () => {});
+  assert.deepEqual(waiting.unstarted, ['x', 'y']);
+  assert.match(waiting.unstarted_reason, /at least 2.*only 1/);
+  const resumed = await distribute({ ...insufficient, resume: true }, (_, donor) => {
+    assert.deepEqual(donor, ['seed', 'x']);
+    return JSON.stringify(minimumReceipt(donor, 2));
+  }, () => {}, undefined, (_, host) => host === 'x' ? descriptor() : missing());
+  assert.deepEqual([resumed.already_present, resumed.committed, resumed.unstarted.length], [1, 1, 0]);
+});
+
+test('cancellation drains started donor groups without lowering the minimum or starting waiting hosts', async () => {
+  const config = fleetOptions({ ...options, seed: ['a', 'b', 'c', 'd'], jobs: '2',
+    donorsPerTransfer: '3', minDonors: '2' }, ['first', 'second', 'waiting']);
+  const controller = new AbortController(), started = [];
+  let drained = false;
+  const result = await distribute(config, async (_, donor, recipient) => {
+    started.push(recipient);
+    assert.equal(donor.length, 2);
+    if (recipient === 'first') {
+      controller.abort();
+      return JSON.stringify(minimumReceipt(donor, 2));
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+    drained = true;
+    throw new Error('cancelled');
+  }, () => {}, controller.signal);
+  assert.equal(drained, true);
+  assert.deepEqual(started, ['first', 'second']);
+  assert.deepEqual([result.committed, result.failed, result.unstarted], [1, 1, ['waiting']]);
+  assert.equal(result.unstarted_reason, undefined);
+});
+
+test('minimum donor CLI cascades real fixture bytes, forwards bandwidth, and rejects unsafe subsets', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-minimum-'));
+  const atp = join(dir, 'atp'), attempts = join(dir, 'attempts');
+  const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+  const leaf = 'release.bin', file = '/srv/releases/' + leaf;
+  const bytes = Buffer.from(Array.from({ length: 32971 }, (_, index) => index % 241));
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  for (const host of ['a', 'b', 'offline', 'one', 'two', 'three']) mkdirSync(join(dir, host));
+  for (const host of ['a', 'b']) writeFileSync(join(dir, host, leaf), bytes);
+  writeFileSync(attempts, '');
+  writeFileSync(join(dir, 'ssh'), '#!/bin/sh\nset -eu\nwhile [ "$1" != -- ]; do shift; done\nshift\nexport TEST_RECEIVER="$1"\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+  writeFileSync(atp, [
+    '#!/usr/bin/env node',
+    "const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');",
+    'const a=process.argv.slice(2), arg=k=>a[a.indexOf(k)+1], root=process.env.TEST_ROOT, mode=process.env.TEST_CASE;',
+    'const hosts=arg("--donors").split(","), recipient=process.env.TEST_RECEIVER, pin=arg("--expect-file-sha256");',
+    'if(a[0]!=="bond-pull"||arg("--min-donors")!=="2"||arg("--bwlimit")!=="2048"||arg("--transport")!=="ssh") process.exit(31);',
+    'fs.appendFileSync(path.join(root,"attempts"),JSON.stringify({recipient,hosts})+"\\n");',
+    'if(mode==="cancel"){setTimeout(()=>{},10000);}else if(mode==="rejected"){',
+    '  console.log(JSON.stringify({event:"atp_bond_pull_preflight_failed",phase:"reference_preflight",receiver_started:false,',
+    '    source:a.at(-2),expected_file_sha256:pin,donor_hosts:hosts,failed_donor_hosts:hosts.slice(0,2)}));process.exitCode=1;',
+    '}else{',
+    '  const live=hosts.filter(host=>host!=="offline"), copies=live.map(host=>fs.readFileSync(path.join(root,host,path.basename(a.at(-2)))));',
+    '  if(live.length<2||copies.some(content=>crypto.createHash("sha256").update(content).digest("hex")!==pin)) process.exit(32);',
+    '  fs.writeFileSync(path.join(root,recipient,path.basename(a.at(-2))),copies[0]);',
+    '  const donors=hosts.map(host=>host==="offline"?{host,stage:"reference_preflight",exit_ok:false,error:"offline"}:',
+    '    {host,transport:"ssh",exit_ok:true,ssh_tunnel:{live_forward_wired:true,symbol_transport:"control-stream"}});',
+    '  const report={event:"atp_bond_pull",transport:"rq",transport_preference:"ssh",donor_hosts:hosts,minimum_donors:2,',
+    '    descriptor_host:live[0],verified_file_sha256:pin,donors,receiver:{event:"atp_bond_receive",transport:"rq",committed:true,',
+    '    files:1,enrolled_donors:live.length,bytes_received:copies[0].length,transfer_id:"ab".repeat(16)}};',
+    '  if(mode==="wrong-minimum") report.minimum_donors=1;',
+    '  if(mode==="over-enrolled") report.receiver.enrolled_donors=hosts.length;',
+    '  if(mode==="bad-skip") donors.find(leg=>leg.stage).stage="after_commit";',
+    '  if(mode==="bad-transport") donors.find(leg=>leg.ssh_tunnel).transport="ip";',
+    '  console.log(JSON.stringify(report));',
+    '}',
+  ].join('\n'), { mode: 0o700 });
+  const args = [script, '--atp', atp, '--seed', 'offline', '--seed', 'a', '--seed', 'b',
+    '--file', file, '--sha256', sha256, '--jobs', '1', '--donors-per-transfer', '3', '--min-donors', '2', '--bwlimit', '2048'];
+  const env = { ...process.env, PATH: dir + ':' + process.env.PATH, TEST_ROOT: dir };
+  const run = (mode, targets = ['one']) => spawnSync(process.execPath, [...args, ...targets], {
+    encoding: 'utf8', timeout: 15000, env: { ...env, TEST_CASE: mode },
+  });
+  const result = run('success', ['one', 'two', 'three']);
+  assert.equal(result.status, 0, result.stderr);
+  const outcomes = result.stdout.trim().split('\n').map(JSON.parse);
+  assert.equal(outcomes.at(-1).committed, 3);
+  assert.equal(outcomes[0].receipt.enrolled_donors, 2);
+  assert.ok(outcomes.slice(0, -1).every(row => row.receipt.enrolled_donors >= 2));
+  assert.ok(outcomes.some(row => row.donors?.includes('one')));
+  for (const host of ['one', 'two', 'three']) assert.deepEqual(readFileSync(join(dir, host, leaf)), bytes);
+
+  for (const mode of ['wrong-minimum', 'over-enrolled', 'bad-skip', 'bad-transport', 'rejected']) {
+    writeFileSync(attempts, '');
+    const rejected = run(mode);
+    assert.equal(rejected.status, 1, mode + ': ' + rejected.stderr);
+    const summary = JSON.parse(rejected.stdout.trim().split('\n').at(-1));
+    assert.deepEqual([summary.committed, summary.failed], [0, 1]);
+    assert.equal(readFileSync(attempts, 'utf8').trim().split('\n').length, 1);
+    if (mode === 'rejected') assert.match(rejected.stdout, /fewer than 2 eligible donors/);
+  }
+  const insufficient = spawnSync(process.execPath, [script, '--seed', 'a', '--file', file,
+    '--sha256', sha256, '--donors-per-transfer', '3', '--min-donors', '2', 'one', 'two'], {
+    encoding: 'utf8', timeout: 5000, env,
+  });
+  assert.equal(insufficient.status, 1, insufficient.stderr);
+  const summary = JSON.parse(insufficient.stdout.trim());
+  assert.deepEqual(summary.unstarted, ['one', 'two']);
+  assert.match(summary.unstarted_reason, /at least 2.*only 1/);
+
+  writeFileSync(attempts, '');
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, [...args, 'one', 'two'], {
+    env: { ...env, TEST_CASE: 'cancel' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '', errors = '';
+  child.stdout.on('data', value => { output += value; });
+  child.stderr.on('data', value => { errors += value; });
+  const closed = new Promise(resolve => child.once('close', code => resolve(code)));
+  try {
+    const deadline = Date.now() + 5000;
+    while (!readFileSync(attempts, 'utf8')) {
+      assert.ok(Date.now() < deadline, 'cancel fixture did not start: ' + errors);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    child.kill('SIGTERM');
+    assert.equal(await closed, 1, errors);
+    const cancelled = JSON.parse(output.trim().split('\n').at(-1));
+    assert.deepEqual([cancelled.committed, cancelled.failed, cancelled.unstarted], [0, 1, ['two']]);
+    assert.equal(readFileSync(attempts, 'utf8').trim().split('\n').length, 1);
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM');
+  }
+});
+
 test('resume CLI executes real Python inspection and sends only genuinely missing files', () => {
   const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-resume-'));
   const atp = join(dir, "receiver's atp"), file = join(dir, "release's file.bin");
@@ -366,6 +570,145 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
   assert.equal(unavailable.status, 1);
   assert.match(unavailable.stdout, /SSH inspection failed/);
   assert.deepEqual(readFileSync(file), bytes);
+});
+
+function bootstrapReceipt(bytes = 80) {
+  return JSON.stringify({ event: 'atp_send', transport: 'tcp', path: 'ssh-stdio',
+    committed: true, sha_ok: true, merkle_ok: true, files: 1, bytes_sent: bytes,
+    symbols_sent: 0, feedback_rounds: 0, transfer_id: '12'.repeat(16),
+    merkle_root: '34'.repeat(32), peer: '127.0.0.1:0' });
+}
+
+test('local bootstrap verifies every seed and starts the cascade only from proven copies', async () => {
+  const seeds = ['present', 'new', 'conflict', 'denied', 'late', 'badproof', 'wrongsize'];
+  const config = fleetOptions({ ...options, source: '/local/original', seed: seeds, jobs: '2' }, ['r1', 'r2']);
+  const rows = [], sent = [], donors = [], copied = new Set();
+  let active = 0, peak = 0, cleaned = false;
+  const snapshot = { bytes: 80 };
+  const result = await seedFleet(config, (_, donor) => {
+    assert.equal(cleaned, true, 'local staging is retired before recipient work starts');
+    donors.push(donor); return receipt(donor);
+  }, row => rows.push(row), undefined, {
+    prepare: async (source, name, pin) => {
+      assert.deepEqual([source, name, pin], ['/local/original', 'archive', digest]);
+      return snapshot;
+    },
+    probe: async (_, host) => {
+      active++; peak = Math.max(peak, active);
+      await new Promise(resolve => setTimeout(resolve, 2));
+      active--;
+      if (host === 'present' || copied.has(host) && host !== 'badproof') return descriptor(config);
+      if (host === 'conflict' || copied.has(host)) return descriptor({ ...config, sha256: 'b'.repeat(64) });
+      if (host === 'wrongsize') return descriptor(config, 81);
+      if (host === 'denied') throw new Error('inspection denied');
+      return missing(config);
+    },
+    send: async (_, state, host) => {
+      assert.equal(state, snapshot);
+      active++; peak = Math.max(peak, active);
+      sent.push(host);
+      await new Promise(resolve => setTimeout(resolve, 2));
+      active--; copied.add(host);
+      if (host === 'late') throw new Error('SSH disconnected after publication');
+      return bootstrapReceipt();
+    },
+    cleanup: async state => { assert.equal(state, snapshot); assert.equal(active, 0); cleaned = true; },
+  });
+  assert.equal(peak, 2);
+  assert.deepEqual(sent.sort(), ['badproof', 'late', 'new']);
+  assert.ok(donors.every(host => ['present', 'new', 'r1'].includes(host)));
+  assert.deepEqual([result.seed_committed, result.seed_already_present, result.seed_failed,
+    result.seed_unstarted.length, result.committed, result.failed], [1, 1, 5, 0, 2, 0]);
+  assert.equal(new Set(rows.filter(r => r.event === 'atp_fleet_seed').map(r => r.seed)).size, seeds.length);
+});
+
+test('reconciliation can recover a donor after every bootstrap seed fails without trusting the old seed', async () => {
+  const config = fleetOptions({ ...options, source: '/local/source', resume: true }, ['cached', 'fresh']);
+  const result = await seedFleet(config, (_, donor) => {
+    assert.equal(donor, 'cached'); return receipt(donor);
+  }, () => {}, undefined, {
+    prepare: async () => ({ bytes: 80 }), cleanup: async () => {},
+    probe: async (_, host) => host === 'seed' ? descriptor({ ...config, sha256: 'b'.repeat(64) })
+      : host === 'cached' ? descriptor(config) : missing(config),
+    send: () => assert.fail('an existing conflicting seed must not be overwritten'),
+  });
+  assert.deepEqual([result.seed_failed, result.seed_committed, result.already_present, result.committed], [1, 0, 1, 1]);
+  assert.deepEqual(result.unstarted, []);
+});
+
+test('bootstrap cancellation stops phase transitions and drains parallel uploads before removing staging', async () => {
+  for (const phase of ['before-upload', 'before-verify', 'parallel']) {
+    const controller = new AbortController(), started = [], inspected = [];
+    const config = fleetOptions({ ...options, seed: ['a', 'b', 'c'], source: '/local/source',
+      jobs: phase === 'parallel' ? '2' : '1' }, ['recipient']);
+    let active = 0, cleaned = false;
+    const result = await seedFleet(config, () => assert.fail('cancelled rollout must not start recipient pulls'),
+      () => {}, controller.signal, {
+        prepare: async () => ({ bytes: 80 }),
+        probe: async (_, host) => {
+          inspected.push(host);
+          if (phase === 'before-upload') controller.abort();
+          return missing(config);
+        },
+        send: async (_, state, host, signal) => {
+          started.push(host);
+          if (phase === 'before-verify') { controller.abort(); return bootstrapReceipt(); }
+          active++;
+          await new Promise(resolve => {
+            signal.addEventListener('abort', () => setTimeout(resolve, 5), { once: true });
+            if (active === 2) controller.abort();
+          });
+          active--;
+          throw new Error('upload cancelled');
+        },
+        cleanup: async () => { assert.equal(active, 0); cleaned = true; },
+      });
+    assert.equal(cleaned, true);
+    assert.equal(started.length, phase === 'before-upload' ? 0 : phase === 'parallel' ? 2 : 1);
+    assert.equal(inspected.length, phase === 'parallel' ? 2 : 1, 'no post-upload verification starts after abort');
+    assert.equal(result.seed_failed, phase === 'parallel' ? 2 : 1);
+    assert.equal(result.seed_unstarted.length + result.seed_failed, 3);
+    assert.deepEqual(result.unstarted, ['recipient']);
+  }
+});
+
+test('unexpected reporting failure cancels active bootstrap workers before snapshot cleanup', async () => {
+  const config = fleetOptions({ ...options, seed: ['present', 'uploading'], source: '/local/source', jobs: '2' }, ['recipient']);
+  let active = false, drained = false, cleaned = false;
+  await assert.rejects(seedFleet(config, () => assert.fail('no recipient work after reporting failure'),
+    () => { throw new Error('reporting failed'); }, undefined, {
+      prepare: async () => ({ bytes: 80 }),
+      probe: async (_, host) => host === 'present' ? descriptor(config) : missing(config),
+      send: async (_, snapshot, host, signal) => {
+        active = true;
+        await new Promise(resolve => signal.addEventListener('abort', () => setTimeout(resolve, 5), { once: true }));
+        active = false; drained = true;
+        throw new Error('cancelled');
+      },
+      cleanup: async () => { assert.equal(active, false); assert.equal(drained, true); cleaned = true; },
+    }), /reporting failed/);
+  assert.equal(cleaned, true);
+});
+
+test('source validation errors remain local and seed-only rollouts have explicit failure accounting', async () => {
+  assert.throws(() => fleetOptions(options, []));
+  for (const source of ['', false, '/bad\nsource']) {
+    assert.throws(() => fleetOptions({ ...options, source }, []));
+  }
+  assert.throws(() => fleetOptions({ ...options, localAtp: 'atp' }, ['r']));
+  for (const localAtp of ['', '-invalid', 'bad\ncommand']) {
+    assert.throws(() => fleetOptions({ ...options, source: '/local/source', localAtp }, []));
+  }
+  const config = fleetOptions({ ...options, source: '/local/source' }, []), rows = [];
+  const result = await seedFleet(config, () => assert.fail('no transfer after bad source'), row => rows.push(row), undefined, {
+    prepare: async () => { throw new Error('SHA-256 mismatch'); },
+    probe: () => assert.fail('no SSH before validating source'),
+    send: () => assert.fail('no upload after bad source'),
+  });
+  assert.match(result.error, /SHA-256 mismatch/);
+  assert.deepEqual(result.seed_unstarted, ['seed']);
+  assert.deepEqual(result.unstarted, []);
+  assert.equal(rows[0].event, 'atp_fleet_prepare_failed');
 });
 
 test('command line drives receiver-to-donor copies with a quoted executable and artifact name', () => {
