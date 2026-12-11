@@ -119,6 +119,35 @@ native build tools and outbound access on each host, rebuild matching versions,
 and report the source revision and features with the installed version. Run the
 transfer smoke test afterward; a successful install does not prove connectivity.
 
+## Distribute a pinned artifact across a fleet
+
+Use `scripts/fleet-seed.mjs` from a Linux/macOS controller with Node.js 20+
+and matching ATP source builds on participating hosts. Supply an absolute
+regular-file path, the SHA-256 from the release record, and explicit recipients:
+
+```bash
+node scripts/fleet-seed.mjs --seed build@seed \
+  --file /srv/releases/release.tar --sha256 "$RELEASE_SHA256" \
+  --jobs 4 deploy@edge1 deploy@edge2 deploy@edge3
+```
+
+Recipients pull directly from donors; a verified successful receiver becomes
+another donor. Repeat `--seed HOST` for more initial copies, or use
+`--donors-per-transfer N` to combine free donors. Each recipient needs SSH
+access to all potential donors, including recipients promoted after completion.
+
+After interruption, first ensure remote transfers have stopped, then rerun
+the same list with `--resume`. This requires Python 3 on recipients. Fresh
+read-only inspection skips exact matching regular files and admits those hosts
+as donors. Only explicit missing paths receive a new transfer; mismatches,
+links, permission errors, unsupported binaries, and disconnected inspections
+fail without transferring to that recipient. The final JSON counts newly
+`committed` and verified `already_present` recipients separately, plus `failed`
+and `unstarted`. Keep donors immutable and destination paths under exclusive
+access throughout the rollout. This reuses whole artifacts, not partial ranges.
+`--timeout SECONDS` bounds each SSH operation; cancellation drains local SSH
+and proxy process groups, but cannot guarantee remote work has stopped.
+
 ## Release compatibility
 
 - The v0.3.8 release packages seven platform binaries. Check `atp --version`

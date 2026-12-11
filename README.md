@@ -927,7 +927,7 @@ verification command above checks all three transport tiers after a build.
 
 ### Distribute a pinned artifact across an SSH fleet
 
-Start with one host that has the release file. From a controller running Node.js 20 or later, supply the SHA-256 from your release record and the hosts that need a copy:
+Start with one host that has the release file. From a Linux or macOS controller running Node.js 20 or later, supply the SHA-256 from your release record and the hosts that need a copy:
 
 ```bash
 node skills/atp/scripts/fleet-seed.mjs \
@@ -938,6 +938,18 @@ node skills/atp/scripts/fleet-seed.mjs \
 Each recipient pulls the regular file into the same absolute path using `atp bond-pull --expect-file-sha256`. ATP checks the donor's advertised filename and digest before starting and verifies the staged bytes before publishing. Once the controller receives a successful exit and a matching commit receipt over the requested SSH route, that recipient can serve the next host. Each donor supplies one recipient at a time, up to `--jobs` transfers across the fleet. If more hosts already have the same artifact, repeat `--seed HOST` to put them to work immediately. `--donors-per-transfer 2` lets a recipient combine two free donors. The scheduler reserves upload slots for other waiting recipients first. Promotion requires every requested donor to enroll and use the SSH control stream. The payload travels between the two hosts. The controller records one JSON result per recipient and a final count, and exits unsuccessfully if a recipient failed or was left unstarted.
 
 Install the pinned ATP source build on all participating Unix hosts. Use `--atp /path/to/atp` if needed. The controller needs noninteractive SSH access and known host keys for the recipients. Each recipient needs its own SSH access to potential donors, including promoted recipients, plus write access to its destination. Donors must permit SSH remote port forwarding to loopback. Supply SSH aliases consistently across hosts. The controller disables SSH agent forwarding. If ATP explicitly reports that donor discovery failed before the receiver started, the controller can try a different donor for that recipient. Check `atp_fleet_preflight_failed` events for the rejected donor names. A later SSH disconnect can leave the file already published. In that case, the controller records the failure and leaves the recipient out of the donor pool.
+
+To continue an interrupted rollout, repeat the original recipient list and add `--resume`. This mode also requires Python 3 on each recipient:
+
+```bash
+node skills/atp/scripts/fleet-seed.mjs \
+  --seed build@seed --file /srv/releases/release.tar --sha256 "$RELEASE_SHA256" \
+  --resume --jobs 4 deploy@edge1 deploy@edge2 deploy@edge3 deploy@edge4
+```
+
+Before transferring, the controller inspects recipients with up to `--jobs` concurrent SSH commands. A fresh ATP descriptor must identify the exact regular file, name, size, and pinned digest. Matching recipients report `status: "already_present"`, skip the transfer, and become additional donors. Only an explicit missing-path result authorizes a new copy. A different digest, link, directory, inaccessible path, missing dependency, or failed SSH inspection reports a failure and leaves that recipient untouched; healthy recipients can still proceed. If every recipient already has the artifact, the run performs no transfers. The final JSON separates `committed`, `already_present`, `failed`, and `unstarted`, covering every requested recipient exactly once. Existing copies are verified from their current contents; old controller receipts are not needed.
+
+Keep the artifact immutable on donor hosts and give the rollout exclusive access to destination paths until it finishes. Inspection and publication are separate operations, so another writer changing a path between them can invalidate the observation. `--resume` reuses complete files; it does not continue partial byte ranges. `--timeout SECONDS` bounds each inspection or pull separately. Cancellation stops new scheduling; both cancellation and per-command timeout drain the affected local SSH process groups, including ordinary proxy descendants. Other recipients can continue after a timeout. A remote transfer may outlive its SSH connection; inspect it and ensure the destination is idle before rerunning with `--resume`.
 
 ### Prepare a piped upload for later delivery (Unix source builds)
 

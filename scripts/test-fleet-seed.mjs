@@ -2,14 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { distribute, fleetOptions, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
+import { distribute, fleetOptions, inspectedArtifact, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
+function descriptor(config = options, size = 80) {
+  const name = config.file.slice(config.file.lastIndexOf('/') + 1);
+  return JSON.stringify({ transfer_id: 'a1'.repeat(16), root_name: name, is_directory: false,
+    total_bytes: size, merkle_root_hex: '12'.repeat(32),
+    metadata: { version: 1, commitment_hex: '34'.repeat(32), entries: [] },
+    entries: [{ index: 0, rel_path: name, size, sha256_hex: config.sha256 }],
+    symbol_size: 1400, max_block_size: 524288, auth_key_id: 'rq-auth-sha256:0123456789abcdef' });
+}
+const missing = (config = options) => JSON.stringify({ event: 'atp_fleet_missing',
+  source: config.file, expected_file_sha256: config.sha256, missing: true });
 function receipt(donor) {
   const hosts = Array.isArray(donor) ? donor : [donor];
   return JSON.stringify({
@@ -192,6 +202,172 @@ test('all available seeds serve independent recipients before any extra donor is
   }
 });
 
+test('resume accepts only exact regular-file descriptors or explicit bound absence', () => {
+  const config = fleetOptions({ ...options, resume: true }, ['r']);
+  assert.equal(inspectedArtifact(descriptor(config), config).state, 'already_present');
+  assert.equal(inspectedArtifact(descriptor(config, 0), config).verification.bytes, 0);
+  assert.deepEqual(inspectedArtifact(missing(config), config), { state: 'absent' });
+  assert.throws(() => fleetOptions({ ...options, resume: 'true' }, ['r']));
+  for (const edit of [
+    r => { r.is_directory = true; }, r => { r.root_name = 'other'; },
+    r => { r.entries[0].rel_path = 'other'; }, r => { r.entries[0].sha256_hex = 'b'.repeat(64); },
+    r => { r.entries[0].index = 1; }, r => { r.entries[0].size++; },
+    r => { r.total_bytes = -1; }, r => { r.total_bytes = 2 ** 53; },
+    r => { r.entries.push(r.entries[0]); }, r => { r.entries = {}; },
+    r => { delete r.metadata; }, r => { r.metadata.entries.push({ kind: 'symlink' }); },
+    r => { r.metadata.directories = { entries: [] }; }, r => { r.metadata.version = 2; },
+    r => { r.metadata.commitment_hex = 'not-a-commitment'; },
+    r => { r.transfer_id = 'x'.repeat(32); }, r => { r.merkle_root_hex = ''; },
+    r => { r.symbol_size = 0; }, r => { r.max_block_size = 1.5; },
+    r => { delete r.auth_key_id; }, r => { r.error = 'failed'; },
+    r => { r.entries[0].sha_ok = false; }, r => { r.missing = true; },
+    r => { r.receiver = { committed: false }; }, r => { r.receipt = {}; },
+  ]) {
+    const r = JSON.parse(descriptor(config)); edit(r);
+    assert.throws(() => inspectedArtifact(JSON.stringify(r), config));
+  }
+  for (const edit of [
+    r => { r.source += '.other'; }, r => { r.expected_file_sha256 = '0'.repeat(64); },
+    r => { r.missing = false; }, r => { r.error = 'denied'; },
+    r => { r.entries = []; }, r => { r.receiver = { committed: true }; },
+    r => { r.committed = true; }, r => { r.receipt = { committed: true }; },
+    r => { r.verified_file_sha256 = digest; }, r => { r.metadata = {}; },
+  ]) {
+    const r = JSON.parse(missing(config)); edit(r);
+    assert.throws(() => inspectedArtifact(JSON.stringify(r), config));
+  }
+  for (const output of ['null', '{}', descriptor() + '\n{}',
+    descriptor().replace('"is_directory":false', '"is_directory":true,"is_directory":false'),
+    missing().replace('"missing":true', '"missing":false,"missing":true')]) {
+    assert.throws(() => inspectedArtifact(output, config));
+  }
+});
+
+test('resume reuses verified hosts as donors, bounds probes and never transfers to conflicted hosts', async () => {
+  const hosts = ['present', 'missing1', 'mismatch', 'unavailable', 'missing2', 'missing3'];
+  const config = fleetOptions({ ...options, resume: true, jobs: '2' }, hosts);
+  const rows = [], pulls = [], probing = new Set();
+  let peak = 0, probes = 0;
+  async function probe(_, host) {
+    probing.add(host);
+    peak = Math.max(peak, probing.size);
+    await new Promise(resolve => setTimeout(resolve, 3));
+    probing.delete(host);
+    probes++;
+    if (host === 'present') return descriptor(config);
+    if (host === 'mismatch') return descriptor({ ...config, sha256: 'b'.repeat(64) });
+    if (host === 'unavailable') throw new Error('inspection denied');
+    return missing(config);
+  }
+  const result = await distribute(config, (_, donor, host) => {
+    assert.equal(probes, hosts.length);
+    assert.equal(probing.size, 0);
+    pulls.push({ donor, host });
+    return receipt(donor);
+  }, row => rows.push(row), undefined, probe);
+  assert.equal(peak, 2);
+  assert.deepEqual(pulls.map(p => p.host), ['missing1', 'missing2', 'missing3']);
+  assert.ok(pulls.some(p => p.donor === 'present'));
+  assert.ok(!pulls.some(p => ['mismatch', 'unavailable'].includes(p.donor)));
+  assert.equal(rows.filter(r => r.status === 'already_present').length, 1);
+  assert.deepEqual([result.committed, result.already_present, result.failed, result.unstarted.length], [3, 1, 2, 0]);
+  assert.equal(new Set(rows.map(row => row.recipient)).size, hosts.length);
+});
+
+test('resume of a complete fleet makes no transfers and cancellation drains probes before returning', async () => {
+  const config = fleetOptions({ ...options, resume: true, jobs: '2' }, ['one', 'two', 'three', 'four']);
+  const neverPull = () => assert.fail('a reused or uninspected recipient must not be transferred');
+  const complete = await distribute(config, neverPull, () => {}, undefined, () => descriptor());
+  assert.deepEqual([complete.committed, complete.already_present, complete.failed], [0, 4, 0]);
+  const controller = new AbortController(), seen = [], rows = [];
+  let drained = false;
+  const interrupted = await distribute(config, neverPull, row => rows.push(row), controller.signal, async (_, host) => {
+    seen.push(host);
+    if (host === 'one') { controller.abort(); return missing(); }
+    await new Promise(resolve => setTimeout(resolve, 5));
+    drained = true;
+    return descriptor();
+  });
+  assert.equal(drained, true);
+  assert.deepEqual(seen, ['one', 'two']);
+  assert.deepEqual(interrupted.unstarted, ['one', 'three', 'four']);
+  assert.deepEqual([interrupted.committed, interrupted.already_present, interrupted.failed], [0, 1, 0]);
+  assert.equal(rows.length, 1);
+});
+
+test('resume CLI executes real Python inspection and sends only genuinely missing files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-resume-'));
+  const atp = join(dir, "receiver's atp"), file = join(dir, "release's file.bin");
+  const bytes = Buffer.from('pinned release bytes\n');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const calls = join(dir, 'calls'), auth = join(dir, 'auth');
+  const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+  writeFileSync(join(dir, 'source'), bytes);
+  writeFileSync(file, bytes);
+  writeFileSync(join(dir, 'ssh'), '#!/bin/sh\nset -eu\nwhile [ "$1" != -- ]; do shift; done\nshift\nexport TEST_RECEIVER="$1"\nexec /bin/sh -c "$2"\n', { mode: 0o700 });
+  writeFileSync(atp, [
+    '#!/usr/bin/env node',
+    "const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');",
+    'const a=process.argv.slice(2), arg=k=>a[a.indexOf(k)+1], root=process.env.TEST_ROOT;',
+    'fs.appendFileSync(path.join(root,"calls"),a[0]+"\\n");',
+    'if(a[0]==="__bond-descriptor"){',
+    '  if(a[1]!=="--rq-auth-key-stdin"||a[2]!=="--") process.exit(41);',
+    '  const key=fs.readFileSync(0,"utf8");',
+    '  if(!/^[a-f0-9]{64}\\n$/.test(key)||process.argv.some(s=>s.includes(key.trim()))) process.exit(42);',
+    '  fs.appendFileSync(path.join(root,"auth"),key);',
+    '  const content=fs.readFileSync(a.at(-1)), name=path.basename(a.at(-1));',
+    '  const hash=crypto.createHash("sha256").update(content).digest("hex");',
+    '  console.log(JSON.stringify({transfer_id:"ab".repeat(16),root_name:name,is_directory:false,total_bytes:content.length,',
+    '    merkle_root_hex:"cd".repeat(32),metadata:{version:1,commitment_hex:"ef".repeat(32),entries:[]},',
+    '    entries:[{index:0,rel_path:name,size:content.length,sha256_hex:hash}],symbol_size:1400,max_block_size:524288,auth_key_id:"rq-auth-sha256:0123456789abcdef"}));',
+    '}else if(a[0]==="bond-pull"){',
+    '  const hosts=arg("--donors").split(","), pin=arg("--expect-file-sha256"), content=fs.readFileSync(path.join(root,"source"));',
+    '  fs.writeFileSync(a.at(-2),content);',
+    '  console.log(JSON.stringify({event:"atp_bond_pull",transport:"rq",transport_preference:"ssh",donor_hosts:hosts,',
+    '    descriptor_host:hosts[0],verified_file_sha256:pin,donors:hosts.map(host=>({host,ssh_tunnel:{live_forward_wired:true,symbol_transport:"control-stream"}})),',
+    '    receiver:{event:"atp_bond_receive",transport:"rq",committed:true,files:1,enrolled_donors:hosts.length,bytes_received:content.length,transfer_id:"ab".repeat(16)}}));',
+    '}else process.exit(43);',
+  ].join('\n'), { mode: 0o700 });
+  const run = (source, targets = ['one'], executable = atp) => spawnSync(process.execPath, [script, '--seed', 'seed',
+    '--atp', executable, '--file', source, '--sha256', sha256, '--resume', ...targets], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: dir + ':' + process.env.PATH, TEST_ROOT: dir },
+  });
+  const result = run(file, ['one', 'two']);
+  assert.equal(result.status, 0, result.stderr);
+  const rows = result.stdout.trim().split('\n').map(JSON.parse);
+  assert.deepEqual([rows.at(-1).committed, rows.at(-1).already_present, rows.at(-1).failed], [0, 2, 0]);
+  assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['__bond-descriptor', '__bond-descriptor']);
+  const keys = readFileSync(auth, 'utf8').trim().split('\n');
+  assert.equal(new Set(keys).size, 2);
+  for (const key of keys) assert.ok(!result.stdout.includes(key) && !result.stderr.includes(key));
+
+  const absent = join(dir, 'absent.bin'), created = run(absent);
+  assert.equal(created.status, 0, created.stderr);
+  assert.deepEqual(readFileSync(absent), bytes);
+  assert.equal(JSON.parse(created.stdout.trim().split('\n').at(-1)).committed, 1);
+
+  const bad = join(dir, 'different.bin'), link = join(dir, 'linked.bin'), dangling = join(dir, 'dangling.bin');
+  const directory = join(dir, 'directory'), loop = join(dir, 'loop');
+  writeFileSync(bad, 'conflicting release');
+  symlinkSync(file, link);
+  symlinkSync(join(dir, 'nonexistent'), dangling);
+  mkdirSync(directory);
+  symlinkSync(loop, loop);
+  for (const source of [bad, link, dangling, directory, join(bad, 'nested'), join(loop, 'nested')]) {
+    const before = readFileSync(calls, 'utf8');
+    const failed = run(source);
+    assert.equal(failed.status, 1, source + ': ' + failed.stderr);
+    const outcome = JSON.parse(failed.stdout.trim().split('\n').at(-1));
+    assert.deepEqual([outcome.committed, outcome.already_present, outcome.failed], [0, 0, 1]);
+    assert.equal(readFileSync(calls, 'utf8').slice(before.length).includes('bond-pull'), false);
+  }
+  assert.equal(readFileSync(bad, 'utf8'), 'conflicting release');
+  const unavailable = run(file, ['one'], join(dir, 'missing-atp'));
+  assert.equal(unavailable.status, 1);
+  assert.match(unavailable.stdout, /SSH inspection failed/);
+  assert.deepEqual(readFileSync(file), bytes);
+});
+
 test('command line drives receiver-to-donor copies with a quoted executable and artifact name', () => {
   const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-'));
   const atp = join(dir, "receiver's atp");
@@ -254,6 +430,10 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     "  if (mode === 'wrong-pin') fail.expected_file_sha256 = '0'.repeat(64);",
     "  if (mode === 'wrong-host') fail.failed_donor_hosts = ['unrelated'];",
     "  if (mode === 'wrong-path') fail.source += '.other';",
+    "  if (mode === 'committed') fail.committed = true;",
+    "  if (mode === 'receiver') fail.receiver = { committed: true };",
+    "  if (mode === 'receipt') fail.receipt = { transfer_id: 'a1'.repeat(16) };",
+    "  if (mode === 'verified') fail.verified_file_sha256 = sha;",
     "  if (mode === 'mixed') console.log('{}');",
     "  if (mode === 'duplicate-status') { console.log(JSON.stringify(fail).replace('\"receiver_started\":false', '\"receiver_started\":true,\"receiver_started\":false')); process.exit(1); }",
     "  console.log(JSON.stringify(fail)); process.exit(mode === 'disconnect' ? 255 : 1);",
@@ -265,7 +445,8 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     "    enrolled_donors:donors.length, bytes_received:80, transfer_id:'a1'.repeat(16)}}));",
   ].join('\n');
   writeFileSync(join(dir, 'ssh'), fixture, {mode: 0o700});
-  for (const mode of ['retry', 'exhausted', 'started', 'wrong-pin', 'wrong-host', 'wrong-path', 'mixed', 'disconnect', 'duplicate-status']) {
+  for (const mode of ['retry', 'exhausted', 'started', 'wrong-pin', 'wrong-host', 'wrong-path', 'mixed', 'disconnect', 'duplicate-status',
+    'committed', 'receiver', 'receipt', 'verified']) {
     const attempts = join(dir, mode);
     const result = spawnSync(process.execPath, [script, '--seed', 'bad', '--seed', 'second',
       '--donors-per-transfer', '2', '--file', options.file, '--sha256', digest, 'recipient'], {
@@ -282,3 +463,130 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     assert.equal(rows.at(-1).failed, mode === 'retry' ? 0 : 1, mode);
   }
 });
+
+test('local SSH process groups retire proxies on completion, failure, timeout and cancellation',
+  { skip: process.platform === 'win32', timeout: 30000 }, async t => {
+    const { spawn } = await import('node:child_process');
+    const { existsSync } = await import('node:fs');
+    const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const running = pid => {
+      try {
+        process.kill(pid, 0);
+        // Orphan zombies cannot run or retain descriptors; the host's init
+        // decides when to reap them. Do not mistake one for a live proxy.
+        if (process.platform === 'linux') {
+          return !/^\d+ \(.*\) Z /.test(readFileSync('/proc/' + pid + '/stat', 'utf8'));
+        }
+        const state = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' }).stdout.trim();
+        return state !== '' && !state.startsWith('Z');
+      } catch (error) {
+        if (['ESRCH', 'ENOENT'].includes(error.code)) return false;
+        throw error;
+      }
+    };
+    const until = async (predicate, label) => {
+      const deadline = Date.now() + 4000;
+      while (!predicate()) {
+        assert.ok(Date.now() < deadline, label);
+        await pause(20);
+      }
+    };
+    const proxyCode = [
+      "const fs = require('node:fs'), marker = process.argv[1];",
+      "process.on('SIGTERM', () => {});",
+      "fs.writeFileSync(marker, JSON.stringify({pid: process.pid, parent: process.ppid}));",
+      // Fixture cleanup uses a private file, not a PID that might be recycled.
+      "setInterval(() => { if (fs.existsSync(marker + '.retire')) process.exit(0); }, 20);",
+    ].join('\n');
+    const fixture = [
+      '#!/usr/bin/env node',
+      "const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process');",
+      "const recipient = process.argv.at(-2), root = process.env.FLEET_LIFECYCLE_ROOT;",
+      "const marker = path.join(root, recipient + '.started');",
+      'const proxy = cp.spawn(process.execPath, [\'-e\', ' + JSON.stringify(proxyCode) + ', marker], {stdio: \'inherit\'});',
+      "const ready = setInterval(() => {",
+      "  if (!fs.existsSync(marker)) return;",
+      "  clearInterval(ready);",
+      "  const words = process.argv.at(-1).match(/'[^']*'/g).map(s => s.slice(1, -1));",
+      "  const donors = words[words.indexOf('--donors') + 1].split(',');",
+      "  const sha = words[words.indexOf('--expect-file-sha256') + 1];",
+      "  const mode = recipient === 'first' ? process.env.FLEET_LIFECYCLE_MODE : 'success';",
+      "  if (mode === 'timeout' || mode === 'cancel') return;",
+      "  if (mode === 'failure') { console.error('fixture SSH failure'); process.exit(23); }",
+      "  if (mode === 'stdout' || mode === 'stderr') { process[mode].write('x'.repeat(2 << 20)); return; }",
+      "  console.log(JSON.stringify({event:'atp_bond_pull', transport:'rq', transport_preference:'ssh',",
+      "    donor_hosts:donors, descriptor_host:donors[0], verified_file_sha256:sha,",
+      "    donors:donors.map(host => ({host, ssh_tunnel:{live_forward_wired:true, symbol_transport:'control-stream'}})),",
+      "    receiver:{event:'atp_bond_receive', transport:'rq', committed:true, files:1,",
+      "      enrolled_donors:donors.length, bytes_received:80, transfer_id:'1f'.repeat(16)}}));",
+      "  process.exit(0);",
+      "}, 10);",
+    ].join('\n');
+    for (const mode of ['success', 'failure', 'timeout', 'cancel', 'stdout', 'stderr']) {
+      await t.test(mode, async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-lifecycle-' + mode + '-'));
+        writeFileSync(join(dir, 'ssh'), fixture, { mode: 0o700 });
+        let controller;
+        const run = recipients => {
+          controller = spawn(process.execPath, [script, '--seed', 'seed', '--jobs', '1',
+            '--timeout', '1', '--file', options.file, '--sha256', digest, ...recipients], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, PATH: dir + ':' + process.env.PATH,
+              FLEET_LIFECYCLE_ROOT: dir, FLEET_LIFECYCLE_MODE: mode },
+          });
+          let stdout = '', stderr = '';
+          controller.stdout.on('data', chunk => { stdout += chunk; });
+          controller.stderr.on('data', chunk => { stderr += chunk; });
+          return new Promise((resolve, reject) => {
+            const deadline = setTimeout(() => {
+              controller.kill('SIGKILL');
+              reject(new Error('fleet controller did not finish within 6 seconds'));
+            }, 6000);
+            controller.on('error', error => { clearTimeout(deadline); reject(error); });
+            controller.on('close', (code, signal) => {
+              clearTimeout(deadline);
+              resolve({ code, signal, stdout, stderr });
+            });
+          });
+        };
+        const marker = recipient => join(dir, recipient + '.started');
+        try {
+          const complete = run(['first', 'later']);
+          await until(() => existsSync(marker('first')), 'SSH must start a real proxy before the assertion');
+          const first = JSON.parse(readFileSync(marker('first'), 'utf8'));
+          assert.ok(running(first.pid), 'fixture proxy was running');
+          if (mode === 'cancel') controller.kill('SIGTERM');
+          const result = await complete;
+          assert.equal(result.signal, null, result.stderr);
+          assert.equal(result.code, mode === 'success' ? 0 : 1, result.stderr);
+          const rows = result.stdout.trim().split('\n').map(line => JSON.parse(line));
+          const summary = rows.at(-1);
+          assert.equal(summary.committed, mode === 'success' ? 2 : mode === 'cancel' ? 0 : 1);
+          assert.equal(summary.failed, mode === 'success' ? 0 : 1);
+          await until(() => !running(first.pid), mode + ': SSH proxy must retire before completion');
+          await until(() => !running(first.parent), mode + ': SSH process must retire before completion');
+          if (mode !== 'success') {
+            const detail = rows.find(row => row.event === 'atp_fleet_recipient').error;
+            assert.match(detail, { failure: /status 23.*fixture SSH failure/, timeout: /timed out after 1 seconds/,
+              cancel: /cancelled/, stdout: /stdout exceeded/, stderr: /stderr exceeded/ }[mode]);
+            assert.ok(detail.length < 4096, 'diagnostics stay bounded');
+          }
+          if (mode === 'cancel') {
+            assert.deepEqual(summary.unstarted, ['later']);
+            assert.equal(existsSync(marker('later')), false, 'cancellation must stop new recipients');
+            const resumed = await run(['later']);
+            assert.equal(resumed.code, 0, resumed.stderr);
+            assert.equal(JSON.parse(resumed.stdout.trim().split('\n').at(-1)).committed, 1);
+          }
+          const later = JSON.parse(readFileSync(marker('later'), 'utf8'));
+          await until(() => !running(later.pid), 'a later recipient must finish without a surviving proxy');
+          await until(() => !running(later.parent), 'a later SSH process must also retire');
+        } finally {
+          // Never signal a remembered numeric PID after its owner has retired.
+          controller?.kill('SIGKILL');
+          for (const recipient of ['first', 'later']) writeFileSync(marker(recipient) + '.retire', 'stop');
+        }
+      });
+    }
+  });
