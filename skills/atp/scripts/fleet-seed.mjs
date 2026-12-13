@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { bootstrapCommand, parseMaxBytes, parseReport, prepareSnapshot, removeSnapshot,
@@ -219,11 +219,24 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
 
 const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 
+// A bonded regular file has one unsplit descriptor entry. The pinned codec
+// addresses 256 blocks per entry and up to 56,403 source symbols per block.
+// Use the smallest viable block once the actual byte count is known. Before
+// the first verified observation, cover the caller's budget up to that limit.
+const maxBlock = 56_403 * 1400;
+const maxBondedBytes = 256 * maxBlock;
+
 export function pullCommand(config, donor) {
+  const budget = parseMaxBytes(config.maxBytes);
+  const bytes = config.artifactBytes ?? Math.min(maxBondedBytes, budget);
+  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > budget || bytes > maxBondedBytes) {
+    throw new Error('artifact exceeds the bonded file limit of ' + Math.min(maxBondedBytes, budget) + ' bytes');
+  }
+  const block = Math.max(512 * 1024, Math.ceil(bytes / 256));
   const args = [config.atp, 'bond-pull', '--donors', Array.isArray(donor) ? donor.join(',') : donor,
     '--transport', 'ssh', '--listen', '127.0.0.1:0', '--remote-shell', 'posix',
     '--remote-atp', config.atp, '--expect-file-sha256', config.sha256,
-    '--max-bytes', String(parseMaxBytes(config.maxBytes))];
+    '--max-bytes', String(budget), '--symbol-size', '1400', '--max-block-size', String(block)];
   if (config.minDonors !== undefined) args.push('--min-donors', String(config.minDonors));
   if (config.bwlimit !== undefined) args.push('--bwlimit', String(config.bwlimit));
   args.push('--', config.file, config.directory);
@@ -299,6 +312,7 @@ export function inspectedArtifact(output, config) {
 
 async function reconcile(config, probe, emit, signal) {
   const active = new Map(), verified = new Set(), missing = new Set(), rejected = new Set();
+  let bytes = config.artifactBytes;
   let next = 0;
   while (next < config.recipients.length || active.size) {
     while (!signal?.aborted && next < config.recipients.length && active.size < config.jobs) {
@@ -313,20 +327,24 @@ async function reconcile(config, probe, emit, signal) {
     active.delete(result.recipient);
     if (state === 'absent') {
       missing.add(result.recipient);
+    } else if (state === 'already_present' && (bytes === undefined || result.verification.bytes === bytes)) {
+      bytes = result.verification.bytes;
+      verified.add(result.recipient);
+      emit({ event: 'atp_fleet_recipient', stage: 'inspect', status: state, ...result });
     } else {
-      if (state === 'already_present') verified.add(result.recipient);
-      else rejected.add(result.recipient);
-      emit({ event: 'atp_fleet_recipient', stage: 'inspect', status: state ?? 'failed', ...result });
+      rejected.add(result.recipient);
+      emit({ event: 'atp_fleet_recipient', stage: 'inspect', status: 'failed', recipient: result.recipient,
+        error: result.error ?? 'descriptor size differs from the pinned artifact' });
     }
   }
   // Preserve the operator's order independently of probe latency. No saved
   // inventory or stale controller receipt is ever an input to admission.
   const ordered = hosts => config.recipients.filter(host => hosts.has(host));
-  return { donors: ordered(verified), missing: ordered(missing), rejected: ordered(rejected),
+  return { donors: ordered(verified), missing: ordered(missing), rejected: ordered(rejected), bytes,
     failed: rejected.size, unstarted: config.recipients.slice(next) };
 }
 
-export function verifiedReceipt(output, donor, digest, minimum, maxBytes) {
+export function verifiedReceipt(output, donor, digest, minimum, maxBytes, file) {
   maxBytes = parseMaxBytes(maxBytes);
   const report = parseReport(output);
   const receiver = report?.receiver;
@@ -367,12 +385,14 @@ export function verifiedReceipt(output, donor, digest, minimum, maxBytes) {
       || !report.donors.every(validLeg)
       || receiver?.event !== 'atp_bond_receive'
       || receiver.transport !== 'rq' || receiver.committed !== true || receiver.files !== 1
+      || (file !== undefined && (!Array.isArray(receiver.committed_paths)
+        || receiver.committed_paths.length !== 1 || receiver.committed_paths[0] !== file))
       || !Number.isSafeInteger(receiver.enrolled_donors)
       || receiver.enrolled_donors < required || receiver.enrolled_donors > launched
       || typeof receiver.transfer_id !== 'string'
       || !/^[a-f0-9]{32}$/.test(receiver.transfer_id)
       || !Number.isSafeInteger(receiver.bytes_received) || receiver.bytes_received < 0
-      || receiver.bytes_received > maxBytes) {
+      || receiver.bytes_received > maxBytes || receiver.bytes_received > maxBondedBytes) {
     throw new Error('receiver did not confirm a committed pull of the pinned artifact within --max-bytes ' + maxBytes);
   }
   return { transfer_id: receiver.transfer_id, bytes_received: receiver.bytes_received,
@@ -389,6 +409,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   const active = new Map();
   const retries = [];
   let next = 0, committed = 0, failed = 0, alreadyPresent = 0;
+  let artifactBytes = config.artifactBytes;
   let recipients = config.recipients, uninspected = [];
   if (config.resume || config.inventory || config.discover) {
     const inspected = await reconcile(config, probe, emit, signal);
@@ -398,6 +419,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
       emit(inventory);
     }
     available.push(...inspected.donors);
+    artifactBytes = inspected.bytes;
     alreadyPresent = inspected.donors.length;
     failed = inspected.failed;
     recipients = inspected.missing;
@@ -434,8 +456,15 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
       }
       const donor = donors.length === 1 ? donors[0] : donors;
       const recipient = task.recipient;
-      const job = Promise.resolve().then(() => pull(config, donor, recipient, signal))
-        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors, config.maxBytes))
+      const job = Promise.resolve().then(() => pull({ ...config, artifactBytes }, donor, recipient, signal))
+        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors, config.maxBytes, config.file))
+        .then(receipt => {
+          artifactBytes ??= receipt.bytes_received;
+          if (receipt.bytes_received !== artifactBytes) {
+            throw new Error('committed byte count differs from the pinned artifact');
+          }
+          return receipt;
+        })
         .then(receipt => ({ task, donors, recipient, receipt }),
           error => ({ task, donors, recipient, error: String(error?.message || error),
             rejected: error instanceof PreflightFailure ? error.hosts : undefined }));
@@ -531,6 +560,7 @@ async function runPull(config, donor, recipient, signal) {
 }
 
 async function runProbe(config, recipient, signal) {
+  const key = randomBytes(32);
   try {
     const { stdout } = await execSsh('ssh', [
       '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
@@ -538,11 +568,17 @@ async function runProbe(config, recipient, signal) {
       '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '--', recipient,
       probeCommand(config),
     ], { signal, timeout: config.timeout * 1000, maxBuffer: 1 << 20,
-      input: randomBytes(32).toString('hex') + '\n' });
+      input: key.toString('hex') + '\n' });
+    // A cached descriptor cannot demonstrate that this inspection ran.
+    const report = parseReport(stdout);
+    const id = 'rq-auth-sha256:' + createHash('sha256').update(key).digest('hex').slice(0, 16);
+    if (report?.event !== 'atp_fleet_missing' && report?.auth_key_id !== id) {
+      throw new Error('descriptor does not match this inspection');
+    }
     return stdout;
   } catch (error) {
     const detail = String(error.stderr || '').trim().slice(-2048);
-    throw new Error('SSH inspection failed (' + (error.signal || error.code || error.name) + ')'
+    throw new Error('SSH inspection failed (' + (error.signal || error.code || error.message) + ')'
       + (detail ? ': ' + detail : '') + '; file inspection requires Python 3 and a matching ATP source build on the host');
   }
 }
@@ -642,7 +678,7 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
   }
   // An empty verified seed set must stay empty; --resume may still discover
   // complete recipients that can donate without trusting any failed seed.
-  const result = await distribute({ ...config, seeds: ready }, pull, emit, signal, probe);
+  const result = await distribute({ ...config, seeds: ready, artifactBytes: snapshot.bytes }, pull, emit, signal, probe);
   return { ...result, ...stats, ...(cleanupError ? { cleanup_error: cleanupError } : {}) };
 }
 

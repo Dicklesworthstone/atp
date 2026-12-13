@@ -948,6 +948,16 @@ oversized file before copying it or contacting any host, and bounds the copy if
 the source grows during preparation. The limit controls artifact bytes; allow
 temporary disk space for the actual local snapshot and receiver staging.
 
+For bonded pulls, the pinned codec can address 256 blocks per regular file.
+The controller sizes these blocks from the verified file length or, until a
+length is available, the configured byte limit. With 1,400-byte symbols the
+bonded file ceiling is 20,214,835,200 bytes, even with a higher `--max-bytes`.
+Larger blocks can increase memory and repair traffic. Use the exact release
+size as the limit when starting from uninspected seeds. Each newly committed
+copy must report the exact requested path and agree with the known byte count
+before it can serve another host. A fresh inspection checks the descriptor’s
+key identifier against a new random key delivered over SSH stdin.
+
 Install the pinned ATP source build on all participating Unix hosts. Use `--atp /path/to/atp` if needed. The controller needs noninteractive SSH access and known host keys for the recipients. Each recipient needs its own SSH access to potential donors, including promoted recipients, plus write access to its destination. Donors must permit SSH remote port forwarding to loopback. Supply SSH aliases consistently across hosts. The controller disables SSH agent forwarding. If ATP explicitly reports that donor discovery failed before the receiver started, the controller can try a different donor for that recipient. Check `atp_fleet_preflight_failed` events for the rejected donor names. A later SSH disconnect can leave the file already published. In that case, the controller records the failure and leaves the recipient out of the donor pool.
 
 If you don't know which hosts already have the release, list the fleet once and inspect it without sending data. Use `--discover` to repeat the inspection and fill the gaps from the copies it finds.

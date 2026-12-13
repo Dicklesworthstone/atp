@@ -27,7 +27,7 @@ function receipt(donor) {
   donors: hosts.map(host => ({ host, ssh_tunnel: { live_forward_wired: true, symbol_transport: 'control-stream' } })),
   donor_hosts: hosts, verified_file_sha256: digest, receiver: { event: 'atp_bond_receive',
     transport: 'rq', committed: true, enrolled_donors: hosts.length, files: 1,
-    bytes_received: 80, transfer_id: '1f'.repeat(16) },
+    bytes_received: 80, transfer_id: '1f'.repeat(16), committed_paths: [options.file] },
   });
 }
 
@@ -111,6 +111,48 @@ test('artifact byte limits preserve the default and bind commands, inspections, 
   assert.deepEqual([summary.committed, summary.failed], [1, 1]);
   assert.deepEqual(donors, ['seed', 'seed'], 'oversized receipts cannot authorize another donor');
   assert.match(rows[0].error, /--max-bytes 79/);
+});
+
+test('bonded blocks fit the pinned codec across size boundaries and shrink after verification', async () => {
+  const ceiling = 256 * 56_403 * 1400;
+  const config = fleetOptions({ ...options, maxBytes: Number.MAX_SAFE_INTEGER }, ['first', 'second']);
+  const block = cfg => Number(pullCommand(cfg, 'seed').match(/'--max-block-size' '(\d+)'/)[1]);
+  for (const artifactBytes of [0, 1, 128 * 1024 ** 2, 128 * 1024 ** 2 + 1, 2 ** 32, 2 ** 33, ceiling]) {
+    const size = block({ ...config, artifactBytes });
+    assert.equal(size, Math.max(524288, Math.ceil(artifactBytes / 256)));
+    assert.ok(Math.ceil(artifactBytes / size) <= 256);
+    assert.ok(Math.ceil(size / 1400) <= 56_403);
+  }
+  assert.equal(block(config), ceiling / 256);
+  assert.throws(() => block({ ...config, artifactBytes: ceiling + 1 }), /bonded file limit/);
+  const blocks = [];
+  const summary = await distribute(fleetOptions(options, ['one', 'two']), (cfg, donor) => {
+    blocks.push(block(cfg));
+    return receipt(donor);
+  }, () => {});
+  assert.deepEqual(blocks, [16777216, 524288]);
+  assert.equal(summary.committed, 2);
+});
+
+test('promotion binds the committed path and byte count to verified inventory', async () => {
+  const config = fleetOptions({ ...options, resume: true, jobs: 1 }, ['holder', 'bad-size', 'bad-path', 'ok']);
+  const rows = [];
+  const summary = await distribute(config, (cfg, donor, host) => {
+    assert.equal(cfg.artifactBytes, 80);
+    assert.ok(['holder', 'seed'].includes(donor));
+    const report = JSON.parse(receipt(donor));
+    if (host === 'bad-size') report.receiver.bytes_received++;
+    if (host === 'bad-path') report.receiver.committed_paths = [options.file + '.old'];
+    return JSON.stringify(report);
+  }, row => rows.push(row), undefined, (_, host) => host === 'holder' ? descriptor() : missing());
+  assert.deepEqual([summary.committed, summary.failed], [1, 2]);
+  assert.match(rows.find(r => r.recipient === 'bad-size').error, /byte count/);
+  assert.match(rows.find(r => r.recipient === 'bad-path').error, /committed pull/);
+  for (const paths of [undefined, [], options.file, [options.file, options.file]]) {
+    const report = JSON.parse(receipt('seed'));
+    report.receiver.committed_paths = paths;
+    assert.throws(() => verifiedReceipt(JSON.stringify(report), 'seed', digest, undefined, 80, options.file));
+  }
 });
 
 test('abort stops scheduling recipients even when the active pull completes', async () => {
@@ -300,7 +342,7 @@ test('discovery builds a fresh ordered inventory and cascades only from verified
   }
   const report = await distribute(inventory, never, () => {}, undefined, probe);
   assert.deepEqual(report, { event: 'atp_fleet_inventory', file: options.file, sha256: digest,
-    donors: ['holder'], missing: ['need1', 'need2', 'need3'], rejected: ['stale', 'denied'],
+    donors: ['holder'], missing: ['need1', 'need2', 'need3'], rejected: ['stale', 'denied'], bytes: 80,
     failed: 2, unstarted: [] });
   const rows = [], donors = [];
   const summary = await distribute(discover, (_, donor, host) => {
@@ -512,7 +554,7 @@ test('minimum donor CLI cascades real fixture bytes, forwards bandwidth, and rej
     '    {host,transport:"ssh",exit_ok:true,ssh_tunnel:{live_forward_wired:true,symbol_transport:"control-stream"}});',
     '  const report={event:"atp_bond_pull",transport:"rq",transport_preference:"ssh",donor_hosts:hosts,minimum_donors:2,',
     '    descriptor_host:live[0],verified_file_sha256:pin,donors,receiver:{event:"atp_bond_receive",transport:"rq",committed:true,',
-    '    files:1,enrolled_donors:live.length,bytes_received:copies[0].length,transfer_id:"ab".repeat(16)}};',
+    '    files:1,enrolled_donors:live.length,bytes_received:copies[0].length,transfer_id:"ab".repeat(16),committed_paths:[a.at(-2)]}};',
     '  if(mode==="wrong-minimum") report.minimum_donors=1;',
     '  if(mode==="over-enrolled") report.receiver.enrolled_donors=hosts.length;',
     '  if(mode==="bad-skip") donors.find(leg=>leg.stage).stage="after_commit";',
@@ -603,13 +645,14 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
     '  const hash=crypto.createHash("sha256").update(content).digest("hex");',
     '  console.log(JSON.stringify({transfer_id:"ab".repeat(16),root_name:name,is_directory:false,total_bytes:content.length,',
     '    merkle_root_hex:"cd".repeat(32),metadata:{version:1,commitment_hex:"ef".repeat(32),entries:[]},',
-    '    entries:[{index:0,rel_path:name,size:content.length,sha256_hex:hash}],symbol_size:1400,max_block_size:524288,auth_key_id:"rq-auth-sha256:0123456789abcdef"}));',
+    '    entries:[{index:0,rel_path:name,size:content.length,sha256_hex:hash}],symbol_size:1400,max_block_size:524288,',
+    '    auth_key_id:"rq-auth-sha256:"+crypto.createHash("sha256").update(Buffer.from(process.env.TEST_RECEIVER==="replay"?"00".repeat(32):key.trim(),"hex")).digest("hex").slice(0,16)}));',
     '}else if(a[0]==="bond-pull"){',
     '  const hosts=arg("--donors").split(","), pin=arg("--expect-file-sha256"), content=fs.readFileSync(path.join(root,"source"));',
     '  fs.writeFileSync(a.at(-2),content);',
     '  console.log(JSON.stringify({event:"atp_bond_pull",transport:"rq",transport_preference:"ssh",donor_hosts:hosts,',
     '    descriptor_host:hosts[0],verified_file_sha256:pin,donors:hosts.map(host=>({host,ssh_tunnel:{live_forward_wired:true,symbol_transport:"control-stream"}})),',
-    '    receiver:{event:"atp_bond_receive",transport:"rq",committed:true,files:1,enrolled_donors:hosts.length,bytes_received:content.length,transfer_id:"ab".repeat(16)}}));',
+    '    receiver:{event:"atp_bond_receive",transport:"rq",committed:true,files:1,enrolled_donors:hosts.length,bytes_received:content.length,transfer_id:"ab".repeat(16),committed_paths:[a.at(-2)]}}));',
     '}else process.exit(43);',
   ].join('\n'), { mode: 0o700 });
   const run = (source, targets = ['one'], executable = atp, maxBytes) => spawnSync(process.execPath, [script, '--seed', 'seed',
@@ -626,6 +669,9 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
   const keys = readFileSync(auth, 'utf8').trim().split('\n');
   assert.equal(new Set(keys).size, 2);
   for (const key of keys) assert.ok(!result.stdout.includes(key) && !result.stderr.includes(key));
+  const replay = run(file, ['replay']);
+  assert.equal(replay.status, 1, replay.stderr);
+  assert.match(replay.stdout, /descriptor does not match this inspection/);
 
   const absent = join(dir, 'absent.bin'), created = run(absent);
   assert.equal(created.status, 0, created.stderr);
@@ -845,7 +891,7 @@ test('command line drives receiver-to-donor copies with a quoted executable and 
     'if(copies.some(b=>crypto.createHash("sha256").update(b).digest("hex")!==pin)) process.exit(20);',
     'fs.writeFileSync(path.join(root,r,name),bytes);',
     'const donors=hosts.map(host=>({host,ssh_tunnel:{live_forward_wired:true,symbol_transport:"control-stream"}}));',
-    'console.log(JSON.stringify({event:"atp_bond_pull",transport:"rq",transport_preference:"ssh",donors,donor_hosts:hosts,descriptor_host:hosts.at(-1),verified_file_sha256:pin,receiver:{event:"atp_bond_receive",transport:"rq",committed:true,files:1,enrolled_donors:hosts.length,bytes_received:bytes.length,transfer_id:"ab".repeat(16)}}));',
+    'console.log(JSON.stringify({event:"atp_bond_pull",transport:"rq",transport_preference:"ssh",donors,donor_hosts:hosts,descriptor_host:hosts.at(-1),verified_file_sha256:pin,receiver:{event:"atp_bond_receive",transport:"rq",committed:true,files:1,enrolled_donors:hosts.length,bytes_received:bytes.length,transfer_id:"ab".repeat(16),committed_paths:[a.at(-2)]}}));',
   ].join('\n');
   writeFileSync(atp, fixture, {mode: 0o700});
   const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
@@ -899,7 +945,7 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     "  donor_hosts: donors, descriptor_host: donors[0], verified_file_sha256: sha,",
     "  donors: donors.map(host => ({host, ssh_tunnel:{live_forward_wired:true, symbol_transport:'control-stream'}})),",
     "  receiver:{event:'atp_bond_receive', transport:'rq', committed:true, files:1,",
-    "    enrolled_donors:donors.length, bytes_received:80, transfer_id:'a1'.repeat(16)}}));",
+    "    enrolled_donors:donors.length, bytes_received:80, transfer_id:'a1'.repeat(16), committed_paths:[source]}}));",
   ].join('\n');
   writeFileSync(join(dir, 'ssh'), fixture, {mode: 0o700});
   for (const mode of ['retry', 'exhausted', 'started', 'wrong-pin', 'wrong-host', 'wrong-path', 'mixed', 'disconnect', 'duplicate-status',
@@ -976,7 +1022,7 @@ test('local SSH process groups retire proxies on completion, failure, timeout an
       "    donor_hosts:donors, descriptor_host:donors[0], verified_file_sha256:sha,",
       "    donors:donors.map(host => ({host, ssh_tunnel:{live_forward_wired:true, symbol_transport:'control-stream'}})),",
       "    receiver:{event:'atp_bond_receive', transport:'rq', committed:true, files:1,",
-      "      enrolled_donors:donors.length, bytes_received:80, transfer_id:'1f'.repeat(16)}}));",
+      "      enrolled_donors:donors.length, bytes_received:80, transfer_id:'1f'.repeat(16), committed_paths:[words.at(-2)]}}));",
       "  process.exit(0);",
       "}, 10);",
     ].join('\n');

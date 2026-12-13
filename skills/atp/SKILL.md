@@ -156,6 +156,10 @@ Set `--max-bytes BYTES` for artifacts above the default 4 GiB limit. The helper
 passes the limit to seed uploads, file inspections, and bonded pulls, and rejects
 oversized descriptors or receipts. Local snapshot preparation checks the initial
 size and enforces the limit while copying, before any host is contacted.
+The helper sizes bonded blocks automatically. Set the limit to the known
+artifact size when using uninspected seeds to keep the initial blocks small.
+The pinned bonded format supports up to 20,214,835,200 bytes per regular file.
+Promotion requires a receipt for the exact destination and matching byte count.
 
 Add `--source ./local-release.tar` to prepare the selected seeds automatically.
 The controller needs the matching ATP source build (`--local-atp PATH` chooses
