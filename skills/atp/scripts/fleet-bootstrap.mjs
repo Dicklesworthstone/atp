@@ -12,6 +12,18 @@ import { pipeline } from 'node:stream/promises';
 const snapshots = new WeakMap();
 const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 
+// Match the native CLI's default. JSON receipts and Node file sizes must remain
+// exact, so the fleet controller accepts only safe integer byte counts.
+export const DEFAULT_MAX_BYTES = 4 * 1024 ** 3;
+
+export function parseMaxBytes(input = DEFAULT_MAX_BYTES) {
+  const limit = Number(input);
+  if (!/^[0-9]+$/.test(String(input)) || !Number.isSafeInteger(limit) || limit < 0) {
+    throw new Error('--max-bytes must be an integer between 0 and ' + Number.MAX_SAFE_INTEGER);
+  }
+  return limit;
+}
+
 async function findSsh(signal) {
   for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(delimiter)) {
     signal?.throwIfAborted();
@@ -36,8 +48,9 @@ export async function removeSnapshot(state) {
   snapshots.set(state, null);
 }
 
-export async function prepareSnapshot(source, targetBasename, expectedSha, signal) {
+export async function prepareSnapshot(source, targetBasename, expectedSha, signal, maxBytes) {
   signal?.throwIfAborted();
+  maxBytes = parseMaxBytes(maxBytes);
   if (process.platform === 'win32' || !Number.isInteger(constants.O_NOFOLLOW)) {
     throw new Error('local fleet bootstrap requires a POSIX controller with no-follow file opens');
   }
@@ -58,7 +71,11 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
     // O_NONBLOCK lets fstat reject a FIFO or device without waiting for a
     // writer. O_NOFOLLOW rejects a symlink at the opened source itself.
     input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    if (!(await input.stat()).isFile()) throw new Error('--source must be a regular file, not a directory or special file');
+    const info = await input.stat({ bigint: true });
+    if (!info.isFile()) throw new Error('--source must be a regular file, not a directory or special file');
+    if (info.size > BigInt(maxBytes)) {
+      throw new Error('local --source is ' + info.size + ' bytes which exceeds --max-bytes ' + maxBytes);
+    }
     signal?.throwIfAborted();
     const directory = await mkdtemp(join(tmpdir(), 'atp-fleet-bootstrap-'));
     state = { directory, file: join(directory, 'payload', targetBasename), bytes: 0,
@@ -72,8 +89,10 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
     const digest = new Transform({
       transform(chunk, encoding, callback) {
         const bytes = state.bytes + chunk.length;
-        if (!Number.isSafeInteger(bytes)) {
-          callback(new Error('local bootstrap source exceeds the supported byte count'));
+        // A regular file can grow after fstat. Stop before writing any bytes
+        // beyond the configured limit, even if the final digest would match.
+        if (!Number.isSafeInteger(bytes) || bytes > maxBytes) {
+          callback(new Error('local --source exceeds --max-bytes ' + maxBytes + ' while preparing the snapshot'));
           return;
         }
         state.bytes = bytes;
@@ -118,6 +137,7 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
 export function bootstrapCommand(config, snapshot, host) {
   return { command: config.localAtp ?? 'atp', args: ['send', '--ssh-stdio', '--transport', 'tcp',
     '--no-delta', '--remote-shell', 'posix', '--remote-atp', config.atp,
+    '--max-bytes', String(parseMaxBytes(config.maxBytes)),
     '--', snapshot.file, host + ':' + config.directory] };
 }
 
@@ -142,7 +162,8 @@ export function parseReport(output) {
   return report;
 }
 
-export function verifiedBootstrapReceipt(output, bytes) {
+export function verifiedBootstrapReceipt(output, bytes, maxBytes) {
+  maxBytes = parseMaxBytes(maxBytes);
   const report = parseReport(output);
   const hex = (value, length) => typeof value === 'string'
     && value.length === length && /^[0-9a-f]+$/.test(value);
@@ -152,7 +173,7 @@ export function verifiedBootstrapReceipt(output, bytes) {
       || !['error', 'reason', 'receipt_error', 'cleanup_error', 'post_receive_error',
         'ssh_receiver_error', 'ssh_tunnel_error'].every(field => report[field] == null)
       || ['receiver', 'receipt', 'missing'].some(field => Object.hasOwn(report, field))
-      || !Number.isSafeInteger(bytes) || bytes < 0 || report.bytes_sent !== bytes
+      || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxBytes || report.bytes_sent !== bytes
       || report.files !== 1 || report.symbols_sent !== 0 || report.feedback_rounds !== 0
       || !hex(report.transfer_id, 32) || !hex(report.merkle_root, 64)
       || report.peer !== '127.0.0.1:0') {

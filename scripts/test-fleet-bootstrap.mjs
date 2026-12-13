@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -78,6 +78,61 @@ test('bad pins, symlinks and nonregular inputs never leave a usable snapshot', p
     await assert.rejects(prepareSnapshot(source, 'release.bin', 'bad-pin'), /pinned SHA-256/);
     assert.deepEqual(await readdir(directory), before);
     assert.deepEqual(await readFile(source), data);
+  });
+});
+
+test('snapshot byte limits reject oversized sources before staging and admit exact or empty files', posix, async () => {
+  await fixture(async ({ directory, source, data }) => {
+    const sparse = join(directory, 'over-4-GiB');
+    const handle = await open(sparse, 'wx', 0o600);
+    await handle.truncate(4294967297);
+    await handle.close();
+    const before = await readdir(directory);
+    await assert.rejects(prepareSnapshot(sparse, 'release.bin', '0'.repeat(64)),
+      /4294967297 bytes which exceeds --max-bytes 4294967296/);
+    await assert.rejects(prepareSnapshot(source, 'release.bin', sha256(data), undefined, data.length - 1),
+      /exceeds --max-bytes/);
+    for (const value of [-1, 0.5, 2 ** 53, NaN, Infinity, '', null, true, '1e6']) {
+      await assert.rejects(prepareSnapshot(source, 'release.bin', sha256(data), undefined, value), /--max-bytes/);
+    }
+    assert.deepEqual(await readdir(directory), before, 'oversized and invalid inputs must not create staging');
+    const exact = await prepareSnapshot(source, 'release.bin', sha256(data), undefined, data.length);
+    assert.deepEqual(await readFile(exact.file), data);
+    assert.equal(exact.bytes, data.length);
+    await removeSnapshot(exact);
+    await writeFile(source, '');
+    const empty = await prepareSnapshot(source, 'empty.bin', sha256(''), undefined, 0);
+    assert.equal(empty.bytes, 0);
+    assert.equal((await stat(empty.file)).size, 0);
+    await removeSnapshot(empty);
+    assert.deepEqual(await readdir(directory), before);
+  });
+});
+
+test('a source that grows after fstat cannot write past the snapshot byte limit', posix, async t => {
+  await fixture(async ({ directory, source, data }) => {
+    const suffix = Buffer.from('appended after the source size was checked');
+    const before = await readdir(directory);
+    const handle = await open(source, 'r'), prototype = Object.getPrototypeOf(handle);
+    const originalStat = prototype.stat;
+    await handle.close();
+    let grew = false;
+    // Inject an actual append immediately after the real fstat. This avoids a
+    // timing race while proving that a valid initial size cannot bypass the
+    // streaming bound, even when the final bytes match the caller's digest.
+    t.mock.method(prototype, 'stat', async function (...args) {
+      const info = await originalStat.apply(this, args);
+      if (!grew) {
+        grew = true;
+        await appendFile(source, suffix);
+      }
+      return info;
+    });
+    await assert.rejects(prepareSnapshot(source, 'release.bin', sha256(Buffer.concat([data, suffix])),
+      undefined, data.length), /exceeds --max-bytes .* while preparing the snapshot/);
+    assert.equal(grew, true);
+    assert.deepEqual(await readdir(directory), before, 'failed growth must retire the partial snapshot');
+    assert.deepEqual(await readFile(source), Buffer.concat([data, suffix]), 'source remains untouched by cleanup');
   });
 });
 
@@ -165,9 +220,12 @@ test('bootstrap argv keeps local and remote executables distinct and transfers i
   const config = { localAtp: "/local tools/atp's binary", atp: "/remote tools/atp's binary", directory: '/srv/releases' };
   assert.deepEqual(bootstrapCommand(config, snapshot, 'deploy@seed'), {
     command: config.localAtp, args: ['send', '--ssh-stdio', '--transport', 'tcp', '--no-delta',
-      '--remote-shell', 'posix', '--remote-atp', config.atp, '--', snapshot.file, 'deploy@seed:/srv/releases'],
+      '--remote-shell', 'posix', '--remote-atp', config.atp, '--max-bytes', '4294967296',
+      '--', snapshot.file, 'deploy@seed:/srv/releases'],
   });
   assert.equal(bootstrapCommand({ atp: 'remote-atp', directory: '/' }, snapshot, 'seed').command, 'atp');
+  const large = bootstrapCommand({ ...config, maxBytes: 8 * 1024 ** 3 }, snapshot, 'seed');
+  assert.equal(large.args[large.args.indexOf('--max-bytes') + 1], '8589934592');
 });
 
 function receipt(bytes = 17) {
@@ -181,6 +239,11 @@ test('bootstrap receipt validation requires a complete matching full-file SSH-st
     transfer_id: '12'.repeat(16), bytes_sent: 17, merkle_root: '34'.repeat(32),
   });
   assert.equal(verifiedBootstrapReceipt(JSON.stringify(receipt(0)), 0).bytes_sent, 0);
+  assert.equal(verifiedBootstrapReceipt(JSON.stringify(receipt(0)), 0, 0).bytes_sent, 0);
+  assert.equal(verifiedBootstrapReceipt(JSON.stringify(receipt(17)), 17, 17).bytes_sent, 17);
+  assert.throws(() => verifiedBootstrapReceipt(JSON.stringify(receipt(17)), 17, 16));
+  assert.throws(() => verifiedBootstrapReceipt(JSON.stringify(receipt(4294967297)), 4294967297));
+  assert.equal(verifiedBootstrapReceipt(JSON.stringify(receipt(4294967297)), 4294967297, 8589934592).bytes_sent, 4294967297);
   const edits = [r => { r.event = 'atp_receive'; }, r => { r.transport = 'rq'; },
     r => { r.path = 'ssh'; }, r => { r.files = 2; }, r => { r.bytes_sent = 16; },
     r => { r.symbols_sent = 1; }, r => { r.feedback_rounds = 1; },
@@ -253,6 +316,7 @@ assert.equal(args[0], 'send');
 assert.ok(args.includes('--ssh-stdio') && args.includes('--no-delta'));
 assert.equal(arg('--transport'), 'tcp');
 assert.equal(arg('--remote-shell'), 'posix');
+assert.equal(arg('--max-bytes'), process.env.TEST_MAX_BYTES);
 const snapshot = args.at(-2), target = args.at(-1), split = target.indexOf(':');
 const host = target.slice(0, split), destination = path.join(target.slice(split + 1), path.basename(snapshot));
 assert.equal(fs.statSync(snapshot).mode & 0o777, 0o400);
@@ -280,10 +344,10 @@ if (args[0] === '__receive') {
   fs.writeFileSync(args[1], bytes);
   log({type:'receive', file:args[1], bytes:bytes.length});
 } else if (args[0] === '__bond-descriptor') {
-  assert.deepEqual(args.slice(1, 3), ['--rq-auth-key-stdin', '--']);
+  assert.deepEqual(args.slice(1, 5), ['--rq-auth-key-stdin', '--max-bytes', process.env.TEST_MAX_BYTES, '--']);
   const key = fs.readFileSync(0, 'utf8');
   assert.match(key, /^[a-f0-9]{64}\n$/);
-  const file = args[3], content = fs.readFileSync(file), name = path.basename(file);
+  const file = args.at(-1), content = fs.readFileSync(file), name = path.basename(file);
   log({type:'descriptor', file});
   console.log(JSON.stringify({transfer_id:'ab'.repeat(16), root_name:name, is_directory:false, total_bytes:content.length,
     merkle_root_hex:'cd'.repeat(32), metadata:{version:1, commitment_hex:'ef'.repeat(32), entries:[]},
@@ -299,14 +363,15 @@ if (args[0] === '__receive') {
         try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
         catch (error) { if (error.code === 'ENOENT') return []; throw error; }
       };
-      const run = async (file, { digest = sha256(data), mode = 'success', recipients = [] } = {}) => {
+      const run = async (file, { digest = sha256(data), mode = 'success', recipients = [], maxBytes } = {}) => {
         const before = (await events()).length;
         const result = spawnSync(process.execPath, [script, '--source', source, '--seed', 'seed',
           '--file', file, '--sha256', digest, '--local-atp', localAtp, '--atp', remoteAtp,
-          '--timeout', '5', ...recipients], {
+          '--timeout', '5', ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...recipients], {
           encoding: 'utf8', timeout: 10000,
           env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
-            TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode },
+            TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode,
+            TEST_MAX_BYTES: String(maxBytes ?? 4294967296) },
         });
         assert.equal(result.signal, null, result.stderr);
         assert.equal(result.error, undefined);
@@ -315,7 +380,7 @@ if (args[0] === '__receive') {
         return { ...result, rows, summary: rows.at(-1), events: (await events()).slice(before) };
       };
       const target = join(remote, "deployed release's file.bin");
-      const initial = await run(target);
+      const initial = await run(target, { maxBytes: 8589934592 });
       assert.equal(initial.status, 0, initial.stderr + initial.stdout);
       assert.deepEqual([initial.summary.seed_committed, initial.summary.seed_already_present, initial.summary.seed_failed], [1, 0, 0]);
       assert.deepEqual(await readFile(target), data);
@@ -332,6 +397,15 @@ if (args[0] === '__receive') {
       assert.deepEqual([reused.summary.seed_committed, reused.summary.seed_already_present], [0, 1]);
       assert.equal(reused.events.filter(row => row.type === 'descriptor').length, 1);
       assert.ok(!reused.events.some(row => ['send', 'receive'].includes(row.type)));
+
+      const exact = await run(join(remote, 'exact-limit.bin'), { maxBytes: data.length });
+      assert.equal(exact.status, 0, exact.stderr + exact.stdout);
+      assert.equal(exact.summary.seed_committed, 1);
+      const tooSmall = await run(join(remote, 'too-small.bin'), { maxBytes: data.length - 1 });
+      assert.equal(tooSmall.status, 1, tooSmall.stderr + tooSmall.stdout);
+      assert.equal(tooSmall.rows[0].event, 'atp_fleet_prepare_failed');
+      assert.match(tooSmall.summary.error, /exceeds --max-bytes/);
+      assert.deepEqual(tooSmall.events, [], 'source size must be enforced before SSH or ATP starts');
 
       const conflicting = join(remote, 'conflicting.bin');
       await writeFile(conflicting, 'existing unrelated artifact');

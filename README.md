@@ -939,6 +939,15 @@ Each recipient pulls the regular file into the same absolute path using `atp bon
 
 For donor redundancy, combine `--donors-per-transfer 3 --min-donors 2`. The controller reserves at least two free donors before starting a recipient, and accepts a verified completion from two or more enrolled donors when an extra donor is unavailable. Skipped donors must have explicit native failure records; their names and reasons remain in the recipient receipt. The requested minimum is never lowered. If too few eligible donors remain, queued recipients stay `unstarted` with an explanatory `unstarted_reason`. The minimum must not exceed `--donors-per-transfer`; make enough seed copies available, or use `--resume` to discover existing copies. `--bwlimit 10485760` caps each donor's encoded symbol traffic at 10 MiB/s, including repairs. Aggregate symbol traffic can reach the number of active donors multiplied by that cap, plus SSH overhead on the network. This cap applies to bonded donor traffic, not the initial local-source uploads described below.
 
+The default artifact size limit is 4 GiB. For larger archives, images, or datasets,
+set `--max-bytes BYTES` once on the controller; it forwards the same limit to
+initial seed uploads, remote file inspections, and bonded pulls. For example,
+`--max-bytes 17179869184` permits an artifact up to 16 GiB. Oversized descriptors
+and completion receipts are rejected. With `--source`, preparation rejects an
+oversized file before copying it or contacting any host, and bounds the copy if
+the source grows during preparation. The limit controls artifact bytes; allow
+temporary disk space for the actual local snapshot and receiver staging.
+
 Install the pinned ATP source build on all participating Unix hosts. Use `--atp /path/to/atp` if needed. The controller needs noninteractive SSH access and known host keys for the recipients. Each recipient needs its own SSH access to potential donors, including promoted recipients, plus write access to its destination. Donors must permit SSH remote port forwarding to loopback. Supply SSH aliases consistently across hosts. The controller disables SSH agent forwarding. If ATP explicitly reports that donor discovery failed before the receiver started, the controller can try a different donor for that recipient. Check `atp_fleet_preflight_failed` events for the rejected donor names. A later SSH disconnect can leave the file already published. In that case, the controller records the failure and leaves the recipient out of the donor pool.
 
 To start from a release file on the controller, add `--source`. The controller also needs the pinned ATP source build; `--local-atp` selects its executable independently of the remote `--atp` path. Seeds need Python 3 for inspection:

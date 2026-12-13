@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { bootstrapCommand, parseReport, prepareSnapshot, removeSnapshot,
+import { bootstrapCommand, parseMaxBytes, parseReport, prepareSnapshot, removeSnapshot,
   verifiedBootstrapReceipt } from './fleet-bootstrap.mjs';
 
 // A detached supervisor remains the process-group leader until it has stopped
@@ -160,7 +160,7 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // Recipients pull from the donor over their own connection. Only the small
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
-    minDonors, bwlimit, timeout = '3600', atp = 'atp', resume = false, source, localAtp }, recipients) {
+    minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp }, recipients) {
   const seeds = Array.isArray(seed) ? seed : [seed];
   const host = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
   if (![...seeds, ...recipients].every(h => typeof h === 'string' && host.test(h))) {
@@ -204,6 +204,7 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     donorsPerTransfer: width,
     minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
     bwlimit: bwlimit === undefined ? undefined : limit(bwlimit, Number.MAX_SAFE_INTEGER, '--bwlimit'),
+    maxBytes: parseMaxBytes(maxBytes),
     timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source,
     localAtp: localAtp ?? 'atp', recipients };
 }
@@ -213,7 +214,8 @@ const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 export function pullCommand(config, donor) {
   const args = [config.atp, 'bond-pull', '--donors', Array.isArray(donor) ? donor.join(',') : donor,
     '--transport', 'ssh', '--listen', '127.0.0.1:0', '--remote-shell', 'posix',
-    '--remote-atp', config.atp, '--expect-file-sha256', config.sha256];
+    '--remote-atp', config.atp, '--expect-file-sha256', config.sha256,
+    '--max-bytes', String(parseMaxBytes(config.maxBytes))];
   if (config.minDonors !== undefined) args.push('--min-donors', String(config.minDonors));
   if (config.bwlimit !== undefined) args.push('--bwlimit', String(config.bwlimit));
   args.push('--', config.file, config.directory);
@@ -226,7 +228,7 @@ export function pullCommand(config, donor) {
 export function probeCommand(config) {
   const script = [
     'import errno, json, os, stat, sys',
-    'source, executable, digest = sys.argv[1:]',
+    'source, executable, digest, max_bytes = sys.argv[1:]',
     'try:',
     '    entry = os.lstat(source)',
     'except OSError as error:',
@@ -236,9 +238,10 @@ export function probeCommand(config) {
     '    sys.exit(0)',
     'if not stat.S_ISREG(entry.st_mode):',
     '    sys.exit("resume requires a regular file or a missing path; refusing " + source)',
-    'os.execvp(executable, [executable, "__bond-descriptor", "--rq-auth-key-stdin", "--", source])',
+    'os.execvp(executable, [executable, "__bond-descriptor", "--rq-auth-key-stdin", "--max-bytes", max_bytes, "--", source])',
   ].join('\n');
-  return ['python3', '-c', script, config.file, config.atp, config.sha256].map(shellQuote).join(' ');
+  return ['python3', '-c', script, config.file, config.atp, config.sha256,
+    String(parseMaxBytes(config.maxBytes))].map(shellQuote).join(' ');
 }
 
 function consistentSuccess(report) {
@@ -250,6 +253,7 @@ function consistentSuccess(report) {
 }
 
 export function inspectedArtifact(output, config) {
+  const maxBytes = parseMaxBytes(config.maxBytes);
   const report = parseReport(output);
   if (!consistentSuccess(report)) throw new Error('recipient inspection contains conflicting evidence');
   if (report.event === 'atp_fleet_missing') {
@@ -269,7 +273,7 @@ export function inspectedArtifact(output, config) {
       || !Array.isArray(report.entries) || report.entries.length !== 1
       || !entry || typeof entry !== 'object' || Array.isArray(entry)
       || entry.index !== 0 || entry.rel_path !== name || entry.sha256_hex !== config.sha256
-      || !Number.isSafeInteger(report.total_bytes) || report.total_bytes < 0
+      || !Number.isSafeInteger(report.total_bytes) || report.total_bytes < 0 || report.total_bytes > maxBytes
       || entry.size !== report.total_bytes || !consistentSuccess(entry)
       || !consistentSuccess(metadata) || metadata.version !== 1
       || !hex(metadata.commitment_hex, 64) || !Array.isArray(metadata.entries)
@@ -278,7 +282,7 @@ export function inspectedArtifact(output, config) {
       || !Number.isSafeInteger(report.symbol_size) || report.symbol_size < 1 || report.symbol_size > 65535
       || !Number.isSafeInteger(report.max_block_size) || report.max_block_size < 1
       || typeof report.auth_key_id !== 'string' || !/^rq-auth-sha256:[0-9a-f]{16}$/.test(report.auth_key_id)) {
-    throw new Error('recipient does not hold the pinned regular file with the requested name');
+    throw new Error('recipient does not hold the pinned regular file with the requested name within --max-bytes ' + maxBytes);
   }
   return { state: 'already_present', verification: {
     file_sha256: entry.sha256_hex, bytes: entry.size, transfer_id: report.transfer_id,
@@ -311,7 +315,8 @@ async function reconcile(config, probe, emit, signal) {
     uninspected: config.recipients.slice(next) };
 }
 
-export function verifiedReceipt(output, donor, digest, minimum) {
+export function verifiedReceipt(output, donor, digest, minimum, maxBytes) {
+  maxBytes = parseMaxBytes(maxBytes);
   const report = parseReport(output);
   const receiver = report?.receiver;
   const expected = new Set(Array.isArray(donor) ? donor : [donor]);
@@ -355,8 +360,9 @@ export function verifiedReceipt(output, donor, digest, minimum) {
       || receiver.enrolled_donors < required || receiver.enrolled_donors > launched
       || typeof receiver.transfer_id !== 'string'
       || !/^[a-f0-9]{32}$/.test(receiver.transfer_id)
-      || !Number.isSafeInteger(receiver.bytes_received) || receiver.bytes_received < 0) {
-    throw new Error('receiver did not confirm a committed pull of the pinned artifact');
+      || !Number.isSafeInteger(receiver.bytes_received) || receiver.bytes_received < 0
+      || receiver.bytes_received > maxBytes) {
+    throw new Error('receiver did not confirm a committed pull of the pinned artifact within --max-bytes ' + maxBytes);
   }
   return { transfer_id: receiver.transfer_id, bytes_received: receiver.bytes_received,
     ...(minimum === undefined ? {} : { minimum_donors: required,
@@ -413,7 +419,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
       const donor = donors.length === 1 ? donors[0] : donors;
       const recipient = task.recipient;
       const job = Promise.resolve().then(() => pull(config, donor, recipient, signal))
-        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors))
+        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors, config.maxBytes))
         .then(receipt => ({ task, donors, recipient, receipt }),
           error => ({ task, donors, recipient, error: String(error?.message || error),
             rejected: error instanceof PreflightFailure ? error.hosts : undefined }));
@@ -450,7 +456,15 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   return summary;
 }
 
-const help = 'Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]\n\n--source verifies a private local snapshot, inspects seeds, and uploads only missing seed files through SSH. Matching seed files are reused; conflicts fail. Requires a local ATP source build and Python 3 on seeds. --local-atp selects the local executable; --atp selects remote ATP. Recipients may be omitted with --source.\n\n--min-donors permits a verified subset of the selected donors to complete a transfer; the default requires all selected donors. --bwlimit caps each donor’s encoded symbol bytes per second, including repairs (not the initial --source uploads).\n\n--resume inspects recipients using Python 3 and ATP before transferring. Matching regular files are reused; only missing paths are sent. Conflicts or failed inspections are left untouched. Requires exclusive access to artifact paths. The controller requires POSIX and Node.js 20+.';
+const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--max-bytes BYTES] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]
+
+--source verifies a private local snapshot, inspects seeds, and uploads only missing seed files through SSH. Matching seed files are reused; conflicts fail. Requires a local ATP source build and Python 3 on seeds. --local-atp selects the local executable; --atp selects remote ATP. Recipients may be omitted with --source.
+
+--min-donors permits a verified subset of the selected donors to complete a transfer; the default requires all selected donors. --bwlimit caps each donor’s encoded symbol bytes per second, including repairs (not the initial --source uploads).
+
+--max-bytes bounds the artifact size during local preparation, remote inspection, and every transfer. Default: 4294967296 (4 GiB). Increase it explicitly for larger artifacts. Accepts exact integer byte counts from 0 (empty files only) through 9007199254740991. Local preparation needs temporary space for one copy up to this limit.
+
+--resume inspects recipients using Python 3 and ATP before transferring. Matching regular files are reused; only missing paths are sent. Conflicts or failed inspections are left untouched. Requires exclusive access to artifact paths. The controller requires POSIX and Node.js 20+.`;
 
 class PreflightFailure extends Error {
   constructor(message, hosts) {
@@ -542,7 +556,7 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
   try {
     const prepare = operations.prepare ?? prepareSnapshot;
     snapshot = await prepare(config.source, config.file.slice(config.file.lastIndexOf('/') + 1),
-      config.sha256, signal);
+      config.sha256, signal, config.maxBytes);
   } catch (error) {
     const message = 'Local artifact preparation failed: ' + String(error?.message || error);
     emit({ event: 'atp_fleet_prepare_failed', error: message });
@@ -572,7 +586,7 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
     }
     checkAbort();
     const send = operations.send ?? runBootstrap;
-    const receipt = verifiedBootstrapReceipt(await send(config, snapshot, host, workers.signal), snapshot.bytes);
+    const receipt = verifiedBootstrapReceipt(await send(config, snapshot, host, workers.signal), snapshot.bytes, config.maxBytes);
     checkAbort();
     const after = inspectedArtifact(await probe(config, host, workers.signal), config);
     if (after.state !== 'already_present') throw new Error('uploaded seed did not confirm the pinned artifact');
@@ -620,6 +634,7 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
+    'max-bytes': { type: 'string' },
     resume: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
@@ -627,7 +642,7 @@ async function main() {
   } });
   if (values.help) { console.log(help); return; }
   const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
-    minDonors: values['min-donors'], localAtp: values['local-atp'] }, positionals);
+    minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();
   process.once('SIGINT', interrupt);

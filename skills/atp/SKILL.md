@@ -145,6 +145,11 @@ reason. `--bwlimit BYTES_PER_SEC` caps each donor's encoded symbol traffic,
 including repairs; total fleet traffic can reach the active donor count times
 the cap, with additional SSH overhead.
 
+Set `--max-bytes BYTES` for artifacts above the default 4 GiB limit. The helper
+passes the limit to seed uploads, file inspections, and bonded pulls, and rejects
+oversized descriptors or receipts. Local snapshot preparation checks the initial
+size and enforces the limit while copying, before any host is contacted.
+
 Add `--source ./local-release.tar` to prepare the selected seeds automatically.
 The controller needs the matching ATP source build (`--local-atp PATH` chooses
 it separately from remote `--atp`), and seeds need Python 3. A private snapshot

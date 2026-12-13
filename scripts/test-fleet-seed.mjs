@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { distribute, fleetOptions, inspectedArtifact, seedFleet, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
+import { distribute, fleetOptions, inspectedArtifact, pullCommand, seedFleet, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
@@ -75,6 +75,42 @@ test('reject unsafe paths, duplicate machines, ambiguous reports and missing com
     const r = JSON.parse(receipt('seed')); edit(r);
     assert.throws(() => verifiedReceipt(JSON.stringify(r), 'seed', digest));
   }
+});
+
+test('artifact byte limits preserve the default and bind commands, inspections, and commit receipts', async () => {
+  assert.equal(fleetOptions(options, ['r']).maxBytes, 4294967296);
+  for (const maxBytes of ['-1', '1.5', '9007199254740992', '1e6', '', ' 4', '4 ', null, false]) {
+    assert.throws(() => fleetOptions({ ...options, maxBytes }, ['r']), /--max-bytes/);
+  }
+  const large = fleetOptions({ ...options, maxBytes: '8589934592' }, ['r']);
+  assert.equal(large.maxBytes, 8589934592);
+  assert.match(pullCommand(large, 'seed'), /'--max-bytes' '8589934592'/);
+  assert.equal(fleetOptions({ ...options, maxBytes: '9007199254740991' }, ['r']).maxBytes,
+    Number.MAX_SAFE_INTEGER);
+  const empty = fleetOptions({ ...options, maxBytes: '0' }, ['r']);
+  assert.equal(inspectedArtifact(descriptor(empty, 0), empty).verification.bytes, 0);
+  assert.throws(() => inspectedArtifact(descriptor(empty, 1), empty), /--max-bytes 0/);
+  const report = JSON.parse(receipt('seed'));
+  report.receiver.bytes_received = 0;
+  assert.equal(verifiedReceipt(JSON.stringify(report), 'seed', digest, undefined, 0).bytes_received, 0);
+  report.receiver.bytes_received = 4294967297;
+  assert.throws(() => verifiedReceipt(JSON.stringify(report), 'seed', digest), /--max-bytes 4294967296/);
+  assert.equal(verifiedReceipt(JSON.stringify(report), 'seed', digest, undefined, large.maxBytes).bytes_received,
+    report.receiver.bytes_received);
+  assert.throws(() => inspectedArtifact(descriptor(options, 4294967297), options), /--max-bytes 4294967296/);
+  assert.equal(inspectedArtifact(descriptor(large, 4294967297), large).verification.bytes, 4294967297);
+
+  const bounded = fleetOptions({ ...options, maxBytes: '79' }, ['oversized', 'small']);
+  const donors = [], rows = [];
+  const summary = await distribute(bounded, (_, donor, recipient) => {
+    donors.push(donor);
+    const report = JSON.parse(receipt(donor));
+    if (recipient === 'small') report.receiver.bytes_received = 79;
+    return JSON.stringify(report);
+  }, row => rows.push(row));
+  assert.deepEqual([summary.committed, summary.failed], [1, 1]);
+  assert.deepEqual(donors, ['seed', 'seed'], 'oversized receipts cannot authorize another donor');
+  assert.match(rows[0].error, /--max-bytes 79/);
 });
 
 test('abort stops scheduling recipients even when the active pull completes', async () => {
@@ -513,9 +549,10 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
     '#!/usr/bin/env node',
     "const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');",
     'const a=process.argv.slice(2), arg=k=>a[a.indexOf(k)+1], root=process.env.TEST_ROOT;',
+    'if(arg("--max-bytes")!==process.env.TEST_MAX_BYTES) process.exit(44);',
     'fs.appendFileSync(path.join(root,"calls"),a[0]+"\\n");',
     'if(a[0]==="__bond-descriptor"){',
-    '  if(a[1]!=="--rq-auth-key-stdin"||a[2]!=="--") process.exit(41);',
+    '  if(a[1]!=="--rq-auth-key-stdin"||a[2]!=="--max-bytes"||a[4]!=="--") process.exit(41);',
     '  const key=fs.readFileSync(0,"utf8");',
     '  if(!/^[a-f0-9]{64}\\n$/.test(key)||process.argv.some(s=>s.includes(key.trim()))) process.exit(42);',
     '  fs.appendFileSync(path.join(root,"auth"),key);',
@@ -532,9 +569,11 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
     '    receiver:{event:"atp_bond_receive",transport:"rq",committed:true,files:1,enrolled_donors:hosts.length,bytes_received:content.length,transfer_id:"ab".repeat(16)}}));',
     '}else process.exit(43);',
   ].join('\n'), { mode: 0o700 });
-  const run = (source, targets = ['one'], executable = atp) => spawnSync(process.execPath, [script, '--seed', 'seed',
-    '--atp', executable, '--file', source, '--sha256', sha256, '--resume', ...targets], {
-    encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: dir + ':' + process.env.PATH, TEST_ROOT: dir },
+  const run = (source, targets = ['one'], executable = atp, maxBytes) => spawnSync(process.execPath, [script, '--seed', 'seed',
+    '--atp', executable, '--file', source, '--sha256', sha256, '--resume',
+    ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...targets], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: dir + ':' + process.env.PATH,
+      TEST_ROOT: dir, TEST_MAX_BYTES: String(maxBytes ?? 4294967296) },
   });
   const result = run(file, ['one', 'two']);
   assert.equal(result.status, 0, result.stderr);
@@ -549,6 +588,19 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
   assert.equal(created.status, 0, created.stderr);
   assert.deepEqual(readFileSync(absent), bytes);
   assert.equal(JSON.parse(created.stdout.trim().split('\n').at(-1)).committed, 1);
+
+  const largeLimit = run(join(dir, 'larger-budget.bin'), ['one'], atp, 8589934592);
+  assert.equal(largeLimit.status, 0, largeLimit.stderr);
+  assert.equal(JSON.parse(largeLimit.stdout.trim().split('\n').at(-1)).committed, 1);
+  const exact = run(file, ['one'], atp, bytes.length);
+  assert.equal(exact.status, 0, exact.stderr);
+  assert.equal(JSON.parse(exact.stdout.trim().split('\n').at(-1)).already_present, 1);
+  const beforeTooSmall = readFileSync(calls, 'utf8');
+  const tooSmall = run(file, ['one'], atp, bytes.length - 1);
+  assert.equal(tooSmall.status, 1, tooSmall.stderr);
+  assert.match(tooSmall.stdout, /--max-bytes/);
+  assert.equal(JSON.parse(tooSmall.stdout.trim().split('\n').at(-1)).failed, 1);
+  assert.equal(readFileSync(calls, 'utf8').slice(beforeTooSmall.length).includes('bond-pull'), false);
 
   const bad = join(dir, 'different.bin'), link = join(dir, 'linked.bin'), dangling = join(dir, 'dangling.bin');
   const directory = join(dir, 'directory'), loop = join(dir, 'loop');
@@ -589,8 +641,9 @@ test('local bootstrap verifies every seed and starts the cascade only from prove
     assert.equal(cleaned, true, 'local staging is retired before recipient work starts');
     donors.push(donor); return receipt(donor);
   }, row => rows.push(row), undefined, {
-    prepare: async (source, name, pin) => {
+    prepare: async (source, name, pin, signal, maxBytes) => {
       assert.deepEqual([source, name, pin], ['/local/original', 'archive', digest]);
+      assert.equal(maxBytes, config.maxBytes);
       return snapshot;
     },
     probe: async (_, host) => {
