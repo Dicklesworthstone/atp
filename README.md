@@ -491,6 +491,32 @@ leaves queued hosts unstarted. Closing SSH does not guarantee that a remote
 installer or compiler has exited. Inspect a timed-out host before retrying a
 source build.
 
+To test the data route immediately after installation, add `--verify-transfer`
+and provide one explicit address for each selected SSH host. Each address
+must be a unicast IP the receiver can bind and the controller can reach.
+The controller checks the mappings before changing any host.
+
+```bash
+skills/atp/scripts/fleet-install.sh --from-source --jobs 2 \
+  --verify-transfer quic --local-atp "$HOME/.local/bin/atp" \
+  --peer-address linux-box=192.0.2.10 --peer-address mac-box=192.0.2.11 \
+  linux-box mac-box
+```
+
+Use matching ATP builds and known SSH host keys. The controller needs Python 3
+and a local ATP sender (`atp` on PATH by default), plus OpenSSL for QUIC.
+The remote interpreter defaults to `python3` on Unix and `python` on Windows.
+Use `--remote-python` to override it. The check runs the installed executable
+in the remote user's `~/.local/bin` and verifies the received 3 MiB sample
+and both endpoint reports. Successful rows include a SHA-256 and elapsed
+milliseconds per transport. A failed transfer marks that host `FAILED` and
+leaves the installed binary in place. The host deadline includes verification.
+
+Choose `quic` for encryption. On trusted networks, `tcp`, `rq` and `all` are
+also available and send unencrypted data. With matching source builds, use
+`--verify-transfer rq --rq-resync` to check a one-byte edit and a repeat
+transfer. The result also includes changed and unchanged payload counts.
+
 For features available in the current source pin, deploy matching source builds
 to all selected peers:
 

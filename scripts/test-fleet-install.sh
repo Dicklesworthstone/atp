@@ -624,6 +624,7 @@ python3 - "$fleet" "$work" <<'PY'
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -651,6 +652,8 @@ import sys
 args = sys.argv[sys.argv.index("--") + 1:]
 host, command = args
 root = Path(os.environ["ATP_SCHED_CASE"])
+if os.environ.get("ATP_SCHED_BINARY"):
+    assert "StrictHostKeyChecking=yes" in sys.argv and "ForwardAgent=no" in sys.argv
 with (root / "ssh.calls").open("a") as log:
     log.write(host + "\n")
 if command == "uname -s":
@@ -681,7 +684,11 @@ installer.write_text('''#!/bin/bash
 set -eu
 python3 "$ATP_SCHED_ACTIVITY"
 mkdir -p "$HOME/.local/bin"
-printf '#!/bin/sh\\necho "atp 0.3.8"\\n' > "$HOME/.local/bin/atp"
+if [[ -n ${ATP_SCHED_BINARY:-} ]]; then
+    cp "$ATP_SCHED_BINARY" "$HOME/.local/bin/atp"
+else
+    printf '#!/bin/sh\\necho "atp 0.3.8"\\n' > "$HOME/.local/bin/atp"
+fi
 chmod +x "$HOME/.local/bin/atp"
 ''')
 activity = root / "activity.py"
@@ -710,6 +717,15 @@ def record(event):
         state.truncate()
 
 record("start")
+if root.name == "concurrent" and host in ("slow", "fast"):
+    # Enforce actual overlap and out-of-order completion even when interpreter
+    # startup on a loaded controller takes longer than the artificial delay.
+    (root / (host + ".started")).touch()
+    gate = root / ("fast.finished" if host == "slow" else "slow.started")
+    deadline = time.monotonic() + 8
+    while not gate.exists():
+        assert time.monotonic() < deadline, "concurrent worker never reached its gate"
+        time.sleep(0.02)
 if host.startswith("hung"):
     # This process and its descendant both ignore graceful shutdown, so
     # killing only the top-level worker or only sending TERM is insufficient.
@@ -721,6 +737,8 @@ if host.startswith("hung"):
 else:
     time.sleep(0.7 if host == "slow" else 0.2)
 record("end")
+if root.name == "concurrent" and host == "fast":
+    (root / "fast.finished").touch()
 if host == "missing-log":
     # Simulate a local spool-read failure after the worker completes. The
     # supervisor must forget the reaped process group and continue the fleet.
@@ -781,6 +799,102 @@ assert [host for host, event, _ in state["events"] if event == "end"][0] == "fas
 assert (case / "curl.calls").read_text().splitlines().count("controller") == 1
 assert_stopped(case)
 
+# Install an executable fixture, then run the actual smoke and peer helpers,
+# receipt checker and SHA comparisons. The stand-in peers test which address
+# was selected, carrying the bytes on loopback regardless of the advertised IP.
+executable("controller atp", r'''#!/usr/bin/env python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+cmd = sys.argv[1]
+if cmd == "--version":
+    print("atp 0.3.8")
+    sys.exit(0)
+if cmd == "rq-keygen":
+    print("a" * 64)
+    sys.exit(0)
+if "--help" in sys.argv:
+    print("--allow-plaintext")
+    sys.exit(0)
+tier = sys.argv[sys.argv.index("--transport") + 1]
+if tier == "rq":
+    assert "--rq-authenticated-control" in sys.argv and "--rq-auth-key-stdin" in sys.argv
+    assert sys.stdin.readline().strip() == "a" * 64
+elif tier == "tcp":
+    assert "--allow-plaintext" in sys.argv
+receipt = dict(transport=tier, transfer_id="fixture", files=1, committed=True)
+size = 3145728
+if cmd == "recv":
+    host = os.environ["ATP_SCHED_HOST"]
+    assert Path(sys.argv[0]) == Path.home() / ".local/bin/atp"
+    address = sys.argv[sys.argv.index("--listen") + 1].rsplit(":", 1)[0]
+    assert address == ("[2001:db8::2]" if host == "fast" else "192.0.2.1")
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        label = "rq control" if tier == "rq" else tier
+        print(f"atp: {label} listening on {address}:{server.getsockname()[1]}, ready", file=sys.stderr)
+        conn, _ = server.accept()
+        with conn:
+            data = conn.makefile("rb").read()
+            assert len(data) == size
+            path = Path(sys.argv[2]) / "payload.bin"
+            if path.exists():
+                assert "--rq-delta-chunks" in sys.argv
+                size = 0 if data == path.read_bytes() else 1048576
+            path.write_bytes(data if host != "corrupt" else data[:-1] + bytes([data[-1] ^ 1]))
+            (Path.home() / (tier + ".digest")).write_text(hashlib.sha256(data).hexdigest())
+            conn.sendall(str(size).encode())
+    receipt.update(event="atp_receive", bytes_received=size, symbols_accepted=int(size == 3145728))
+else:
+    address, port = sys.argv[3].rsplit(":", 1)
+    assert address in ("192.0.2.1", "[2001:db8::2]")
+    with socket.create_connection(("127.0.0.1", int(port))) as conn:
+        conn.sendall(Path(sys.argv[2]).read_bytes())
+        conn.shutdown(socket.SHUT_WR)
+        size = int(conn.makefile("rb").read())
+    receipt.update(event="atp_send", bytes_sent=size, symbols_sent=int(size == 3145728),
+                   sha_ok=True, merkle_ok=True)
+print(json.dumps(receipt))
+''')
+
+local_atp = str(bin_dir / "controller atp")
+case, env = environment("verify")
+run = subprocess.run([shell, str(fleet), "--jobs", "2", "--verify-transfer", "tcp",
+                      "--local-atp", local_atp, "--peer-address", "fast=2001:db8::2",
+                      "--peer-address", "corrupt=192.0.2.1", "corrupt", "fast"],
+                     env=dict(env, ATP_SCHED_BINARY=local_atp),
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+assert run.returncode == 1, (run.stdout, run.stderr)
+bad, good = rows(run.stdout)
+assert bad[:2] == ["corrupt", "FAILED"] and "installed atp 0.3.8, tcp transfer verification failed" in bad[2], bad
+assert good[:2] == ["fast", "OK"] and "verified=tcp address=2001:db8::2" in good[2], good
+assert "tcp.sha256=" + (case / "fast/tcp.digest").read_text() in good[2]
+assert re.search(r"tcp.ms=[0-9]+$", good[2])
+assert_stopped(case)
+
+for mode in (["rq", "--rq-resync"], ["all", "--rq-authenticated-control"]):
+    if mode[0] == "all" and not shutil.which("openssl"):
+        continue
+    case, env = environment("verify-" + mode[0])
+    run = subprocess.run([shell, str(fleet), "--verify-transfer", *mode,
+                          "--local-atp", local_atp, "--peer-address", "fast=2001:db8::2", "fast"],
+                         env=dict(env, ATP_SCHED_BINARY=local_atp),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    result, = rows(run.stdout)
+    assert result[:2] == ["fast", "OK"]
+    for tier in (["rq"] if mode[0] == "rq" else ["tcp", "rq", "quic"]):
+        assert tier + ".sha256=" + (case / "fast" / (tier + ".digest")).read_text() in result[2]
+    if mode[0] == "rq":
+        assert "rq.changed_bytes=1048576 rq.unchanged_bytes=0" in result[2]
+    assert_stopped(case)
+print("Post-install transfer checks passed for route selection, integrity failure, RQ resync and mixed transports.")
+
 # Failure to read a completed worker's spool is a per-host failure; it must
 # neither abort active workers nor prevent the next queued host from starting.
 case, env = environment("missing-log")
@@ -838,6 +952,18 @@ finally:
         process.wait(timeout=8)
 
 case, env = environment("invalid")
+for flags in (["--peer-address", "fast=192.0.2.1"],
+              ["--verify-transfer", "tcp"], ["--verify-transfer", "invalid"],
+              ["--verify-transfer", "tcp", "--peer-address", "fast=224.0.0.1"],
+              ["--verify-transfer", "tcp", "--peer-address", "fast=::"],
+              ["--verify-transfer", "tcp", "--peer-address", "fast=not-an-ip"],
+              ["--verify-transfer", "tcp", "--peer-address", "slow=192.0.2.1"],
+              ["--verify-transfer", "tcp", "--peer-address", "fast=192.0.2.1", "--rq-resync"],
+              ["--verify-transfer", "all", "--peer-address", "fast=192.0.2.1",
+               "--peer-address", "fast=192.0.2.2", "slow"]):
+    run = subprocess.run([shell, str(fleet), "--local-atp", local_atp, *flags, "fast"], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+    assert run.returncode == 2, (flags, run.stdout, run.stderr)
 for flags in (["--jobs"], ["--jobs", "0"], ["--jobs", "65"], ["--jobs", "01"],
               ["--jobs", "1;echo bad"], ["--timeout"], ["--timeout", "0"],
               ["--timeout", "86401"], ["--timeout", "01"], ["--timeout", "-1"],

@@ -4,8 +4,11 @@ set -uo pipefail
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 usage() {
-  echo 'usage: fleet-install.sh --list | [--jobs N] [--timeout SECONDS] [--version vX.Y.Z] [--offline DIR | --from-source] [--with-zstd] [--with-local-sync] [--source-rev SHA] (--all | HOST...)' >&2
+  echo 'usage: fleet-install.sh --list | [--jobs N] [--timeout SECONDS] [--version vX.Y.Z] [--offline DIR | --from-source] [--with-zstd] [--with-local-sync] [--source-rev SHA] [verification options] (--all | HOST...)' >&2
   echo '  --jobs 1..64 (default 1); --timeout 1..86400 (default 300, or 3600 for source builds)' >&2
+  echo '  --verify-transfer quic|tcp|rq|all --peer-address HOST=IP (once per selected host)' >&2
+  echo '  [--local-atp PATH] [--remote-python python|python3] [--rq-authenticated-control] [--rq-resync]' >&2
+  echo '  Verification sends real traffic to each IP. TCP and RQ payloads are unencrypted.' >&2
   echo '  Rollouts require Python 3.6+ on a Unix/macOS controller; remote Windows hosts are supported.' >&2
   exit 2
 }
@@ -37,8 +40,31 @@ with_zstd=0
 with_local_sync=0
 source_revision=""
 source_stage=""
+verify_transfer=""
+peer_addresses=()
+peer_ips=""
+local_atp=""
+remote_python=""
+strict_rq=0
+rq_resync=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --verify-transfer)
+      case ${2:-} in tcp|rq|quic|all) verify_transfer=$2 ;; *) usage ;; esac
+      shift 2 ;;
+    --peer-address)
+      [[ ${2:-} == ?*=?* ]] || usage
+      peer_addresses+=("$2")
+      shift 2 ;;
+    --local-atp)
+      [[ -n ${2:-} ]] || usage
+      local_atp=$2
+      shift 2 ;;
+    --remote-python)
+      case ${2:-} in python|python3) remote_python=$2 ;; *) usage ;; esac
+      shift 2 ;;
+    --rq-authenticated-control) strict_rq=1; shift ;;
+    --rq-resync) rq_resync=1; shift ;;
     --jobs)
       [[ "${2:-}" =~ ^[1-9][0-9]?$ ]] && [ "$2" -le 64 ] || usage
       jobs=$2
@@ -101,7 +127,61 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 python3 -c 'import os, sys; sys.exit(0 if os.name == "posix" and sys.version_info >= (3, 6) else "Fleet rollouts require Python 3.6+ on a Unix/macOS controller")' || exit 2
-repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P) || exit 1
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+repo_root=$(cd "$script_dir/../../.." && pwd -P) || exit 1
+
+# Resolve every route before downloading installers or changing a host. SSH
+# aliases (especially bastion routes) do not identify a reachable ATP bind IP.
+if [[ -n $verify_transfer ]]; then
+  [[ $strict_rq == 0 || $verify_transfer == rq || $verify_transfer == all ]] || usage
+  [[ $rq_resync == 0 || $verify_transfer == rq ]] || usage
+  [[ ${#peer_addresses[@]} -eq ${#HOSTS[@]} ]] || usage
+  peer_ips=$(python3 - "${HOSTS[@]}" -- "${peer_addresses[@]}" <<'ROUTES'
+import ipaddress
+import sys
+
+split = sys.argv.index("--")
+hosts = sys.argv[1:split]
+selected = set(hosts)
+routes = {}
+for pair in sys.argv[split + 1:]:
+    host, _, address = pair.partition("=")
+    if host not in selected or host in routes:
+        sys.exit("Expected one --peer-address per selected host, got duplicate or unknown " + host)
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        sys.exit("Invalid --peer-address for " + host)
+    target = getattr(ip, "ipv4_mapped", None) or ip
+    if ("%" in address or target.is_multicast or target.is_unspecified or
+            target.is_loopback or str(target) == "255.255.255.255"):
+        sys.exit("Expected a reachable unicast peer IP for " + host)
+    routes[host] = str(ip)
+print(" ".join(routes[h] for h in hosts))
+ROUTES
+  ) || exit 2
+  local_atp=${local_atp:-atp}
+  if ! sender_path=$(type -P -- "$local_atp") || [[ ! -f $sender_path || ! -x $sender_path ]]; then
+    echo "Transfer verification requires a local ATP executable: $local_atp" >&2
+    exit 2
+  fi
+  local_atp=$sender_path
+  [[ ${ATP_SMOKE_TIMEOUT:-60} =~ ^[1-9][0-9]{0,5}$ ]] || {
+    echo 'Invalid ATP_SMOKE_TIMEOUT' >&2; exit 2
+  }
+  if [[ $verify_transfer == quic || $verify_transfer == all ]]; then
+    command -v openssl >/dev/null || { echo 'QUIC verification requires OpenSSL' >&2; exit 2; }
+  fi
+  for helper in smoke.sh peer-recv.py check-report.sh; do
+    [[ -s $script_dir/$helper && -f $script_dir/$helper && -r $script_dir/$helper &&
+       ( $helper != check-report.sh || -x $script_dir/$helper ) ]] || {
+      echo "Missing transfer verification helper: $helper" >&2; exit 2
+    }
+  done
+  SSH_OPTS+=(-o StrictHostKeyChecking=yes -o ForwardAgent=no)
+elif (( ${#peer_addresses[@]} || strict_rq || rq_resync )) || [[ -n $local_atp || -n $remote_python ]]; then
+  usage
+fi
 
 if [ -n "$bundle" ]; then
   [ -n "$version" ] || { echo '--offline requires --version vX.Y.Z' >&2; exit 2; }
@@ -399,8 +479,40 @@ with zipfile.ZipFile(sys.stdout.buffer, "w") as carrier:
 PY
 }
 
+# Run in the install worker's process group and deadline. Only the local smoke
+# driver writes stdout, so peer diagnostics cannot masquerade as proof rows.
+verify_host() {
+  local host=$1 ip=$2 platform=$3 log=$4 interpreter=$remote_python
+  local line tier summary="" endpoint=$ip
+  local tiers=("$verify_transfer") args=(--transport "$verify_transfer" --peer "$host" --address "$ip")
+  if [[ -z $interpreter ]]; then
+    if [[ $platform == windows ]]; then interpreter=python; else interpreter=python3; fi
+  fi
+  args+=(--remote-python "$interpreter" --remote-atp @installed)
+  if (( strict_rq )); then args+=(--rq-authenticated-control); fi
+  if (( rq_resync )); then args+=(--rq-resync); fi
+  if ! "$BASH" "$script_dir/smoke.sh" "${args[@]}" -- "$local_atp" >"$log" 2>"$log.err"; then
+    # Do not forward arbitrary endpoint logs (or credentials) into fleet TSV.
+    grep -m 1 '^FAIL:' "$log.err" | cut -c 1-256
+    return 1
+  fi
+  if [[ $ip == *:* ]]; then endpoint="[$ip]"; fi
+  if [[ $verify_transfer == all ]]; then tiers=(tcp rq quic); fi
+  for tier in "${tiers[@]}"; do
+    line=$(grep -F -- "OK: 3 MiB $tier transfer to $host ($endpoint:" "$log") || return 1
+    [[ $line =~ ,\ SHA-256\ ([0-9a-f]{64}),\ ([0-9]+)\ ms\ from\ send\ start\ through\ verification$ ]] || return 1
+    summary+=" $tier.sha256=${BASH_REMATCH[1]} $tier.ms=${BASH_REMATCH[2]}"
+  done
+  if (( rq_resync )); then
+    line=$(grep '^OK: authenticated RQ resync verified ' "$log") || return 1
+    [[ $line =~ baseline=3145728,\ changed=([1-9][0-9]*),\ unchanged=0\ payload\ bytes ]] || return 1
+    summary+=" rq.changed_bytes=${BASH_REMATCH[1]} rq.unchanged_bytes=0"
+  fi
+  printf 'verified=%s address=%s%s' "$verify_transfer" "$ip" "$summary"
+}
+
 run_host() {
-  local h=$1 remote_log=$2 platform os status detail suffix actual
+  local h=$1 remote_log=$2 ip=$3 platform os status detail suffix actual proof
   platform=unix
   if ssh -n "${SSH_OPTS[@]}" -- "$h" 'uname -s' > "$remote_log" 2>/dev/null; then
     os=$(head -c 256 "$remote_log")
@@ -408,7 +520,11 @@ run_host() {
     case "$os" in
       Linux|Darwin) ;;
       MINGW*|MSYS*|CYGWIN*) platform=windows ;;
-      *) printf '%s\tSKIPPED\tunsupported remote OS (%s)\n' "$h" "$os"; return 0 ;;
+      *)
+        if [[ -n $verify_transfer ]]; then
+          printf '%s\tFAILED\tunsupported remote OS for transfer verification\n' "$h"; return 1
+        fi
+        printf '%s\tSKIPPED\tunsupported remote OS (%s)\n' "$h" "$os"; return 0 ;;
     esac
   else
     status=$?
@@ -477,35 +593,40 @@ REMOTE
         { [ -n "$version" ] && [ "$actual" != "atp ${version#v}" ]; }; then
       printf '%s\tFAILED\tremote did not confirm the requested source build\n' "$h"
       return 1
-    else
-      printf '%s\tOK\t%s\n' "$h" "$detail"
     fi
   elif [ "$detail" != "atp ${version#v}" ]; then
     printf '%s\tFAILED\tremote did not confirm atp %s\n' "$h" "${version#v}"
     return 1
-  else
-    printf '%s\tOK\t%s\n' "$h" "$detail"
   fi
+  if [[ -n $verify_transfer ]]; then
+    if ! proof=$(verify_host "$h" "$ip" "$platform" "$remote_log.proof"); then
+      printf '%s\tFAILED\tinstalled %s, %s transfer verification failed (%s)\n' \
+        "$h" "$detail" "$verify_transfer" "${proof:-missing transfer evidence}"
+      return 1
+    fi
+    detail+=" $proof"
+  fi
+  printf '%s\tOK\t%s\n' "$h" "$detail"
 }
 
 # Snapshot the resolved inputs, functions and Bash arrays once. Each worker
-# receives just a hostname as an argv entry; none of the host input is code.
+# receives the host and optional address as arguments, never as shell code.
 # declare -p/-f also preserve quoting on the Bash 3.2 shipped by macOS.
 worker="$rollout_stage/worker.sh"
 {
   printf '#!/usr/bin/env bash\nset -uo pipefail\n'
   declare -p SSH_OPTS version installer_ref bundle source_mode source_features \
-    source_revision source_stage repo_root
+    source_revision source_stage repo_root script_dir verify_transfer local_atp remote_python strict_rq rq_resync
   declare -f install_source_unix install_source_windows install_windows \
-    offline_installer_dir offline_unix offline_windows run_host
-  printf '\nrun_host "$1" "$2"\n'
+    offline_installer_dir offline_unix offline_windows verify_host run_host
+  printf '\nrun_host "$1" "$2" "$3"\n'
 } > "$worker" || exit 1
 
 # Exec preserves the controller PID for cancellation. The Python supervisor
 # owns cleanup from here and gives each worker its own local process group,
 # including SSH and any carrier pipeline. Closing SSH does not guarantee that
 # a remote compiler or installer has stopped; timed-out hosts need inspection.
-exec python3 - "$rollout_stage" "$BASH" "$jobs" "$host_timeout" "${HOSTS[@]}" <<'SUPERVISOR'
+exec python3 - "$rollout_stage" "$BASH" "$jobs" "$host_timeout" "$peer_ips" "${HOSTS[@]}" <<'SUPERVISOR'
 import os
 from pathlib import Path
 import shutil
@@ -517,7 +638,8 @@ import time
 
 stage, shell = Path(sys.argv[1]), sys.argv[2]
 jobs, timeout = int(sys.argv[3]), int(sys.argv[4])
-hosts = sys.argv[5:]
+hosts = sys.argv[6:]
+addresses = sys.argv[5].split() if sys.argv[5] else [""] * len(hosts)
 interrupted = 0
 active = {}
 results = {}
@@ -599,7 +721,8 @@ def supervise():
             try:
                 with (stage / (str(index) + ".log")).open("wb") as log:
                     process = subprocess.Popen(
-                        [shell, str(stage / "worker.sh"), hosts[index], str(stage / (str(index) + ".remote.log"))],
+                        [shell, str(stage / "worker.sh"), hosts[index],
+                         str(stage / (str(index) + ".remote.log")), addresses[index]],
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                         start_new_session=True,
                     )

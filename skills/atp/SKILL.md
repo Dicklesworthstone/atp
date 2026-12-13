@@ -118,7 +118,13 @@ the rollout. `--source-rev SHA` selects an exact upstream commit; `--version`
 selects a release pin and checks the executable version. Source rollouts require
 native build tools and outbound access on each host, rebuild matching versions,
 and report the source revision and features with the installed version. Run the
-transfer smoke test afterward; a successful install does not prove connectivity.
+transfer smoke test afterward or request it during installation. Use
+`--verify-transfer quic --peer-address HOST=IP` with a reachable IP for each
+selected host, known host keys, a matching local ATP sender and OpenSSL.
+The helper checks the installed binary and reports the SHA-256 and elapsed
+milliseconds for each verified transport. On a trusted network with matching
+source builds, use `--verify-transfer rq --rq-resync` to check delta reuse.
+Verification failures leave the installed binary in place and fail that host.
 
 ## Distribute a pinned artifact across a fleet
 
