@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { bootstrapCommand, parseMaxBytes, parseReport, prepareSnapshot, removeSnapshot,
@@ -161,7 +162,7 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
     minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp,
-    inventory = false, discover = false, uploadsPerDonor = '1' }, recipients) {
+    inventory = false, discover = false, uploadsPerDonor = '1', allowUdp = [] }, recipients) {
   if (typeof inventory !== 'boolean' || typeof discover !== 'boolean' || (inventory && discover)) {
     throw new Error('choose either --inventory or --discover');
   }
@@ -199,6 +200,17 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     throw new Error('--local-atp requires --source and must name the local ATP executable');
   }
   if (typeof resume !== 'boolean') throw new Error('--resume must be a boolean');
+  // An SSH host alias is not a grant to bind a public or wildcard listener.
+  // Only the exact recipient listed here may probe UDP on the named interface.
+  const udpReceivers = new Map();
+  for (const route of Array.isArray(allowUdp) ? allowUdp : [allowUdp]) {
+    const [host, ip, extra] = typeof route === 'string' ? route.split('=') : [];
+    if (inventory || extra !== undefined || !recipients.includes(host) || udpReceivers.has(host)
+        || !ip || !isIPv4(ip) || !usableReceiver(ip)) {
+      throw new Error('--allow-udp requires one RECIPIENT=IPv4 mapping per selected UDP receiver');
+    }
+    udpReceivers.set(host, ip);
+  }
   function limit(input, max, label) {
     const n = Number(input);
     if (!/^[0-9]+$/.test(String(input)) || !Number.isSafeInteger(n) || n < 1 || n > max) {
@@ -214,7 +226,7 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
   }
   return { seed: seeds[0], seeds: [...seeds], file, directory: file.slice(0, file.lastIndexOf('/')) || '/',
     sha256: sha256.toLowerCase(), jobs: limit(jobs, 128, '--jobs'),
-    donorsPerTransfer: width,
+    donorsPerTransfer: width, udpReceivers,
     minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
     bwlimit: cap, uploadsPerDonor: parallel,
     maxBytes: parseMaxBytes(maxBytes),
@@ -224,6 +236,11 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
 
 const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 
+function usableReceiver(ip) {
+  const first = Number(ip.split('.')[0]);
+  return first > 0 && first !== 127 && first < 224;
+}
+
 // A bonded regular file has one unsplit descriptor entry. The pinned codec
 // addresses 256 blocks per entry and up to 56,403 source symbols per block.
 // Use the smallest viable block once the actual byte count is known. Before
@@ -231,7 +248,8 @@ const shellQuote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 const maxBlock = 56_403 * 1400;
 const maxBondedBytes = 256 * maxBlock;
 
-export function pullCommand(config, donor) {
+export function pullCommand(config, donor, recipient) {
+  const address = config.udpReceivers?.get(recipient);
   const budget = parseMaxBytes(config.maxBytes);
   const bytes = config.artifactBytes ?? Math.min(maxBondedBytes, budget);
   if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > budget || bytes > maxBondedBytes) {
@@ -239,7 +257,7 @@ export function pullCommand(config, donor) {
   }
   const block = Math.max(512 * 1024, Math.ceil(bytes / 256));
   const args = [config.atp, 'bond-pull', '--donors', Array.isArray(donor) ? donor.join(',') : donor,
-    '--transport', 'ssh', '--listen', '127.0.0.1:0', '--remote-shell', 'posix',
+    '--transport', address ? 'auto' : 'ssh', '--listen', (address ?? '127.0.0.1') + ':0', '--remote-shell', 'posix',
     '--remote-atp', config.atp, '--expect-file-sha256', config.sha256,
     '--max-bytes', String(budget), '--symbol-size', '1400', '--max-block-size', String(block)];
   if (config.minDonors !== undefined) args.push('--min-donors', String(config.minDonors));
@@ -353,37 +371,70 @@ async function reconcile(config, probe, emit, signal) {
     failed: rejected.size, unstarted: config.recipients.slice(next) };
 }
 
-export function verifiedReceipt(output, donor, digest, minimum, maxBytes, file) {
+// An explicit listener gives the pinned engine exactly one distinct UDP
+// candidate. A tailnet address can be labelled direct when the donor has
+// no Tailscale CLI. Bind every probe and any fallback to that same address.
+function verifiedRoute(leg, ip, control) {
+  const onInterface = endpoint => typeof endpoint === 'string' && endpoint.startsWith(ip + ':')
+    && /^[1-9][0-9]{0,4}$/.test(endpoint.slice(ip.length + 1))
+    && Number(endpoint.slice(ip.length + 1)) <= 65535;
+  if (!onInterface(control) || typeof leg.exit_ok !== 'boolean'
+      || !Array.isArray(leg.path_probes) || leg.path_probes.length !== 1) return false;
+  const probe = leg.path_probes[0];
+  if (!probe || !['direct', 'tailscale'].includes(probe.transport) || probe.control_addr !== control) return false;
+  const result = probe.result;
+  const endpoints = result?.receiver_endpoints;
+  if (!Array.isArray(endpoints) || !endpoints.every(onInterface)
+      || new Set(endpoints).size !== endpoints.length
+      || !Number.isInteger(result.confirmed_endpoints) || result.confirmed_endpoints < 0
+      || result.confirmed_endpoints > endpoints.length) return false;
+  if (leg.transport === 'ssh') {
+    const port = Number(control.slice(ip.length + 1));
+    return result.udp_reachable === false && leg.dial === '127.0.0.1:' + port
+      && leg.ssh_tunnel?.donor_dial === leg.dial && leg.ssh_tunnel.local_port === port
+      && leg.ssh_tunnel.receiver_endpoint === control
+      && leg.ssh_tunnel.live_forward_wired === true && leg.ssh_tunnel.symbol_transport === 'control-stream';
+  }
+  return leg.dial === control && leg.transport === probe.transport && !Object.hasOwn(leg, 'ssh_tunnel')
+    && result.udp_reachable === true && result.reason == null
+    && endpoints.length > 0 && result.confirmed_endpoints === endpoints.length;
+}
+
+export function verifiedReceipt(output, donor, digest, minimum, maxBytes, file, udpAddress) {
   maxBytes = parseMaxBytes(maxBytes);
   const report = parseReport(output);
   const receiver = report?.receiver;
   const expected = new Set(Array.isArray(donor) ? donor : [donor]);
   const required = minimum === undefined ? expected.size : minimum;
   const skipped = [];
+  const routes = [];
   let launched = 0;
   function allExpected(hosts) {
     return Array.isArray(hosts) && hosts.length === expected.size
       && new Set(hosts).size === expected.size && hosts.every(host => expected.has(host));
   }
   function validLeg(leg) {
-    if (leg && !Object.hasOwn(leg, 'stage') && leg.error == null
-        && (leg.transport === 'ssh' || (minimum === undefined && leg.transport === undefined))
-        && (minimum === undefined || typeof leg.exit_ok === 'boolean')
-        && leg.ssh_tunnel?.live_forward_wired === true
-        && leg.ssh_tunnel?.symbol_transport === 'control-stream') {
+    if (leg && !Object.hasOwn(leg, 'stage') && leg.error == null) {
+      if (udpAddress) {
+        if (!verifiedRoute(leg, udpAddress, report.control_advertise)) return false;
+        routes.push({ host: leg.host, transport: leg.transport });
+      } else if (!(leg.transport === 'ssh' || (minimum === undefined && leg.transport === undefined))
+          || (minimum !== undefined && typeof leg.exit_ok !== 'boolean')
+          || leg.ssh_tunnel?.live_forward_wired !== true
+          || leg.ssh_tunnel?.symbol_transport !== 'control-stream') return false;
       launched++;
       return true;
     }
-    // These are the native SSH-only failures that omit a launched donor leg.
     // A late exit from a wired leg is separate from the receiver's commit.
-    if (minimum === undefined || !leg || !['reference_preflight', 'launch'].includes(leg.stage)
+    const stages = udpAddress ? ['reference_preflight', 'path_probe', 'launch'] : ['reference_preflight', 'launch'];
+    if (minimum === undefined || !leg || !stages.includes(leg.stage)
         || leg.exit_ok !== false || typeof leg.error !== 'string' || !leg.error.trim()
         || Object.keys(leg).some(key => !['host', 'stage', 'exit_ok', 'error'].includes(key))) return false;
     skipped.push({ host: leg.host, stage: leg.stage, error: leg.error });
     return true;
   }
   if (report?.event !== 'atp_bond_pull' || report.transport !== 'rq'
-      || report.transport_preference !== 'ssh' || report.verified_file_sha256 !== digest
+      || report.transport_preference !== (udpAddress ? 'auto' : 'ssh') || report.verified_file_sha256 !== digest
       || !consistentSuccess(report) || !consistentSuccess(receiver)
       || !Number.isSafeInteger(required) || required < 1 || required > expected.size
       || ((minimum !== undefined || Object.hasOwn(report, 'minimum_donors'))
@@ -405,6 +456,7 @@ export function verifiedReceipt(output, donor, digest, minimum, maxBytes, file) 
     throw new Error('receiver did not confirm a committed pull of the pinned artifact within --max-bytes ' + maxBytes);
   }
   return { transfer_id: receiver.transfer_id, bytes_received: receiver.bytes_received,
+    ...(udpAddress ? { routes } : {}),
     ...(minimum === undefined ? {} : { minimum_donors: required,
       enrolled_donors: receiver.enrolled_donors, skipped_donors: skipped }) };
 }
@@ -473,7 +525,8 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
       const donor = donors.length === 1 ? donors[0] : donors;
       const recipient = task.recipient;
       const job = Promise.resolve().then(() => pull({ ...config, artifactBytes }, donor, recipient, signal))
-        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors, config.maxBytes, config.file))
+        .then(output => verifiedReceipt(output, donor, config.sha256, config.minDonors, config.maxBytes,
+          config.file, config.udpReceivers?.get(recipient)))
         .then(receipt => {
           artifactBytes ??= receipt.bytes_received;
           if (receipt.bytes_received !== artifactBytes) {
@@ -525,6 +578,8 @@ const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/ar
 
 --source verifies a private local snapshot, inspects seeds, and uploads only missing seed files through SSH. Matching seed files are reused; conflicts fail. Requires a local ATP source build and Python 3 on seeds. --local-atp selects the local executable; --atp selects remote ATP. Recipients may be omitted with --source.
 
+--allow-udp RECIPIENT=IPv4 permits native per-donor UDP probes on a specific receiver interface with SSH fallback. Repeat for multiple recipients. Direct UDP is unencrypted. All other recipients use only SSH.
+
 --uploads-per-donor N lets each donor serve up to N distinct recipients concurrently (default 1, maximum 128). The donor bandwidth cap is split evenly across these slots. --jobs still limits total concurrent recipients.
 
 --min-donors permits a verified subset of the selected donors to complete a transfer; the default requires all selected donors. --bwlimit caps each donor’s encoded symbol bytes per second, including repairs (not the initial --source uploads).
@@ -568,7 +623,7 @@ async function runPull(config, donor, recipient, signal) {
       '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
       '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no',
       '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '--', recipient,
-      pullCommand(config, donor),
+      pullCommand(config, donor, recipient),
     ], { signal, timeout: config.timeout * 1000, maxBuffer });
     return stdout;
   } catch (error) {
@@ -710,6 +765,7 @@ async function main() {
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     'max-bytes': { type: 'string' },
     'uploads-per-donor': { type: 'string' },
+    'allow-udp': { type: 'string', multiple: true },
     resume: { type: 'boolean' }, inventory: { type: 'boolean' }, discover: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
@@ -724,6 +780,7 @@ async function main() {
   }
   const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
     uploadsPerDonor: values['uploads-per-donor'],
+    allowUdp: values['allow-udp'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();

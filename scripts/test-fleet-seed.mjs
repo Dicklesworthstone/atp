@@ -475,6 +475,65 @@ function minimumReceipt(donor, minimum, skipped = []) {
   return report;
 }
 
+test('explicit UDP routes bind each probe and SSH fallback to one authorized receiver', async () => {
+  const ip = '100.80.0.1', control = ip + ':38123';
+  const donors = ['a', 'b', 'c'];
+  const base = { ...options, seed: donors, minDonors: '2', donorsPerTransfer: '3' };
+  for (const allowUdp of ['other=' + ip, 'r=0.0.0.0', 'r=127.0.0.1', 'r=224.1.1.1',
+    'r=host', 'r=10.0.0.1:9000', 'r=10.0.0.1=other', ['r=' + ip, 'r=10.1.2.3']]) {
+    assert.throws(() => fleetOptions({ ...base, allowUdp }, ['r']), /allow-udp/);
+  }
+  const config = fleetOptions({ ...base, allowUdp: ['r=' + ip] }, ['r']);
+  assert.match(pullCommand(config, donors, 'r'), /'--transport' 'auto' '--listen' '100\.80\.0\.1:0'/);
+  assert.match(pullCommand(config, donors, 'other'), /'--transport' 'ssh' '--listen' '127\.0\.0\.1:0'/);
+  function mixed() {
+    const report = minimumReceipt(donors, 2, ['c']);
+    report.transport_preference = 'auto';
+    report.control_advertise = control;
+    report.donors[2].stage = 'path_probe';
+    for (const [i, leg] of report.donors.slice(0, 2).entries()) {
+      leg.path_probes = [{ transport: 'tailscale', control_addr: control, result: {
+        udp_reachable: i === 0, receiver_endpoints: [ip + ':5001', ip + ':5002'],
+        confirmed_endpoints: i === 0 ? 2 : 0, reason: i === 0 ? null : 'probe timed out' } }];
+      if (i === 0) {
+        leg.transport = 'tailscale';
+        leg.dial = control;
+        delete leg.ssh_tunnel;
+      } else {
+        leg.dial = '127.0.0.1:38123';
+        Object.assign(leg.ssh_tunnel, { local_port: 38123, donor_dial: leg.dial, receiver_endpoint: control });
+      }
+    }
+    return report;
+  }
+  const check = report => verifiedReceipt(JSON.stringify(report), donors, digest, 2, 80, options.file, ip);
+  const rows = [];
+  const summary = await distribute(config, () => JSON.stringify(mixed()), row => rows.push(row));
+  assert.equal(summary.committed, 1);
+  assert.deepEqual(rows[0].receipt.routes, [{ host: 'a', transport: 'tailscale' }, { host: 'b', transport: 'ssh' }]);
+  assert.equal(rows[0].receipt.skipped_donors[0].stage, 'path_probe');
+  const direct = mixed();
+  direct.donors[0].transport = direct.donors[0].path_probes[0].transport = 'direct';
+  assert.equal(check(direct).routes[0].transport, 'direct');
+  assert.throws(() => verifiedReceipt(JSON.stringify(direct), donors, digest, 2));
+  for (const edit of [
+    r => { r.transport_preference = 'ssh'; }, r => { r.control_advertise = '10.0.0.1:38123'; },
+    r => { r.donors[0].dial = ip + ':1'; }, r => { r.donors[0].path_probes.length = 0; },
+    r => { r.donors[0].path_probes[0].result.confirmed_endpoints = 1; },
+    r => { r.donors[0].path_probes[0].result.receiver_endpoints[1] = ip + ':5001'; },
+    r => { r.donors[0].path_probes[0].result.receiver_endpoints[1] = '10.0.0.1:5002'; },
+    r => { r.donors[0].path_probes[0].result.reason = 'timeout'; },
+    r => { r.donors[1].path_probes[0].result.udp_reachable = true; },
+    r => { r.donors[1].ssh_tunnel.receiver_endpoint = '127.0.0.1:38123'; },
+    r => { r.donors[1].ssh_tunnel.local_port++; },
+    r => { r.donors[1].ssh_tunnel.live_forward_wired = false; },
+  ]) {
+    const r = mixed();
+    edit(r);
+    assert.throws(() => check(r), /committed pull/);
+  }
+});
+
 test('minimum donor receipts bind the threshold, launched SSH legs and exact skipped outcomes', () => {
   const donors = ['a', 'b', 'c'];
   const report = minimumReceipt(donors, 2, ['c']);
@@ -572,6 +631,35 @@ test('cancellation drains started donor groups without lowering the minimum or s
   assert.deepEqual(started, ['first', 'second']);
   assert.deepEqual([result.committed, result.failed, result.unstarted], [1, 1, ['waiting']]);
   assert.equal(result.unstarted_reason, undefined);
+});
+
+test('CLI uses a probed UDP route only on an explicitly mapped host', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-route-'));
+  const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+  writeFileSync(join(dir, 'ssh'), [
+    '#!/usr/bin/env node',
+    "const words = process.argv.at(-1).match(/'[^']*'/g).map(s => s.slice(1, -1));",
+    "const arg = key => words[words.indexOf(key) + 1];",
+    "const udp = process.argv.at(-2) === 'lan';",
+    "if (arg('--transport') !== (udp ? 'auto' : 'ssh') || arg('--listen') !== (udp ? '10.8.0.2:0' : '127.0.0.1:0')) process.exit(23);",
+    "const host = arg('--donors'), addr = '10.8.0.2:32010';",
+    "const leg = udp ? {host, transport:'direct', exit_ok:true, dial:addr, path_probes:[{transport:'direct',",
+    "  control_addr:addr, result:{udp_reachable:true, confirmed_endpoints:1, receiver_endpoints:['10.8.0.2:31900']}}]}",
+    "  : {host,transport:'ssh',exit_ok:true,ssh_tunnel:{live_forward_wired:true,symbol_transport:'control-stream'}};",
+    "console.log(JSON.stringify({event:'atp_bond_pull', transport:'rq', transport_preference:arg('--transport'),",
+    "  control_advertise:udp ? addr : '127.0.0.1:32010', donor_hosts:[host], minimum_donors:1, descriptor_host:host,",
+    "  donors:[leg], verified_file_sha256:arg('--expect-file-sha256'), receiver:{event:'atp_bond_receive',",
+    "  transport:'rq', committed:true, files:1, bytes_received:80, enrolled_donors:1,",
+    "  committed_paths:[words.at(-2)], transfer_id:'ab'.repeat(16)}}));",
+  ].join('\n'), { mode: 0o700 });
+  const result = spawnSync(process.execPath, [script, '--seed', 'seed', '--file', options.file, '--sha256', digest,
+    '--allow-udp', 'lan=10.8.0.2', 'lan', 'tunnel'], { encoding: 'utf8', timeout: 30000,
+    env: { ...process.env, PATH: dir + ':' + process.env.PATH } });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const [lan, tunnel, summary] = result.stdout.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(lan.receipt.routes, [{ host: 'seed', transport: 'direct' }]);
+  assert.equal(tunnel.receipt.routes, undefined);
+  assert.equal(summary.committed, 2);
 });
 
 test('minimum donor CLI cascades real fixture bytes, forwards bandwidth, and rejects unsafe subsets', async () => {

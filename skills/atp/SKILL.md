@@ -150,6 +150,13 @@ is one upload per donor. With multiple uploads, the helper divides
 `--bwlimit` evenly among the configured slots and rounds down to whole
 bytes per second. Idle slots leave part of that budget unused.
 
+By default every donor uses an SSH stream. Only on an explicitly authorized
+trusted network, add `--allow-udp RECIPIENT=IPv4` with the exact recipient
+alias and a reachable address on that host. This opens TCP and UDP listeners
+on that interface. The pinned binary probes each donor, prefers a reachable
+tailnet or direct path and can fall back to SSH. Direct RQ lacks encryption.
+The controller checks each route before promoting a recipient.
+
 When the initial donors are unknown, replace `--seed HOST` with `--inventory`
 and list all authorized hosts as positional arguments. This read-only scan
 reports donors, missing files and rejected hosts. Use `--discover` in its place

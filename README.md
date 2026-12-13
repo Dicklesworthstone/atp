@@ -986,6 +986,26 @@ If a single seed has upload capacity to spare, use `--uploads-per-donor 2` to st
 
 For donor redundancy, combine `--donors-per-transfer 3 --min-donors 2`. The controller reserves at least two free donors before starting a recipient, and accepts a verified completion from two or more enrolled donors when an extra donor is unavailable. Skipped donors must have explicit native failure records; their names and reasons remain in the recipient receipt. The requested minimum is never lowered. If too few eligible donors remain, queued recipients stay `unstarted` with an explanatory `unstarted_reason`. The minimum must not exceed `--donors-per-transfer`; make enough seed copies available, or use `--resume` to discover existing copies. `--bwlimit 10485760` caps each donor's encoded symbol traffic at 10 MiB/s, including repairs. Aggregate symbol traffic can reach the number of active donors multiplied by that cap, plus SSH overhead on the network. This cap applies to bonded donor traffic, not the initial local-source uploads described below.
 
+On a trusted LAN or tailnet, you can authorize a specific receiver interface
+for faster UDP transfers. For example, this command permits UDP to `edge1`
+and keeps `edge2` on SSH.
+
+```bash
+node skills/atp/scripts/fleet-seed.mjs --seed build@seed \
+  --file /srv/releases/release.tar --sha256 "$RELEASE_SHA256" \
+  --allow-udp deploy@edge1=100.80.0.1 deploy@edge1 deploy@edge2
+```
+
+Repeat `--allow-udp RECIPIENT=IPv4` for each authorized receiver. Use a
+specific local address where that receiver can accept TCP control and UDP
+symbol traffic on dynamically assigned ports. Direct traffic is unencrypted
+outside a protected network such as Tailscale. SSH still launches the donors.
+The pinned ATP engine probes each donor separately before enrollment and
+can use an SSH stream when UDP is unreachable. The controller checks the
+reported probe endpoints, port confirmations and fallback tunnel against
+the selected interface before promoting the receiver. Its receipt includes
+each launched donor's selected route. Unlisted recipients stay on SSH.
+
 The default artifact size limit is 4 GiB. For larger archives, images, or datasets,
 set `--max-bytes BYTES` once on the controller; it forwards the same limit to
 initial seed uploads, remote file inspections, and bonded pulls. For example,
