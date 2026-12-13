@@ -279,6 +279,49 @@ test('resume accepts only exact regular-file descriptors or explicit bound absen
   }
 });
 
+test('discovery builds a fresh ordered inventory and cascades only from verified hosts', async () => {
+  const hosts = ['need1', 'holder', 'stale', 'need2', 'denied', 'need3'];
+  const scan = { file: options.file, sha256: digest, jobs: '2' };
+  for (const flags of [{ seed: 'seed' }, { source: '/tmp/release' }, { resume: true }, { inventory: true }]) {
+    assert.throws(() => fleetOptions({ ...scan, discover: true, ...flags }, hosts));
+  }
+  assert.throws(() => fleetOptions({ ...scan, inventory: true }, []));
+  assert.throws(() => fleetOptions({ ...scan, discover: true }, ['host', 'x@HOST']));
+  const never = () => assert.fail('unexpected transfer');
+  const inventory = fleetOptions({ ...scan, inventory: true }, hosts);
+  const discover = fleetOptions({ ...scan, discover: true }, hosts);
+  let inspected = 0;
+  async function probe(config, host) {
+    if (host === 'need1') await new Promise(resolve => setTimeout(resolve, 5));
+    inspected++;
+    if (host === 'denied') throw new Error('unavailable');
+    if (host === 'stale') return descriptor({ ...config, sha256: '0'.repeat(64) });
+    return host === 'holder' ? descriptor() : missing();
+  }
+  const report = await distribute(inventory, never, () => {}, undefined, probe);
+  assert.deepEqual(report, { event: 'atp_fleet_inventory', file: options.file, sha256: digest,
+    donors: ['holder'], missing: ['need1', 'need2', 'need3'], rejected: ['stale', 'denied'],
+    failed: 2, unstarted: [] });
+  const rows = [], donors = [];
+  const summary = await distribute(discover, (_, donor, host) => {
+    assert.equal(inspected, hosts.length * 2);
+    assert.ok(report.missing.includes(host));
+    assert.ok(donor === 'holder' || rows.some(r => r.recipient === donor && r.receipt));
+    donors.push(donor);
+    return receipt(donor);
+  }, row => rows.push(row), undefined, probe);
+  assert.deepEqual(rows.find(row => row.event === 'atp_fleet_inventory'), report);
+  assert.ok(donors.includes('need1'));
+  assert.deepEqual([summary.already_present, summary.committed, summary.failed], [1, 3, 2]);
+  const empty = await distribute(discover, never, () => {}, undefined, () => missing());
+  assert.deepEqual(empty.unstarted, hosts);
+  assert.match(empty.unstarted_reason, /at least 1.*only 0/);
+  const aborted = new AbortController();
+  aborted.abort();
+  const stopped = await distribute(inventory, never, () => {}, aborted.signal, never);
+  assert.deepEqual(stopped.unstarted, hosts);
+});
+
 test('resume reuses verified hosts as donors, bounds probes and never transfers to conflicted hosts', async () => {
   const hosts = ['present', 'missing1', 'mismatch', 'unavailable', 'missing2', 'missing3'];
   const config = fleetOptions({ ...options, resume: true, jobs: '2' }, hosts);
@@ -588,6 +631,24 @@ test('resume CLI executes real Python inspection and sends only genuinely missin
   assert.equal(created.status, 0, created.stderr);
   assert.deepEqual(readFileSync(absent), bytes);
   assert.equal(JSON.parse(created.stdout.trim().split('\n').at(-1)).committed, 1);
+
+  const scan = (mode, target) => spawnSync(process.execPath, [script, mode, '--atp', atp,
+    '--file', target, '--sha256', sha256, 'one', 'two'], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, PATH: dir + ':' + process.env.PATH, TEST_ROOT: dir, TEST_MAX_BYTES: "4294967296" },
+  });
+  const beforeScan = readFileSync(calls, 'utf8');
+  const noCopies = join(dir, 'not-present');
+  for (const mode of ['--inventory', '--discover']) {
+    const empty = scan(mode, noCopies);
+    assert.equal(empty.status, mode === '--inventory' ? 0 : 1, empty.stderr);
+    assert.deepEqual(JSON.parse(empty.stdout.split('\n')[0]).missing, ['one', 'two']);
+  }
+  assert.equal(readFileSync(calls, 'utf8'), beforeScan);
+  const complete = scan('--discover', file);
+  assert.equal(complete.status, 0, complete.stderr);
+  const discovered = complete.stdout.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(discovered.at(-2).donors, ['one', 'two']);
+  assert.equal(discovered.at(-1).already_present, 2);
 
   const largeLimit = run(join(dir, 'larger-budget.bin'), ['one'], atp, 8589934592);
   assert.equal(largeLimit.status, 0, largeLimit.stderr);

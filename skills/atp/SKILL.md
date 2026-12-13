@@ -136,6 +136,13 @@ another donor. Repeat `--seed HOST` for more initial copies, or use
 `--donors-per-transfer N` to combine free donors. Each recipient needs SSH
 access to all potential donors, including recipients promoted after completion.
 
+When the initial donors are unknown, replace `--seed HOST` with `--inventory`
+and list all authorized hosts as positional arguments. This read-only scan
+reports donors, missing files and rejected hosts. Use `--discover` in its place
+to inspect again and distribute from verified copies to missing paths. Both
+modes require Python 3 on every host and exclude `--source` and `--resume`.
+Conflicted or inaccessible hosts stay untouched and cause a failure exit.
+
 To tolerate an unavailable extra donor, combine `--donors-per-transfer 3` with
 `--min-donors 2`. The scheduler reserves at least two donors for every started
 recipient, and promotion still requires a verified native commit and explicit

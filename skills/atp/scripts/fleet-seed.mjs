@@ -160,8 +160,16 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // Recipients pull from the donor over their own connection. Only the small
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
-    minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp }, recipients) {
-  const seeds = Array.isArray(seed) ? seed : [seed];
+    minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp,
+    inventory = false, discover = false }, recipients) {
+  if (typeof inventory !== 'boolean' || typeof discover !== 'boolean' || (inventory && discover)) {
+    throw new Error('choose either --inventory or --discover');
+  }
+  const scan = inventory || discover;
+  if (scan && (seed !== undefined || source !== undefined || resume || !recipients.length)) {
+    throw new Error('--inventory and --discover require a host list without --seed, --source or --resume');
+  }
+  const seeds = scan ? [] : Array.isArray(seed) ? seed : [seed];
   const host = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
   if (![...seeds, ...recipients].every(h => typeof h === 'string' && host.test(h))) {
     throw new Error('use SSH host aliases or [user@]host names');
@@ -170,7 +178,7 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     const at = h.lastIndexOf('@') + 1;
     return h.slice(at).toLowerCase();
   });
-  if (!seeds.length || (!recipients.length && source === undefined) || new Set(names).size !== names.length) {
+  if ((!scan && !seeds.length) || (!recipients.length && source === undefined) || new Set(names).size !== names.length) {
     throw new Error('specify distinct seed and recipient hosts; recipients may be omitted only with --source');
   }
   if (typeof file !== 'string' || !file.startsWith('/') || /[\x00-\x1f\x7f\\]/.test(file)
@@ -205,7 +213,7 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
     bwlimit: bwlimit === undefined ? undefined : limit(bwlimit, Number.MAX_SAFE_INTEGER, '--bwlimit'),
     maxBytes: parseMaxBytes(maxBytes),
-    timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source,
+    timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source, inventory, discover,
     localAtp: localAtp ?? 'atp', recipients };
 }
 
@@ -290,8 +298,8 @@ export function inspectedArtifact(output, config) {
 }
 
 async function reconcile(config, probe, emit, signal) {
-  const active = new Map(), verified = [], missing = new Set();
-  let next = 0, failed = 0;
+  const active = new Map(), verified = new Set(), missing = new Set(), rejected = new Set();
+  let next = 0;
   while (next < config.recipients.length || active.size) {
     while (!signal?.aborted && next < config.recipients.length && active.size < config.jobs) {
       const recipient = config.recipients[next++];
@@ -306,13 +314,16 @@ async function reconcile(config, probe, emit, signal) {
     if (state === 'absent') {
       missing.add(result.recipient);
     } else {
-      if (state === 'already_present') verified.push(result.recipient);
-      else failed++;
+      if (state === 'already_present') verified.add(result.recipient);
+      else rejected.add(result.recipient);
       emit({ event: 'atp_fleet_recipient', stage: 'inspect', status: state ?? 'failed', ...result });
     }
   }
-  return { verified, failed, pending: config.recipients.filter(host => missing.has(host)),
-    uninspected: config.recipients.slice(next) };
+  // Preserve the operator's order independently of probe latency. No saved
+  // inventory or stale controller receipt is ever an input to admission.
+  const ordered = hosts => config.recipients.filter(host => hosts.has(host));
+  return { donors: ordered(verified), missing: ordered(missing), rejected: ordered(rejected),
+    failed: rejected.size, unstarted: config.recipients.slice(next) };
 }
 
 export function verifiedReceipt(output, donor, digest, minimum, maxBytes) {
@@ -379,13 +390,18 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   const retries = [];
   let next = 0, committed = 0, failed = 0, alreadyPresent = 0;
   let recipients = config.recipients, uninspected = [];
-  if (config.resume) {
+  if (config.resume || config.inventory || config.discover) {
     const inspected = await reconcile(config, probe, emit, signal);
-    available.push(...inspected.verified);
-    alreadyPresent = inspected.verified.length;
+    if (config.inventory || config.discover) {
+      const inventory = { event: 'atp_fleet_inventory', file: config.file, sha256: config.sha256, ...inspected };
+      if (config.inventory) return inventory;
+      emit(inventory);
+    }
+    available.push(...inspected.donors);
+    alreadyPresent = inspected.donors.length;
     failed = inspected.failed;
-    recipients = inspected.pending;
-    uninspected = inspected.uninspected;
+    recipients = inspected.missing;
+    uninspected = inspected.unstarted;
   }
 
   function finish(result) {
@@ -449,7 +465,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   const unstarted = new Set([...recipients.slice(next), ...uninspected]);
   const summary = { event: 'atp_fleet_complete', sha256: config.sha256, committed, failed,
     already_present: alreadyPresent, unstarted: config.recipients.filter(host => unstarted.has(host)) };
-  if (config.minDonors !== undefined && !signal?.aborted && summary.unstarted.length) {
+  if (!signal?.aborted && summary.unstarted.length && available.length < minimum) {
     summary.unstarted_reason = 'need at least ' + minimum + ' available verified donors; only '
       + available.length + ' remain';
   }
@@ -635,12 +651,18 @@ async function main() {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     'max-bytes': { type: 'string' },
-    resume: { type: 'boolean' },
+    resume: { type: 'boolean' }, inventory: { type: 'boolean' }, discover: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   } });
-  if (values.help) { console.log(help); return; }
+  if (values.help) {
+    console.log(help + '\n\nAlternatively: fleet-seed.mjs (--inventory | --discover) --file /srv/artifact --sha256 HEX HOST...\n'
+      + '--inventory reports verified donors, missing files and rejected hosts without transferring. '
+      + '--discover repeats this inspection and distributes from verified donors to missing hosts. '
+      + 'Both require Python 3 and ATP on the hosts. Omit --seed, --source and --resume.');
+    return;
+  }
   const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
   const controller = new AbortController();

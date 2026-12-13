@@ -950,6 +950,16 @@ temporary disk space for the actual local snapshot and receiver staging.
 
 Install the pinned ATP source build on all participating Unix hosts. Use `--atp /path/to/atp` if needed. The controller needs noninteractive SSH access and known host keys for the recipients. Each recipient needs its own SSH access to potential donors, including promoted recipients, plus write access to its destination. Donors must permit SSH remote port forwarding to loopback. Supply SSH aliases consistently across hosts. The controller disables SSH agent forwarding. If ATP explicitly reports that donor discovery failed before the receiver started, the controller can try a different donor for that recipient. Check `atp_fleet_preflight_failed` events for the rejected donor names. A later SSH disconnect can leave the file already published. In that case, the controller records the failure and leaves the recipient out of the donor pool.
 
+If you don't know which hosts already have the release, list the fleet once and inspect it without sending data. Use `--discover` to repeat the inspection and fill the gaps from the copies it finds.
+
+```bash
+fleet=(--file /srv/releases/release.tar --sha256 "$RELEASE_SHA256" deploy@edge{1..4})
+node skills/atp/scripts/fleet-seed.mjs --inventory "${fleet[@]}"
+node skills/atp/scripts/fleet-seed.mjs --discover "${fleet[@]}"
+```
+
+Both modes require Python 3 and a matching ATP source build on the listed hosts. Omit `--seed`, `--source` and `--resume`. The `atp_fleet_inventory` JSON record lists verified `donors`, explicitly `missing` paths by host, `rejected` hosts and any `unstarted` inspections. Missing files are a normal inventory result. A conflict or inspection failure gives a nonzero exit and leaves that host untouched. Discovery always checks the current files before scheduling pulls. If too few donors are available, it lists the missing hosts as unstarted and exits unsuccessfully. Keep the artifact paths under exclusive control during inspection and transfer.
+
 To start from a release file on the controller, add `--source`. The controller also needs the pinned ATP source build; `--local-atp` selects its executable independently of the remote `--atp` path. Seeds need Python 3 for inspection:
 
 ```bash
