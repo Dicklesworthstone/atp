@@ -136,6 +136,13 @@ another donor. Repeat `--seed HOST` for more initial copies, or use
 `--donors-per-transfer N` to combine free donors. Each recipient needs SSH
 access to all potential donors, including recipients promoted after completion.
 
+For a fast seed serving slower receivers, `--uploads-per-donor 2` lets it
+feed two independent pulls at once. Each donor can appear only once within
+a given pull. `--jobs` still limits total concurrent recipients. The default
+is one upload per donor. With multiple uploads, the helper divides
+`--bwlimit` evenly among the configured slots and rounds down to whole
+bytes per second. Idle slots leave part of that budget unused.
+
 When the initial donors are unknown, replace `--seed HOST` with `--inventory`
 and list all authorized hosts as positional arguments. This read-only scan
 reports donors, missing files and rejected hosts. Use `--discover` in its place

@@ -266,6 +266,55 @@ test('parallel recipients each get a slot, with spare capacity used for bonding'
   assert.deepEqual([result.committed, result.failed], [3, 1]);
 });
 
+test('one donor can supply two recipients concurrently and splits a single upload budget', async () => {
+  for (const uploadsPerDonor of ['0', '1.5', '129', '']) {
+    assert.throws(() => fleetOptions({ ...options, uploadsPerDonor }, ['r']), /uploads-per-donor/);
+  }
+  assert.throws(() => fleetOptions({ ...options, uploadsPerDonor: '3', bwlimit: '2' }, ['r']), /bwlimit/);
+  const config = fleetOptions({ ...options, jobs: '4', uploadsPerDonor: '2', bwlimit: '101' },
+    ['a', 'b', 'c', 'd', 'e', 'f']);
+  const live = new Map(), verified = new Set(['seed']), rows = [];
+  let peak = 0, initial = 0;
+  const summary = await distribute(config, async (cfg, donor, host) => {
+    assert.ok(verified.has(donor));
+    assert.match(pullCommand(cfg, donor), /'--bwlimit' '50'/);
+    if (verified.size === 1) initial++;
+    live.set(donor, (live.get(donor) ?? 0) + 1);
+    peak = Math.max(peak, live.get(donor));
+    await new Promise(resolve => setTimeout(resolve, 2));
+    live.set(donor, live.get(donor) - 1);
+    if (host === 'a') throw new Error('disconnected');
+    return receipt(donor);
+  }, row => {
+    rows.push(row);
+    if (row.receipt) verified.add(row.recipient);
+  });
+  assert.equal(peak, 2);
+  assert.ok(initial >= 2);
+  assert.ok(rows.some(row => row.donor !== 'seed'));
+  assert.ok(!rows.some(row => row.donor === 'a'));
+  assert.deepEqual([summary.committed, summary.failed, summary.unstarted], [5, 1, []]);
+  assert.ok([...live.values()].every(n => n === 0));
+});
+
+test('parallel donor slots cannot substitute for different hosts and retire on cancellation', async () => {
+  const base = { ...options, jobs: 4, donorsPerTransfer: 3, uploadsPerDonor: 2, minDonors: 2 };
+  const blocked = await distribute(fleetOptions(base, ['r']), () => assert.fail('only one donor'), () => {});
+  assert.deepEqual(blocked.unstarted, ['r']);
+  const cfg = fleetOptions({ ...base, seed: ['a', 'b'] }, ['first', 'second', 'third']);
+  const controller = new AbortController();
+  const started = [];
+  const result = await distribute(cfg, async (_, group, recipient) => {
+    started.push(recipient);
+    assert.deepEqual(group, ['a', 'b']);
+    controller.abort();
+    await Promise.resolve();
+    return JSON.stringify(minimumReceipt(group, 2));
+  }, () => {}, controller.signal);
+  assert.deepEqual(started, ['first', 'second']);
+  assert.deepEqual([result.committed, result.failed, result.unstarted], [2, 0, ['third']]);
+});
+
 test('all available seeds serve independent recipients before any extra donor is reserved', async () => {
   const seeds = ['first', 'second', 'third'];
   const config = fleetOptions({ ...options, seed: seeds, donorsPerTransfer: '8' }, ['a', 'b', 'c']);
@@ -913,6 +962,16 @@ test('command line drives receiver-to-donor copies with a quoted executable and 
   assert.deepEqual(fresh.donors, ['one', 'two']);
   assert.equal(summary.committed, 1);
   assert.deepEqual(readFileSync(join(dir, 'fresh', leaf)), bytes);
+  for (const extra of ['east', 'west']) mkdirSync(join(dir, extra));
+  const parallel = spawnSync(process.execPath, [script, '--atp', atp, '--seed', 'source', '--jobs', '2',
+    '--uploads-per-donor', '2', '--file', file, '--sha256', sha, 'east', 'west'], {
+    encoding: 'utf8', timeout: 20000, env: { ...process.env, TEST_ROOT: dir, PATH: dir + ':' + process.env.PATH },
+  });
+  assert.equal(parallel.status, 0, parallel.stderr);
+  const results = parallel.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(results.at(-1).committed, 2);
+  assert.deepEqual(results.slice(0, -1).map(r => r.donors), [['source'], ['source']]);
+  for (const host of ['east', 'west']) assert.deepEqual(readFileSync(join(dir, host, leaf)), bytes);
 });
 
 test('retry only an exact pre-transfer rejection and exclude the failing route', () => {

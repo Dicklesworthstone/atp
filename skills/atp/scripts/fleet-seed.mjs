@@ -161,7 +161,7 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
     minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp,
-    inventory = false, discover = false }, recipients) {
+    inventory = false, discover = false, uploadsPerDonor = '1' }, recipients) {
   if (typeof inventory !== 'boolean' || typeof discover !== 'boolean' || (inventory && discover)) {
     throw new Error('choose either --inventory or --discover');
   }
@@ -207,11 +207,16 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     return n;
   }
   const width = limit(donorsPerTransfer, 1024, '--donors-per-transfer');
+  const parallel = limit(uploadsPerDonor, 128, '--uploads-per-donor');
+  const cap = bwlimit === undefined ? undefined : limit(bwlimit, Number.MAX_SAFE_INTEGER, '--bwlimit');
+  if (cap !== undefined && cap < parallel) {
+    throw new Error('--bwlimit must allow at least one byte per second per donor upload slot');
+  }
   return { seed: seeds[0], seeds: [...seeds], file, directory: file.slice(0, file.lastIndexOf('/')) || '/',
     sha256: sha256.toLowerCase(), jobs: limit(jobs, 128, '--jobs'),
     donorsPerTransfer: width,
     minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
-    bwlimit: bwlimit === undefined ? undefined : limit(bwlimit, Number.MAX_SAFE_INTEGER, '--bwlimit'),
+    bwlimit: cap, uploadsPerDonor: parallel,
     maxBytes: parseMaxBytes(maxBytes),
     timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source, inventory, discover,
     localAtp: localAtp ?? 'atp', recipients };
@@ -238,7 +243,11 @@ export function pullCommand(config, donor) {
     '--remote-atp', config.atp, '--expect-file-sha256', config.sha256,
     '--max-bytes', String(budget), '--symbol-size', '1400', '--max-block-size', String(block)];
   if (config.minDonors !== undefined) args.push('--min-donors', String(config.minDonors));
-  if (config.bwlimit !== undefined) args.push('--bwlimit', String(config.bwlimit));
+  // Reserve a fixed share per concurrent pull. This keeps the aggregate
+  // encoded-byte rate bounded even when independent receivers start together.
+  if (config.bwlimit !== undefined) {
+    args.push('--bwlimit', String(Math.floor(config.bwlimit / (config.uploadsPerDonor ?? 1))));
+  }
   args.push('--', config.file, config.directory);
   return args.map(shellQuote).join(' ');
 }
@@ -400,12 +409,16 @@ export function verifiedReceipt(output, donor, digest, minimum, maxBytes, file) 
       enrolled_donors: receiver.enrolled_donors, skipped_donors: skipped }) };
 }
 
-// Each donor owns one upload slot. A host becomes available to donate only
-// after its own process exits successfully and its receiver receipt validates,
+// Each donor can serve several independent pulls, at most once per pull.
+// Admit a host once its process exits successfully with a verified receipt,
 // or a resume inspection verifies the pinned artifact already on that host.
 export async function distribute(config, pull, emit, signal, probe = runProbe) {
   const available = [...(config.seeds ?? [config.seed])];
   const minimum = config.minDonors ?? 1;
+  const parallel = config.uploadsPerDonor ?? 1;
+  const busy = new Map();
+  const free = host => parallel - (busy.get(host) ?? 0);
+  const capacity = hosts => hosts.reduce((sum, host) => sum + free(host), 0);
   const active = new Map();
   const retries = [];
   let next = 0, committed = 0, failed = 0, alreadyPresent = 0;
@@ -436,7 +449,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
     while (!signal?.aborted && active.size < config.jobs && available.length >= minimum) {
       const waiting = recipients.length - next + retries.length;
       if (!waiting) break;
-      const slots = Math.min(config.jobs - active.size, waiting, Math.floor(available.length / minimum));
+      const slots = Math.min(config.jobs - active.size, waiting, Math.floor(capacity(available) / minimum));
       // One recipient's failed route can still work from a different host.
       const index = retries.findIndex(task => available.filter(host => !task.excluded.has(host)).length >= minimum);
       let task;
@@ -448,11 +461,14 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
         break;
       }
       const eligible = available.filter(host => !task.excluded.has(host));
-      const width = Math.min(config.donorsPerTransfer ?? 1, Math.max(minimum, Math.ceil(eligible.length / slots)));
+      // Prefer idle donors. Count distinct hosts for the enrollment minimum
+      // and upload slots for fair sharing across the waiting recipients.
+      if (parallel > 1) eligible.sort((a, b) => free(b) - free(a));
+      const width = Math.min(config.donorsPerTransfer ?? 1, Math.max(minimum, Math.ceil(capacity(eligible) / slots)));
       const donors = eligible.slice(0, width);
-      const reserved = new Set(donors);
+      for (const host of donors) busy.set(host, (busy.get(host) ?? 0) + 1);
       for (let i = available.length - 1; i >= 0; i--) {
-        if (reserved.has(available[i])) available.splice(i, 1);
+        if (!free(available[i])) available.splice(i, 1);
       }
       const donor = donors.length === 1 ? donors[0] : donors;
       const recipient = task.recipient;
@@ -482,7 +498,11 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
       if (result.receipt) available.push(result.recipient);
       finish(result);
     }
-    available.push(...result.donors);
+    for (const host of result.donors) {
+      if (!free(host)) available.push(host);
+      if (busy.get(host) === 1) busy.delete(host);
+      else busy.set(host, busy.get(host) - 1);
+    }
   }
   for (const task of retries) {
     const result = { ...task.lastFailure };
@@ -501,9 +521,11 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   return summary;
 }
 
-const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--max-bytes BYTES] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]
+const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--uploads-per-donor N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--max-bytes BYTES] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]
 
 --source verifies a private local snapshot, inspects seeds, and uploads only missing seed files through SSH. Matching seed files are reused; conflicts fail. Requires a local ATP source build and Python 3 on seeds. --local-atp selects the local executable; --atp selects remote ATP. Recipients may be omitted with --source.
+
+--uploads-per-donor N lets each donor serve up to N distinct recipients concurrently (default 1, maximum 128). The donor bandwidth cap is split evenly across these slots. --jobs still limits total concurrent recipients.
 
 --min-donors permits a verified subset of the selected donors to complete a transfer; the default requires all selected donors. --bwlimit caps each donor’s encoded symbol bytes per second, including repairs (not the initial --source uploads).
 
@@ -687,6 +709,7 @@ async function main() {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     'max-bytes': { type: 'string' },
+    'uploads-per-donor': { type: 'string' },
     resume: { type: 'boolean' }, inventory: { type: 'boolean' }, discover: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
@@ -700,6 +723,7 @@ async function main() {
     return;
   }
   const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
+    uploadsPerDonor: values['uploads-per-donor'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();
