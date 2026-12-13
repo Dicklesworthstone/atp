@@ -28,6 +28,13 @@ fi
 if [[ $1 == recv || $1 == send ]]; then
   if [[ $tier == rq && ${TEST_STRICT_RQ:-0} == 1 ]]; then
     [[ $args == *' --rq-authenticated-control '* && $args != *' --no-delta '* ]]
+    [[ $args == *' --rq-auth-key-stdin '* && $args == *' --rq-round0-loss-pct 1 '* ]]
+    [[ -z ${ATP_RQ_AUTH_KEY_HEX+x} && $args != *"$(printf '%064d' 1)"* ]]
+    IFS= read -r key
+    [[ $key == "$(printf '%064d' 1)" ]]
+    if [[ $TEST_MODE == *resync* ]]; then
+      [[ $args == *' --rq-delta-chunks '* ]]
+    fi
     if [[ $TEST_MODE == peer-strict-legacy && $1 == recv ]]; then
       printf x >> "$TEST_DIR/legacy-attempts"
       echo 'unknown option --rq-authenticated-control' >&2
@@ -35,31 +42,55 @@ if [[ $1 == recv || $1 == send ]]; then
     fi
   else
     [[ $args != *' --rq-authenticated-control '* ]]
+    if [[ $tier == rq ]]; then
+      [[ ${ATP_RQ_AUTH_KEY_HEX:-} == "$(printf '%064d' 1)" ]]
+    fi
   fi
 fi
+
+# Each listener announces a fresh port. A sender accidentally reusing a
+# previous port, or a second receiver using a fresh destination, must fail.
+phase_info() {
+  phase=1
+  if [[ -e "$1/done1" ]]; then phase=2; fi
+  if [[ -e "$1/done2" ]]; then phase=3; fi
+  port=$((6542 + phase))
+  symbols=1
+  bytes=3145728
+  if (( phase == 2 )); then symbols=0; bytes=1048564; fi
+  if (( phase == 3 )); then symbols=0; bytes=0; fi
+  case "$TEST_MODE-$phase" in
+    *resync-fallback-2) bytes=3145728 ;;
+    *resync-nochange-2) bytes=0 ;;
+    *resync-repeat-3) bytes=1048564 ;;
+    *resync-udp-2) symbols=1 ;;
+  esac
+}
 case "$1" in
   --version) echo 'atp test' ;;
   rq-keygen) printf '%064d\n' 1 ;;
   recv)
     [[ $args == *' --listen 127.0.0.1:0 '* && $args == *' --once '* ]]
     case $tier in
-      rq) [[ ${ATP_RQ_AUTH_KEY_HEX:-} =~ ^[[:xdigit:]]{64}$ ]] ;;
       quic) [[ $args == *' --server-cert '* && $args == *' --server-key '* ]] ;;
     esac
+    phase_info "$2"
     printf '%s\n' "$$" > "$TEST_DIR/receiver.pid"
     printf '%s\n' "$2" > "$TEST_DIR/destination"
-    echo "atp: $listener listening on 127.0.0.1:6543, dest $2" >&2
+    echo "atp: $listener listening on 127.0.0.1:$port, dest $2" >&2
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
     # Like a real receiver, stay alive until the sender has delivered data.
     # Exiting immediately after the listening line races startup observation.
-    while [[ ! -e "$2/done" ]]; do sleep 0.05; done
-    accepted=1
+    while [[ ! -e "$2/done$phase" ]]; do sleep 0.05; done
+    accepted=$symbols
     if [[ $TEST_MODE == peer-no-udp || $TEST_MODE == no-udp ]]; then accepted=0; fi
-    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test","symbols_accepted":%s,"committed":true}\n' "$tier" "$accepted" ;;
+    if [[ $TEST_MODE == *resync-mismatch && $phase == 2 ]]; then bytes=42; fi
+    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test%s","symbols_accepted":%s,"committed":true,"files":1,"bytes_received":%s}\n' "$tier" "$phase" "$accepted" "$bytes" ;;
   send)
-    [[ $3 == 127.0.0.1:6543 ]]
+    dest=$(cat "$TEST_DIR/destination")
+    phase_info "$dest"
+    [[ $3 == "127.0.0.1:$port" ]]
     case $tier in
-      rq) [[ ${ATP_RQ_AUTH_KEY_HEX:-} =~ ^[[:xdigit:]]{64}$ ]] ;;
       quic) [[ $args == *' --ca '* && $args == *' --server-name localhost '* ]] ;;
     esac
     if [[ $TEST_MODE == peer* ]]; then
@@ -74,13 +105,19 @@ case "$1" in
     fi
     printf '%s\n' "$$" > "$TEST_DIR/sender.pid"
     if [[ $TEST_MODE == timeout ]]; then exec sleep 60; fi
-    cp "$2" "$(cat "$TEST_DIR/destination")/payload.bin"
-    dest=$(cat "$TEST_DIR/destination")
+    if (( phase == 2 )); then
+      [[ $(cmp -l "$2" "$dest/payload.bin" | wc -l) -eq 1 ]]
+    fi
+    if (( phase == 3 )); then
+      cmp -s "$2" "$dest/payload.bin"
+    elif [[ $TEST_MODE != *resync-stale || $phase != 2 ]]; then
+      cp "$2" "$dest/payload.bin"
+    fi
     if [[ $TEST_MODE == peer-corrupt ]]; then printf x >> "$dest/payload.bin"; fi
-    touch "$dest/done"
+    touch "$dest/done$phase"
     merkle=true
     if [[ $tier == rq && $TEST_MODE == bad_merkle ]]; then merkle=false; fi
-    printf '{"event":"atp_send","transport":"%s","transfer_id":"test","symbols_sent":1,"committed":true,"sha_ok":true,"merkle_ok":%s}\n' "$tier" "$merkle" ;;
+    printf '{"event":"atp_send","transport":"%s","transfer_id":"test%s","symbols_sent":%s,"committed":true,"sha_ok":true,"merkle_ok":%s,"files":1,"bytes_sent":%s}\n' "$tier" "$phase" "$symbols" "$merkle" "$bytes" ;;
 esac
 MOCK
 chmod +x "$mock"
@@ -117,6 +154,25 @@ for tier in tcp quic; do
   fi
   grep -Fq -- '--rq-authenticated-control requires --transport rq or all' "$work/out"
 done
+for tier in tcp quic all; do
+  if "$smoke" --transport "$tier" --rq-resync /must-not-run >"$work/out" 2>&1; then
+    echo 'RQ resync smoke accepted another transport' >&2; exit 1
+  fi
+  grep -Fq -- '--rq-resync requires --transport rq' "$work/out"
+done
+TEST_MODE=resync TEST_STRICT_RQ=1 "$smoke" --rq-resync "$mock" >"$work/out" 2>&1
+grep -Fq 'OK: authenticated RQ resync verified (baseline=3145728, changed=1048564, unchanged=0 payload bytes)' "$work/out"
+for mode in fallback nochange repeat udp mismatch stale; do
+  if TEST_MODE=resync-$mode TEST_STRICT_RQ=1 "$smoke" --rq-resync "$mock" >"$work/out" 2>&1; then
+    echo "loopback resync unexpectedly passed $mode" >&2; exit 1
+  fi
+  case $mode in
+    mismatch) grep -Fq 'totals differ' "$work/out" ;;
+    stale) grep -Fq 'committed bytes differ from source' "$work/out" ;;
+    *) grep -Fq 'FAIL: authenticated RQ resync evidence' "$work/out" ;;
+  esac
+done
+echo 'Authenticated RQ baseline, changed-chunk and unchanged receipt checks passed'
 if command -v openssl >/dev/null; then
   if TEST_MODE=bad_merkle "$smoke" --transport all "$mock" >"$work/out" 2>&1; then
     echo 'matrix accepted a failed RQ transfer' >&2; exit 1
@@ -136,6 +192,8 @@ mkdir "$work/bin"
 cat > "$work/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 set -eu
+[[ -z ${ATP_RQ_AUTH_KEY_HEX+x} && $* != *"$(printf '%064d' 1)"* ]]
+[[ " $* " == *' -o StrictHostKeyChecking=yes '* && " $* " == *' -o ForwardAgent=no '* ]]
 while [[ ${1:-} != -- ]]; do shift; done
 shift
 [[ $# == 2 && $1 == smoke-host ]]
@@ -144,6 +202,18 @@ SSH
 chmod +x "$work/bin/ssh"
 export PATH="$work/bin:$PATH"
 peer_args=(--peer smoke-host --address 127.0.0.1 --remote-atp "$mock")
+ATP_RQ_AUTH_KEY_HEX=unrelated TEST_MODE=peer-resync TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-resync "$mock" >"$work/out" 2>&1
+grep -Fq 'rq transfer to smoke-host (127.0.0.1:6545), SHA-256' "$work/out"
+grep -Fq 'OK: authenticated RQ resync verified (baseline=3145728, changed=1048564, unchanged=0 payload bytes)' "$work/out"
+if grep -Fq "$(printf '%064d' 1)" "$work/out"; then echo 'leaked RQ key' >&2; exit 1; fi
+if TEST_MODE=peer-resync-stale TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-resync "$mock" >"$work/out" 2>&1; then
+  echo 'peer resync accepted stale bytes after the edit' >&2; exit 1
+fi
+grep -Fq 'committed payload SHA-256 differs' "$work/out"
+if TEST_MODE=peer-resync-mismatch TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-resync "$mock" >"$work/out" 2>&1; then
+  echo 'peer resync accepted incorrect remote byte totals' >&2; exit 1
+fi
+grep -Fq 'totals differ' "$work/out"
 TEST_MODE=peer "$smoke" "${peer_args[@]}" --transport rq "$mock" >"$work/out" 2>&1
 grep -Fq 'rq transfer to smoke-host (127.0.0.1:6543), SHA-256' "$work/out"
 TEST_MODE=peer TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-authenticated-control "$mock" >"$work/out" 2>&1

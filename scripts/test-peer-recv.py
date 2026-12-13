@@ -44,8 +44,14 @@ if strict:
         sys.exit(2)
 assert ("--allow-plaintext" in args) == (transport == "tcp" and not os.environ.get("OLD_ATP"))
 if transport == "rq":
-    assert os.environ["ATP_RQ_AUTH_KEY_HEX"] == "ab" * 32
     assert "ab" * 32 not in args
+    if strict:
+        assert "ATP_RQ_AUTH_KEY_HEX" not in os.environ
+        assert "--rq-auth-key-stdin" in args
+        assert sys.stdin.buffer.read() == b"ab" * 32 + b"\\n"
+    else:
+        assert os.environ["ATP_RQ_AUTH_KEY_HEX"] == "ab" * 32
+        assert "--rq-auth-key-stdin" not in args
 if transport == "quic":
     assert Path(args[args.index("--server-cert") + 1]).read_text() == "test certificate"
     key = Path(args[args.index("--server-key") + 1])
@@ -105,6 +111,31 @@ class PeerReceiverTests(unittest.TestCase):
         run = self.run_receiver("rq", strict=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout), {"verified": True})
+
+    def test_installed_receiver_never_uses_path_fallback(self):
+        with tempfile.TemporaryDirectory() as home:
+            config = dict(binary="@installed", transport="rq", listen="127.0.0.1:0",
+                          timeout=10, sha256=EXPECTED, rq_key="ab" * 32)
+            request = ("cfg = " + ascii(config) + "\n").encode("ascii") + HELPER
+            root = Path(home)
+            env = dict(os.environ, HOME=home, PATH=home + os.pathsep + os.environ["PATH"],
+                       PID_FILE=str(root / "receiver.pid"), RESULT="success")
+            fallback = root / "atp"
+            fallback.write_text(FAKE_RECEIVER)
+            fallback.chmod(0o755)
+            run = subprocess.run([sys.executable, "-u", "-"], input=request,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"expected executable", run.stderr)
+            self.assertFalse(Path(env["PID_FILE"]).exists())
+            target = root / ".local/bin/atp"
+            target.parent.mkdir(parents=True)
+            target.write_text(FAKE_RECEIVER)
+            target.chmod(0o755)
+            run = subprocess.run([sys.executable, "-u", "-"], input=request,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout), {"verified": True})
 
     def test_strict_rq_never_downgrades_for_an_old_binary(self):
         run = self.run_receiver("rq", strict=True, old=True)

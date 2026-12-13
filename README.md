@@ -635,6 +635,25 @@ counts as well as matching receipts and payload bytes:
 skills/atp/scripts/smoke.sh --transport rq --rq-authenticated-control "$HOME/.local/bin/atp"
 ```
 
+To check whether a one-byte edit actually saves bandwidth, run the RQ resync
+test with matching pinned source builds. It uses a private destination and
+checks three pairs of receipts against the resulting bytes. The first transfer
+must send the full 3 MiB over UDP. The edit must send a smaller, nonzero
+payload over authenticated control, and the unchanged retry must send zero
+file bytes. A full-copy fallback fails this check. All three phases share the
+`ATP_SMOKE_TIMEOUT` deadline. The strict RQ modes pass a temporary key to ATP
+over stdin.
+
+```bash
+skills/atp/scripts/smoke.sh --rq-resync "$HOME/.local/bin/atp"
+skills/atp/scripts/smoke.sh --rq-resync --peer user@receiver --address 192.0.2.10
+```
+
+Use a trusted network for RQ because authentication leaves the payload
+unencrypted. Peer checks require a known SSH host key and disable agent
+forwarding. To require the binary under the remote account's `~/.local/bin`,
+add `--remote-atp @installed`.
+
 ### Verify a transfer to another machine
 
 From this checkout on a Linux or macOS sender, choose an SSH host and the IP

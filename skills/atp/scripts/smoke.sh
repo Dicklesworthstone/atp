@@ -2,11 +2,13 @@
 # Exercise ATP with a fresh payload and verify both endpoint reports.
 set -eu
 usage() {
-  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--rq-authenticated-control] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH] [--remote-python python|python3]] [path-to-atp-binary]'
+  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--rq-authenticated-control] [--rq-resync] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH|@installed] [--remote-python python|python3]] [path-to-atp-binary]'
+  echo '  --rq-resync  Verify authenticated RQ full, changed-chunk and unchanged transfers (RQ only)'
 }
 bad_usage() { usage >&2; exit 2; }
 transport=rq
 rq_authenticated_control=0
+rq_resync=0
 peer=''
 address=''
 port=0
@@ -20,6 +22,7 @@ while [[ $# -gt 0 ]]; do
       case ${2:-} in tcp|rq|quic|all) transport=$2 ;; *) bad_usage ;; esac
       shift 2 ;;
     --rq-authenticated-control) rq_authenticated_control=1; shift ;;
+    --rq-resync) rq_resync=1; rq_authenticated_control=1; shift ;;
     --peer|--address|--port|--remote-atp|--remote-python)
       [[ -n ${2:-} ]] || bad_usage
       peer_options+=("$1" "$2")
@@ -37,12 +40,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 (( $# <= 1 )) || bad_usage
+if (( rq_resync )) && [[ $transport != rq ]]; then
+  echo 'FAIL: --rq-resync requires --transport rq' >&2
+  exit 2
+fi
 if (( rq_authenticated_control )) && [[ $transport != rq && $transport != all ]]; then
   echo 'FAIL: --rq-authenticated-control requires --transport rq or all' >&2
   exit 2
 fi
 endpoint=127.0.0.1
 location=loopback
+# Use a throwaway key. Keep the operator's credentials out of probes, SSH
+# and unrelated transports.
+unset ATP_RQ_AUTH_KEY_HEX
 if [[ -n ${peer_options[0]:-} ]]; then
   [[ -n $peer && $peer != -* && $peer != *[[:space:]]* && -n $address ]] || bad_usage
   [[ $remote_python == python3 || $remote_python == python ]] || bad_usage
@@ -137,18 +147,43 @@ else
 fi
 recv_args=(--transport "$transport" --once)
 send_args=(--transport "$transport")
+transfers=1
 case $transport in
   rq)
     bounded_command 'rq-keygen' "$WORK/key" "$ATP" rq-keygen || fail 'rq-keygen'
-    KEY=$(cat "$WORK/key")
-    [[ $KEY =~ ^[[:xdigit:]]{64}$ ]] || fail 'invalid rq-keygen output'
-    export ATP_RQ_AUTH_KEY_HEX="$KEY"
+    python3 - "$WORK/key" <<'KEY' || fail 'invalid rq-keygen output'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+key = path.read_bytes()
+if not re.fullmatch(rb"[A-Fa-f0-9]{64}(?:\r?\n)?", key):
+    sys.exit(1)
+path.write_bytes(key[:64] + b"\n")
+KEY
     if (( rq_authenticated_control )); then
-      recv_args+=(--rq-authenticated-control)
-      send_args+=(--rq-authenticated-control)
+      recv_args+=(--rq-authenticated-control --rq-auth-key-stdin --rq-round0-loss-pct 1)
+      send_args+=(--rq-authenticated-control --rq-auth-key-stdin)
+    fi
+    if (( rq_resync )); then
+      transfers=3
+      recv_args+=(--rq-delta-chunks --max-bytes 3145728)
+      send_args+=(--rq-delta-chunks)
+      # Keep the same logical filename. Only the middle fixed chunk changes.
+      python3 - "$WORK" <<'EDIT'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+data = bytearray((root / "in" / "payload.bin").read_bytes())
+data[len(data) // 2] ^= 1
+(root / "edited").mkdir()
+(root / "edited" / "payload.bin").write_bytes(data)
+EDIT
     fi
     # The zero-loss default can carry RQ payloads on the reliable stream.
-    if [[ -n $peer ]]; then send_args+=(--rq-round0-loss-pct 1); fi
+    if [[ -n $peer ]] || (( rq_authenticated_control )); then send_args+=(--rq-round0-loss-pct 1); fi
     listener='rq control' ;;
   tcp)
     listener=tcp
@@ -193,74 +228,116 @@ CERT
     send_args+=(--ca "$WORK/ca.pem" --server-name localhost)
     listener=quic ;;
 esac
+# Always called in a background subshell. Exec keeps the ATP PID under the
+# deadline and limits legacy environment credentials to ATP itself.
+local_atp() {
+  if [[ $transport == rq ]]; then
+    if (( rq_authenticated_control )); then
+      exec "$ATP" "$@" < "$WORK/key"
+    fi
+    IFS= read -r ATP_RQ_AUTH_KEY_HEX < "$WORK/key"
+    export ATP_RQ_AUTH_KEY_HEX
+  fi
+  exec "$ATP" "$@"
+}
+
 : > "$WORK/recv.err"
-if [[ -z $peer ]]; then
-  "$ATP" recv "$WORK/out" --listen 127.0.0.1:0 "${recv_args[@]}" > "$WORK/recv.json" 2>"$WORK/recv.err" &
-else
+if [[ -n $peer ]]; then
   send_args+=(--max-bytes 3145728)
   # Strict RQ control uses the authenticated delta handshake even for a full
   # transfer. Its fresh destination cannot select matching-file reuse.
   if (( ! rq_authenticated_control )); then send_args+=(--no-delta); fi
   # Send configuration and helper over SSH stdin. The transfer itself goes
   # directly to the requested address. Only the receiver gets the leaf key.
-  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" "$rq_authenticated_control" > "$WORK/request" <<'CONFIG'
+  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" "$rq_authenticated_control" "$rq_resync" > "$WORK/request" <<'CONFIG'
 import hashlib
-import os
 from pathlib import Path
 import sys
 
-work, transport, listen, timeout, binary, strict_rq = sys.argv[1:]
+work, transport, listen, timeout, binary, strict_rq, resync = sys.argv[1:]
 root = Path(work)
 digest = hashlib.sha256((root / "in" / "payload.bin").read_bytes()).hexdigest()
-(root / "digest").write_text(digest, encoding="ascii")
 config = dict(transport=transport, listen=listen, timeout=int(timeout), binary=binary, sha256=digest)
 if transport == "rq":
-    config["rq_key"] = os.environ["ATP_RQ_AUTH_KEY_HEX"]
+    config["rq_key"] = (root / "key").read_text(encoding="ascii").strip()
     config["rq_authenticated_control"] = strict_rq == "1"
+    if resync == "1":
+        digest = hashlib.sha256((root / "edited" / "payload.bin").read_bytes()).hexdigest()
+        config["edited_sha256"] = digest
 elif transport == "quic":
     config["cert"] = (root / "server.pem").read_text()
     config["key"] = (root / "server.key").read_text()
+(root / "digest").write_text(digest, encoding="ascii")
 # ascii() emits a Python literal, including quoting and escaping paths and PEMs.
 print("cfg = " + ascii(config))
 CONFIG
   cat "$SCRIPTS/peer-recv.py" >> "$WORK/request"
-  ssh -T -o BatchMode=yes -o ConnectTimeout=8 -- "$peer" \
+  ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o ForwardAgent=no -- "$peer" \
     "$remote_python -u -" \
-    < "$WORK/request" > "$WORK/recv.json" 2>"$WORK/recv.err" &
+    < "$WORK/request" > "$WORK/recv.1.json" 2>"$WORK/recv.err" &
+  RECV_PID=$!
 fi
-RECV_PID=$!
-# Wait for ATP to announce its bound port. A TCP readiness probe would
-# consume the one connection accepted by --once.
-while :; do
-  PORT=$(sed -n "s/^atp: $listener listening on [^ ]*:\\([0-9][0-9]*\\)[, ].*/\\1/p" "$WORK/recv.err")
-  [[ -z $PORT ]] || break
-  kill -0 "$RECV_PID" 2>/dev/null || fail 'receiver exited before listening'
-  (( SECONDS < deadline )) || fail 'receiver startup timed out'
-  sleep 0.1
-done
-
-[[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || fail 'invalid receiver port'
-[[ $port == 0 || $port == "$PORT" ]] || fail 'receiver bound an unexpected port'
-if [[ -n $peer ]]; then
-  started=$(python3 -c 'import time; print(round(time.monotonic()*1000))')
-fi
-"$ATP" send "$WORK/in/payload.bin" "$endpoint:$PORT" "${send_args[@]}" > "$WORK/send.json" 2>"$WORK/send.err" &
-SEND_PID=$!
-while [[ -n $SEND_PID || -n $RECV_PID ]]; do
-  if [[ -n $SEND_PID ]] && ! kill -0 "$SEND_PID" 2>/dev/null; then
-    wait "$SEND_PID" || fail 'sender exited nonzero'
-    SEND_PID=''
-  fi
-  if [[ -n $RECV_PID ]] && ! kill -0 "$RECV_PID" 2>/dev/null; then
-    wait "$RECV_PID" || fail 'receiver exited nonzero'
-    RECV_PID=''
-  fi
-  [[ -n $SEND_PID || -n $RECV_PID ]] || break
+for ((phase=1; phase<=transfers; phase++)); do
   (( SECONDS < deadline )) || fail 'transfer timed out'
-  sleep 0.1
+  source_file="$WORK/in/payload.bin"
+  if (( phase > 1 )); then source_file="$WORK/edited/payload.bin"; fi
+  if [[ -z $peer ]]; then
+    local_atp recv "$WORK/out" --listen 127.0.0.1:0 "${recv_args[@]}" > "$WORK/recv.$phase.json" 2>>"$WORK/recv.err" &
+    RECV_PID=$!
+  fi
+  # One new listener per phase. A TCP readiness probe consumes the only
+  # connection accepted by --once, so wait for its own port announcement.
+  while :; do
+    PORT=$(sed -n "s/^atp: $listener listening on [^ ]*:\\([0-9][0-9]*\\)[, ].*/\\1/p" "$WORK/recv.err" | sed -n "${phase}p")
+    [[ -z $PORT ]] || break
+    kill -0 "$RECV_PID" 2>/dev/null || fail 'receiver exited before listening'
+    (( SECONDS < deadline )) || fail 'receiver startup timed out'
+    sleep 0.1
+  done
+  [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || fail 'invalid receiver port'
+  [[ $port == 0 || $port == "$PORT" ]] || fail 'receiver bound an unexpected port'
+  if [[ -n $peer && $phase == 1 ]]; then
+    started=$(python3 -c 'import time; print(round(time.monotonic()*1000))')
+  fi
+  local_atp send "$source_file" "$endpoint:$PORT" "${send_args[@]}" > "$WORK/send.$phase.json" 2>"$WORK/send.err" &
+  SEND_PID=$!
+  while [[ -n $SEND_PID || -n $RECV_PID ]]; do
+    if [[ -n $SEND_PID ]] && ! kill -0 "$SEND_PID" 2>/dev/null; then
+      wait "$SEND_PID" || fail 'sender exited nonzero'
+      SEND_PID=''
+    fi
+    if [[ -n $RECV_PID ]] && ! kill -0 "$RECV_PID" 2>/dev/null; then
+      wait "$RECV_PID" || fail 'receiver exited nonzero'
+      RECV_PID=''
+      if [[ -n $peer ]] && (( phase < transfers )); then fail 'peer stopped before resync'; fi
+    fi
+    # One SSH connection owns the remote directory until all checks finish.
+    if [[ -z $SEND_PID && -n $peer ]] && (( phase < transfers )); then break; fi
+    [[ -n $SEND_PID || -n $RECV_PID ]] || break
+    (( SECONDS < deadline )) || fail 'transfer timed out'
+    sleep 0.1
+  done
+  if [[ -z $peer ]]; then
+    cmp -s "$source_file" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
+  fi
 done
 
-"$CHECKER" --pair "$transport" "$WORK/send.json" "$WORK/recv.json" || fail 'endpoint receipts'
+if [[ -n $peer ]] && (( rq_resync )); then
+  python3 - "$WORK" <<'SPLIT' || fail 'peer resync receipts'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+records = (root / "recv.1.json").read_bytes().splitlines()
+if len(records) != 3:
+    sys.exit("expected exactly three peer receipts")
+for phase, record in enumerate(records, 1):
+    (root / f"recv.{phase}.json").write_bytes(record)
+SPLIT
+fi
+for ((phase=1; phase<=transfers; phase++)); do
+  "$CHECKER" --pair "$transport" "$WORK/send.$phase.json" "$WORK/recv.$phase.json" || fail 'endpoint receipts'
+done
 if [[ $transport == rq ]] && { [[ -n $peer ]] || (( rq_authenticated_control )); }; then
   python3 - "$WORK" <<'SYMBOLS' || fail 'RQ transfer lacks UDP symbol evidence'
 import json
@@ -268,15 +345,39 @@ from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
-for name, field in (("send.json", "symbols_sent"), ("recv.json", "symbols_accepted")):
+for name, field in (("send.1.json", "symbols_sent"), ("recv.1.json", "symbols_accepted")):
     count = json.loads((root / name).read_bytes()).get(field)
     if type(count) is not int or count <= 0:
         sys.exit(f"{name} requires a positive {field} count")
     print(f"{field}={count}")
 SYMBOLS
 fi
+if (( rq_resync )); then
+  python3 - "$WORK" <<'RESYNC' || fail 'authenticated RQ resync evidence'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+size = 3145728
+for role, counter, symbols in (("send", "bytes_sent", "symbols_sent"),
+                               ("recv", "bytes_received", "symbols_accepted")):
+    full, edit, retry = [json.loads((root / f"{role}.{i}.json").read_bytes()) for i in range(1, 4)]
+    if any(report.get("files") != 1 for report in (full, edit, retry)):
+        sys.exit(f"{role}: expected one file in each transfer")
+    if full.get(counter) != size:
+        sys.exit(f"{role}: expected a full baseline")
+    changed = edit.get(counter)
+    if changed is None or not 0 < changed < size:
+        sys.exit(f"{role}: expected a partial changed-chunk transfer")
+    # Changed chunks and no-op proofs travel on the authenticated control
+    # stream. A fallback to another full UDP spray is a failed resync.
+    if retry.get(counter) != 0 or edit.get(symbols) != 0 or retry.get(symbols) != 0:
+        sys.exit(f"{role}: expected zero retry payload and no UDP symbols after baseline")
+print(f"OK: authenticated RQ resync verified (baseline={size}, changed={changed}, unchanged=0 payload bytes)")
+RESYNC
+fi
 if [[ -z $peer ]]; then
-  cmp -s "$WORK/in/payload.bin" "$WORK/out/payload.bin" || fail 'committed bytes differ from source'
   echo "OK: 3 MiB loopback $transport transfer committed and byte-identical (port $PORT)"
 else
   ended=$(python3 -c 'import time; print(round(time.monotonic()*1000))')

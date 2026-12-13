@@ -21,6 +21,7 @@ dependencies:
 | Roll atp out across the user's ssh machines | `scripts/fleet-install.sh --list`, ASK the user which hosts (all or some), then run it with their picks |
 | Send to a machine you've sent to before | `~/.config/atp/peers/<host>.md` — reuse the saved command verbatim; do NOT rediscover transport/certs/data-host |
 | Verify atp works in this environment | `scripts/smoke.sh` for authenticated RQ, or `scripts/smoke.sh --transport all` for TCP, RQ, and QUIC |
+| Verify authenticated RQ delta reuse with matching source builds | `scripts/smoke.sh --rq-resync` checks full, edited and unchanged transfers. Add `--peer HOST --address IP` for a trusted network with a known SSH host key. |
 | Send/receive a file or tree | Canonical Invocations below — pick the row from Choose a Transport first |
 | Judge whether a transfer succeeded | exit code 0, or pipe the report into `scripts/check-report.sh` |
 | Check what was published locally after an interrupted receive or SSH pull | `scripts/check-report.sh --local-commit receiver.json` checks the receiver’s recorded publication and identifies later errors. |

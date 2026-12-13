@@ -17,10 +17,15 @@ PAYLOAD_SIZE = 3 * 1024 * 1024
 
 def receive(config):
     binary = config["binary"]
-    if not binary:
+    if not binary or binary == "@installed":
         name = "atp.exe" if os.name == "nt" else "atp"
         installed = Path.home() / ".local" / "bin" / name
-        binary = str(installed) if installed.is_file() and os.access(installed, os.X_OK) else name
+        if installed.is_file() and os.access(installed, os.X_OK):
+            binary = str(installed)
+        elif binary == "@installed":
+            raise ValueError("expected executable in ~/.local/bin")
+        else:
+            binary = name
 
     transport = config["transport"]
     if transport not in ("tcp", "rq", "quic"):
@@ -30,6 +35,14 @@ def receive(config):
         raise ValueError("rq_authenticated_control must be a boolean and requires RQ")
     if not re.fullmatch("[0-9a-fA-F]{64}", config["sha256"]):
         raise ValueError("expected the sender's SHA-256 digest")
+    digests = [config["sha256"].lower()]
+    if "edited_sha256" in config:
+        edited = config["edited_sha256"]
+        if not strict_rq or not isinstance(edited, str) or not re.fullmatch("[0-9a-fA-F]{64}", edited):
+            raise ValueError("resync requires authenticated RQ and an edited SHA-256 digest")
+        if edited.lower() == digests[0]:
+            raise ValueError("resync must change the payload")
+        digests.extend([edited.lower(), edited.lower()])
     if type(config["timeout"]) is not int or config["timeout"] <= 0:
         raise ValueError("timeout must be a positive number of seconds")
     deadline = time.monotonic() + config["timeout"]
@@ -43,10 +56,11 @@ def receive(config):
         args = [binary, "recv", str(out), "--transport", transport, "--listen", config["listen"],
                 "--once", "--max-bytes", str(PAYLOAD_SIZE)]
         args.append("--rq-authenticated-control" if strict_rq else "--no-delta")
+        receiver_input = {"stdin": subprocess.DEVNULL}
         if transport == "tcp":
             # Older release binaries accept public binds without this option.
             help_text = subprocess.run(
-                [binary, "recv", "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                [binary, "recv", "--help"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 check=True, timeout=max(0, deadline - time.monotonic()),
             ).stdout
             if b"--allow-plaintext" in help_text.split():
@@ -54,7 +68,13 @@ def receive(config):
         elif transport == "rq":
             if not re.fullmatch("[0-9a-fA-F]{64}", config["rq_key"]):
                 raise ValueError("expected a 32-byte RQ authentication key")
-            env["ATP_RQ_AUTH_KEY_HEX"] = config["rq_key"]
+            if strict_rq:
+                args.append("--rq-auth-key-stdin")
+                receiver_input = {"input": (config["rq_key"] + "\n").encode("ascii")}
+            else:
+                env["ATP_RQ_AUTH_KEY_HEX"] = config["rq_key"]
+            if len(digests) > 1:
+                args.append("--rq-delta-chunks")
             args.extend(["--rq-round0-loss-pct", "1"])
         else:
             cert, key = root / "server.pem", root / "server.key"
@@ -62,17 +82,26 @@ def receive(config):
             key.write_text(config["key"], encoding="ascii")
             args.extend(["--server-cert", str(cert), "--server-key", str(key)])
 
-        receipt = subprocess.run(
-            args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            check=True, timeout=max(0, deadline - time.monotonic()),
-        ).stdout
-        payload = out / "payload.bin"
-        info = payload.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != PAYLOAD_SIZE:
-            raise ValueError("committed payload is missing, incomplete, or not a regular file")
-        if hashlib.sha256(payload.read_bytes()).hexdigest() != config["sha256"].lower():
-            raise ValueError("committed payload SHA-256 differs from source")
-        sys.stdout.buffer.write(receipt)
+        # Keep one private destination across the three one-shot receivers.
+        # Check each publication before allowing the next receiver to bind.
+        for digest in digests:
+            receipt = subprocess.run(
+                args, env=env, stdout=subprocess.PIPE, check=True,
+                timeout=max(0, deadline - time.monotonic()), **receiver_input,
+            ).stdout
+            payload = out / "payload.bin"
+            info = payload.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != PAYLOAD_SIZE:
+                raise ValueError("committed payload is missing, incomplete, or not a regular file")
+            if hashlib.sha256(payload.read_bytes()).hexdigest() != digest:
+                raise ValueError("committed payload SHA-256 differs from source")
+            if len(digests) > 1:
+                records = receipt.splitlines()
+                if len(records) != 1 or not records[0].strip():
+                    raise ValueError("expected one compact resync receipt per receiver")
+                receipt = records[0] + b"\n"
+            sys.stdout.buffer.write(receipt)
+            sys.stdout.buffer.flush()
 
 
 def interrupted(signum, _frame):
