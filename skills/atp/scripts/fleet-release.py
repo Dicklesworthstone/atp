@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -43,7 +44,7 @@ def portable_name_key(name):
             or key == ".ASUPERSYNC-ATP-DELTA-V1"
             or key.startswith(".ASUPERSYNC-ATP-DELTA-PACKAGE-")
             or re.match(r"\.ATP-(?:RQ-|QUIC-)?STAGING-", key)):
-        raise ValueError("reserved or unsafe checksum basename")
+        raise ValueError("reserved or unsafe checksum path component")
     return key
 
 
@@ -95,20 +96,40 @@ def validate_request(request):
         raise ValueError("checksum manifest does not match its pinned SHA-256")
     # Match the controller's UTF-8 TextDecoder, including an optional BOM.
     text = manifest.decode("utf-8-sig", "strict")
-    names, entries = set(), []
+    # Share prefix nodes instead of materializing every full directory prefix.
+    # Each node holds the original component spelling and either its children
+    # or None for a file. Portable aliases must agree at every directory level.
+    paths, entries = {}, []
     for number, line in enumerate(re.split(r"\r?\n", text), 1):
         if not line:
             continue
-        match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([^/\\\x00-\x1f\x7f]+)", line)
+        match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([^\\\x00-\x1f\x7f]+)", line)
         if not match:
             raise ValueError("invalid checksum row at line " + str(number))
         digest, name = match.groups()
-        if name in (".", "..") or len(name.encode("utf-8")) > 255:
-            raise ValueError("unsafe checksum basename at line " + str(number))
-        key = portable_name_key(name)
-        if key in names:
-            raise ValueError("duplicate checksum destination at line " + str(number))
-        names.add(key)
+        if name.startswith("./"):
+            name = name[2:]
+        if len(name.encode("utf-8")) > 4095:
+            raise ValueError("checksum relative path exceeds 4095 bytes at line " + str(number))
+        components = name.split("/")
+        children = paths
+        for index, component in enumerate(components):
+            if component in ("", ".", "..") or len(component.encode("utf-8")) > 255:
+                raise ValueError("unsafe checksum path component at line " + str(number))
+            key = portable_name_key(component)
+            leaf = index == len(components) - 1
+            node = children.get(key)
+            if node is None:
+                node = (component, None if leaf else {})
+                children[key] = node
+            else:
+                if node[0] != component:
+                    raise ValueError("duplicate checksum portable path at line " + str(number))
+                if leaf and node[1] is None:
+                    raise ValueError("duplicate checksum destination at line " + str(number))
+                if leaf or node[1] is None:
+                    raise ValueError("checksum file/directory conflict at line " + str(number))
+            children = node[1]
         entries.append({"name": name, "sha256": digest.lower()})
     if not entries:
         raise ValueError("checksum manifest contains no files")
@@ -143,11 +164,41 @@ def check_directory(path, descriptor, follow_symlinks=False):
         raise ValueError("release or activation directory changed while verifying")
 
 
-def verify_entry(directory_fd, entry, max_bytes):
+@contextmanager
+def entry_parent(directory_fd, name, directories, remember):
+    # A no-follow open of "a/b" protects only b. Open each directory component
+    # relative to its predecessor, retaining the release root and at most two
+    # additional handles even for deep trees. Shared observation nodes record
+    # inode identity without keeping a descriptor per directory or per file.
+    parent_fd = directory_fd
+    try:
+        for component in name.split("/")[:-1]:
+            child_fd = os.open(component, directory_flags(), dir_fd=parent_fd)
+            if parent_fd != directory_fd:
+                os.close(parent_fd)
+            parent_fd = child_fd
+            info = os.fstat(parent_fd)
+            observed = directories.get(component)
+            current = (info.st_dev, info.st_ino)
+            if observed is None and remember:
+                observed = (current, {})
+                directories[component] = observed
+            if observed is None or observed[0] != current:
+                raise ValueError("release subdirectory changed while verifying")
+            directories = observed[1]
+        yield parent_fd
+    finally:
+        if parent_fd != directory_fd:
+            os.close(parent_fd)
+
+
+def verify_entry(directory_fd, entry, max_bytes, directories):
     descriptor = None
     try:
-        descriptor = os.open(entry["name"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                             | getattr(os, "O_CLOEXEC", 0), dir_fd=directory_fd)
+        with entry_parent(directory_fd, entry["name"], directories, remember=True) as parent_fd:
+            descriptor = os.open(entry["name"].rsplit("/", 1)[-1],
+                                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                                 | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("checksum destination is not a regular file")
@@ -178,12 +229,17 @@ def verify_entry(directory_fd, entry, max_bytes):
 
 def check_observations(directory_fd, entries, observations, results):
     # A later file may take minutes to hash. Recheck earlier observations
-    # before claiming that a complete release is still available.
-    for index, observed in enumerate(observations):
+    # before claiming that a complete release is still available. Rewalk the
+    # entire no-follow chain so even a new parent holding the same leaf inode
+    # cannot substitute for the directories observed while hashing.
+    files, directories = observations
+    for index, observed in enumerate(files):
         if observed is None:
             continue
         try:
-            current = os.stat(entries[index]["name"], dir_fd=directory_fd, follow_symlinks=False)
+            name = entries[index]["name"]
+            with entry_parent(directory_fd, name, directories, remember=False) as parent_fd:
+                current = os.stat(name.rsplit("/", 1)[-1], dir_fd=parent_fd, follow_symlinks=False)
             if identity(current) != observed:
                 raise ValueError("file changed before release verification finished")
         except (OSError, ValueError) as error:
@@ -191,11 +247,12 @@ def check_observations(directory_fd, entries, observations, results):
 
 
 def verify_directory(request, entries, directory_fd):
-    results, observations = [], []
+    results, files, directories = [], [], {}
     for entry in entries:
-        result, observed = verify_entry(directory_fd, entry, request["max_bytes"])
+        result, observed = verify_entry(directory_fd, entry, request["max_bytes"], directories)
         results.append(result)
-        observations.append(observed)
+        files.append(observed)
+    observations = (files, directories)
     check_observations(directory_fd, entries, observations, results)
     check_directory(request["directory"], directory_fd)
     return results, observations

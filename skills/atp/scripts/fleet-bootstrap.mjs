@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
-import { access, chmod, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
@@ -36,6 +36,37 @@ function portableNameKey(name) {
   return key;
 }
 
+export function checksumPath(name) {
+  if (typeof name !== 'string') throw new Error('checksum path must be text');
+  if (name.startsWith('./')) name = name.slice(2);
+  if (!name || Buffer.byteLength(name) > 4095 || /[\\\x00-\x1f\x7f]/.test(name)) {
+    throw new Error('invalid checksum path');
+  }
+  for (const part of name.split('/')) {
+    if (!part || part === '.' || part === '..' || Buffer.byteLength(part) > 255 || !portableNameKey(part)) {
+      throw new Error('reserved or unsafe checksum path component');
+    }
+  }
+  return name;
+}
+
+function addChecksumPath(root, name) {
+  let current = root;
+  const parts = name.split('/');
+  for (const [index, part] of parts.entries()) {
+    const key = portableNameKey(part), last = index === parts.length - 1;
+    let found = current.get(key);
+    if (found && (found.spelling !== part || !found.children || last)) {
+      throw new Error('duplicate checksum destination or conflicting file/directory path');
+    }
+    if (!found) {
+      found = { spelling: part, children: last ? null : new Map() };
+      current.set(key, found);
+    }
+    current = found.children;
+  }
+}
+
 // Unescaped GNU sha256sum text and binary rows only. A list can select
 // regular files under the chosen directories, never another path or host.
 export async function readChecksums(path) {
@@ -67,21 +98,19 @@ export async function readChecksums(path) {
     await input.close();
   }
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  const names = new Set(), entries = [];
+  const names = new Map(), entries = [];
   let number = 0;
   for (const line of text.split(/\r?\n/)) {
     number++;
     if (!line) continue;
-    const match = /^([a-fA-F0-9]{64}) [ *]([^/\\\x00-\x1f\x7f]+)$/u.exec(line);
-    if (!match || match[2] === '.' || match[2] === '..' || Buffer.byteLength(match[2]) > 255) {
-      throw new Error('invalid checksum or unsafe basename at line ' + number);
+    const match = /^([a-fA-F0-9]{64}) [ *]([^\x00-\x1f\x7f]+)$/u.exec(line);
+    if (!match) {
+      throw new Error('invalid checksum at line ' + number);
     }
-    const name = match[2];
-    // Do not let two rows alias on case-insensitive or normalizing volumes.
-    const key = portableNameKey(name);
-    if (!key) throw new Error('reserved or unsafe checksum destination at line ' + number);
-    if (names.has(key)) throw new Error('duplicate checksum destination at line ' + number);
-    names.add(key);
+    const name = checksumPath(match[2]);
+    // A file cannot also name a directory. Shared directory components must
+    // have one exact spelling on case-insensitive and normalizing volumes.
+    addChecksumPath(names, name);
     entries.push({ name, sha256: match[1].toLowerCase() });
   }
   if (!entries.length) throw new Error('--checksums contains no files');
@@ -112,7 +141,42 @@ export async function removeSnapshot(state) {
   snapshots.set(state, null);
 }
 
-export async function prepareSnapshot(source, targetBasename, expectedSha, signal, maxBytes, bondedLimit) {
+async function inspectSourceParents(source, sourceRoot, signal) {
+  if (typeof sourceRoot !== 'string' || !isAbsolute(sourceRoot) || sourceRoot.includes('\0')) {
+    throw new Error('local release source root must be an absolute directory');
+  }
+  const root = resolve(sourceRoot), selected = relative(root, source);
+  if (!selected || selected === '..' || selected.startsWith('..' + sep) || isAbsolute(selected)) {
+    throw new Error('local release source must be below its source root');
+  }
+  const parents = [], components = selected.split(sep);
+  components.pop();
+  let path = root;
+  for (let index = 0; index <= components.length; index++) {
+    signal?.throwIfAborted();
+    const info = await lstat(path, { bigint: true });
+    if (!info.isDirectory()) throw new Error('local release source parent must be a real directory: ' + path);
+    parents.push({ path, dev: info.dev, ino: info.ino });
+    path = join(path, components[index] ?? '');
+  }
+  return parents;
+}
+
+async function recheckSourceParents(parents, signal) {
+  for (const before of parents) {
+    signal?.throwIfAborted();
+    let after;
+    try { after = await lstat(before.path, { bigint: true }); }
+    catch (cause) {
+      throw new Error('local release source parent changed while preparing the snapshot: ' + before.path, { cause });
+    }
+    if (!after.isDirectory() || after.dev !== before.dev || after.ino !== before.ino) {
+      throw new Error('local release source parent changed while preparing the snapshot: ' + before.path);
+    }
+  }
+}
+
+export async function prepareSnapshot(source, targetBasename, expectedSha, signal, maxBytes, bondedLimit, sourceRoot) {
   signal?.throwIfAborted();
   maxBytes = parseMaxBytes(maxBytes);
   if (process.platform === 'win32' || !Number.isInteger(constants.O_NOFOLLOW)) {
@@ -144,6 +208,15 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
   let input, state;
   try {
     signal?.throwIfAborted();
+    // A release selects files beneath its canonical source root. Reject
+    // redirected parents before opening, and compare their identities after
+    // copying. Node has no portable openat: the source tree still requires
+    // exclusive operator control, and every snapshot still needs a digest pin.
+    let parents;
+    if (sourceRoot !== undefined) {
+      source = resolve(source);
+      parents = await inspectSourceParents(source, sourceRoot, signal);
+    }
     // O_NONBLOCK lets fstat reject a FIFO or device without waiting for a
     // writer. O_NOFOLLOW rejects a symlink at the opened source itself.
     input = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -200,6 +273,7 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
     if (hash.digest('hex') !== expectedSha.toLowerCase()) {
       throw new Error('local --source SHA-256 does not match the pinned artifact');
     }
+    if (parents) await recheckSourceParents(parents, signal);
     await chmod(state.file, 0o400);
     signal?.throwIfAborted();
     return Object.freeze(state);

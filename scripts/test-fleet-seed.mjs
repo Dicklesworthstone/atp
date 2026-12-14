@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { distribute, distributeRelease, fleetOptions, inspectedArtifact, pullCommand, releasePlan,
   seedFleet, verifiedReceipt, verifiedReleaseReceipt, verifyRelease, verifiedActivationReceipt,
-  activateRelease } from '../skills/atp/scripts/fleet-seed.mjs';
+  activateRelease, probeCommand } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
@@ -1525,7 +1525,8 @@ test('a release validates every path and the complete checksum list before any w
   const dir = mkdtempSync(join(tmpdir(), 'atp-checksums-'));
   const checksums = join(dir, 'SHA256SUMS'), dest = '/srv/releases';
   const plan = (extra = {}) => releasePlan({ checksums, dest, ...extra }, ['east']);
-  for (const name of ['.', '..', '', '../escape', '/absolute', 'nested/file', 'a\\b', 'nul\x00x',
+  for (const name of ['.', '..', '', '../escape', '/absolute', 'nested//file', 'nested/../file',
+    'nested/./file', '././file', 'nested/', 'a\\b', 'nul\x00x',
     'bad\tname', 'x'.repeat(256), 'café', 'CAFE\u0301', 'data:stream', 'aux.log', 'COM¹',
     'ending.', 'trailing ', '.ASUPERSYNC-atp-delta-v1', '.asupersync-atp-delta-package-1',
     '.atp-staging-test', '.ATP-rq-staging-1', '.atp-quic-staging-1']) {
@@ -1544,6 +1545,62 @@ test('a release validates every path and the complete checksum list before any w
     { file: '/srv/other' }, { sha256: digest }, { source: '/tmp/local' }, { sourceDir: checksums },
     { inventory: true, sourceDir: dir }, { sourceDir: dir, seed: 'east' }]) {
     await assert.rejects(plan(extra));
+  }
+});
+
+test('release paths retain directory structure and reject portable prefix collisions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-tree-paths-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  const make = names => writeFileSync(checksums, names.map(name => digest + '  ' + name + '\n').join(''));
+  const read = () => releasePlan({ checksums, dest: '/srv/release' }, ['edge']);
+  make(['./bin/app', 'docs/app', 'docs/readme', 'assets/café.txt', 'root.json']);
+  const plan = await read();
+  assert.deepEqual(plan.entries.map(row => row.name), ['bin/app', 'docs/app', 'docs/readme', 'assets/café.txt', 'root.json']);
+  assert.equal(plan.digest, createHash('sha256').update(readFileSync(checksums)).digest('hex'));
+  assert.equal(plan.config.releaseRoot, '/srv/release');
+  for (const paths of [
+    ['bin', 'bin/app'], ['bin/app', 'bin'], ['bin/app', './bin/app'],
+    ['bin/app', 'BIN/other'], ['café/a', 'CAFE\u0301/b'],
+    ['straße/a', 'STRASSE/b'], ['a/' + 'x'.repeat(256)],
+    ['x'.repeat(255) + '/' + Array(16).fill('y'.repeat(255)).join('/')],
+    ['a/COM1/data'], ['a/.atp-rq-staging-tmp/data'],
+  ]) {
+    make(paths);
+    await assert.rejects(read(), /checksum/);
+  }
+});
+
+test('release inventory walks each directory without following internal symlinks', () => {
+  const root = mkdtempSync(join(tmpdir(), 'atp-tree-probe-'));
+  const releaseRoot = join(root, 'release'), outside = join(root, 'outside');
+  mkdirSync(join(releaseRoot, 'real'), { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(join(releaseRoot, 'real', 'app'), 'payload');
+  writeFileSync(join(outside, 'app'), 'payload');
+  writeFileSync(join(releaseRoot, 'plain'), 'not a directory');
+  symlinkSync(outside, join(releaseRoot, 'linked'));
+  symlinkSync(join(root, 'absent'), join(releaseRoot, 'dangling'));
+  symlinkSync(releaseRoot, join(root, 'root-link'));
+  const atp = join(root, 'descriptor');
+  writeFileSync(atp, '#!/bin/sh\nprintf "descriptor-reached\\n"\n', { mode: 0o700 });
+  const inspect = (name, base = releaseRoot) => spawnSync('/bin/sh', ['-c', probeCommand({
+    ...options, file: base + '/' + name, releaseRoot: base, atp,
+  })], { encoding: 'utf8', input: '12'.repeat(32) + '\n', timeout: 5000 });
+  const present = inspect('real/app');
+  assert.equal(present.status, 0, present.stderr);
+  assert.equal(present.stdout, 'descriptor-reached\n');
+  for (const name of ['missing/app', 'real/missing', 'missing/deep/app']) {
+    const absent = inspect(name);
+    assert.equal(absent.status, 0, absent.stderr);
+    const row = JSON.parse(absent.stdout);
+    assert.equal(row.event, 'atp_fleet_missing');
+    assert.equal(row.source, releaseRoot + '/' + name);
+    assert.equal(row.auth_key_id, 'rq-auth-sha256:' + createHash('sha256').update(Buffer.from('12'.repeat(32), 'hex')).digest('hex').slice(0, 16));
+  }
+  for (const [name, base] of [['linked/app'], ['dangling/app'], ['plain/app'], ['real/app', join(root, 'root-link')]]) {
+    const rejected = inspect(name, base);
+    assert.equal(rejected.status, 1, name + ': ' + rejected.stderr);
+    assert.equal(rejected.stdout, '');
   }
 });
 

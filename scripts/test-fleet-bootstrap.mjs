@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { access, appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { bootstrapCommand, parseReport, prepareSnapshot, removeSnapshot,
@@ -80,6 +81,93 @@ test('bad pins, symlinks and nonregular inputs never leave a usable snapshot', p
     assert.deepEqual(await readFile(source), data);
   });
 });
+
+test('release snapshots select nested and root files with repeated basenames independently', posix, async () => {
+  await fixture(async ({ directory, data }) => {
+    const root = join(directory, 'release');
+    const entries = [
+      ['app/config.json', data],
+      ['worker/config.json', Buffer.from('a separate worker configuration\n')],
+      ['README.txt', Buffer.from('release root file\n')],
+    ];
+    for (const [name, content] of entries) {
+      const source = join(root, name);
+      await mkdir(dirname(source), { recursive: true });
+      await writeFile(source, content);
+      const snapshot = await prepareSnapshot(source, basename(name), sha256(content),
+        undefined, undefined, undefined, root);
+      try {
+        assert.equal(basename(snapshot.file), basename(name));
+        assert.deepEqual(await readFile(snapshot.file), content);
+      } finally { await removeSnapshot(snapshot); }
+    }
+    assert.ok(!(await readdir(directory)).some(name => name.startsWith('atp-fleet-bootstrap-')));
+  });
+});
+
+test('release snapshots reject root and parent links, escapes, non-directories and missing files before copying', posix, async () => {
+  await fixture(async ({ directory, data }) => {
+    const root = join(directory, 'release'), outside = join(directory, 'release-outside');
+    await mkdir(root);
+    await mkdir(outside);
+    await mkdir(join(root, 'nested'));
+    await writeFile(join(outside, 'payload'), data);
+    await writeFile(join(root, 'blocked'), data);
+    await symlink(outside, join(root, 'redirect'));
+    const rootAlias = join(directory, 'root-alias');
+    await symlink(outside, rootAlias);
+    await symlink(join(outside, 'payload'), join(root, 'leaf-link'));
+    const before = await readdir(directory);
+    const prepare = (source, sourceRoot = root) => prepareSnapshot(source, 'payload', sha256(data),
+      undefined, undefined, undefined, sourceRoot);
+    await assert.rejects(prepare(join(root, 'redirect', 'payload')), /parent must be a real directory/);
+    await assert.rejects(prepare(join(rootAlias, 'payload'), rootAlias), /parent must be a real directory/);
+    await assert.rejects(prepare(join(root, 'blocked', 'payload')), /parent must be a real directory/);
+    await assert.rejects(prepare(join(outside, 'payload')), /must be below its source root/);
+    await assert.rejects(prepare(root), /must be below its source root/);
+    await assert.rejects(prepare(join(root, 'leaf-link')), { code: 'ELOOP' });
+    await assert.rejects(prepare(join(root, 'nested', 'absent')), { code: 'ENOENT' });
+    await assert.rejects(prepare(join(root, 'absent', 'payload')), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(directory), before, 'invalid release sources must not create snapshots');
+    assert.deepEqual(await readFile(join(outside, 'payload')), data);
+    // Standalone --source continues to permit a symlink in its parent path.
+    const standalone = await prepareSnapshot(join(root, 'redirect', 'payload'), 'payload', sha256(data));
+    try { assert.deepEqual(await readFile(standalone.file), data); }
+    finally { await removeSnapshot(standalone); }
+  });
+});
+
+for (const changed of ['root', 'parent']) {
+  test('release snapshot rejects a replaced ' + changed + ' directory during its copy', posix, async t => {
+    await fixture(async ({ directory }) => {
+      const root = join(directory, 'release'), parent = join(root, 'nested');
+      const source = join(parent, 'payload'), data = Buffer.alloc(128 * 1024, 7);
+      await mkdir(parent, { recursive: true });
+      await writeFile(source, data);
+      const handle = await open(source, 'r'), prototype = Object.getPrototypeOf(handle);
+      const originalStream = prototype.createReadStream;
+      await handle.close();
+      let replaced = false;
+      t.mock.method(prototype, 'createReadStream', function (...args) {
+        const stream = originalStream.apply(this, args);
+        stream.once('data', () => {
+          const path = changed === 'root' ? root : parent;
+          renameSync(path, path + '-previous');
+          mkdirSync(parent, { recursive: true });
+          writeFileSync(source, data);
+          replaced = true;
+        });
+        return stream;
+      });
+      await assert.rejects(prepareSnapshot(source, 'payload', sha256(data),
+        undefined, undefined, undefined, root), /parent changed while preparing the snapshot/);
+      assert.equal(replaced, true, 'replace the parent after the opened source starts streaming');
+      assert.deepEqual(await readFile(source), data, 'matching content does not excuse a changed source tree');
+      assert.ok(!(await readdir(directory)).some(name => name.startsWith('atp-fleet-bootstrap-')),
+        'a rejected snapshot must be retired before it can be uploaded');
+    });
+  });
+}
 
 test('bootstrap rejects a split SSH wrapper path and checks bonded capacity before copying', posix, async () => {
   await fixture(async ({ directory, source, data }) => {
@@ -542,18 +630,23 @@ test('the source CLI bootstraps and reconciles real files without overwriting co
     });
   });
 
-test('the checksums CLI validates the whole release, reuses verified files and isolates conflicts',
+test('the checksums CLI distributes nested files with repeated basenames, reuses verified files and isolates conflicts',
   { ...posix, timeout: 30000 }, async () => {
     await sourceCliFixture(async ({ directory, remote, data, invoke }) => {
       const sourceDir = join(directory, "publisher's release");
       const checksums = join(sourceDir, 'SHA256SUMS');
-      const names = ["operator's guide.txt", 'build image.bin'];
-      const payloads = [data, Buffer.from([0, 255, 42, 0, 128])];
+      const names = ["docs/operator's guide.txt", "assets/operator's guide.txt", 'build image.bin'];
+      const payloads = [data, Buffer.from([0, 255, 42, 0, 128]), Buffer.from('release root artifact\n')];
       const destinations = names.map(name => join(remote, name));
       await mkdir(sourceDir);
-      for (const [i, name] of names.entries()) await writeFile(join(sourceDir, name), payloads[i]);
+      for (const [i, name] of names.entries()) {
+        const source = join(sourceDir, name);
+        await mkdir(dirname(source), { recursive: true });
+        await writeFile(source, payloads[i]);
+      }
       const textLine = sha256(payloads[0]) + '  ' + names[0] + '\n';
       const binaryLine = sha256(payloads[1]) + ' *' + names[1] + '\n';
+      const rootLine = sha256(payloads[2]) + '  ' + names[2] + '\n';
       const rollout = async (manifest, status, counts, failedFiles = []) => {
         await writeFile(checksums, manifest);
         const result = await invoke(['--checksums', checksums, '--dest', remote,
@@ -568,7 +661,7 @@ test('the checksums CLI validates the whole release, reuses verified files and i
         assert.deepEqual(summary.complete_hosts, failedFiles.length ? [] : ['edge']);
         assert.deepEqual(summary.incomplete_hosts, failedFiles.length ? ['edge'] : []);
         assert.deepEqual([summary.files, summary.committed, summary.already_present,
-          summary.failed, summary.unstarted], [2, ...counts]);
+          summary.failed, summary.unstarted], [names.length, ...counts]);
         assert.deepEqual(summary.failed_files, failedFiles);
         assert.deepEqual(new Set(rows.slice(0, -1).map(row => row.file)), new Set(destinations));
         assert.deepEqual(activity.filter(row => row.type === 'descriptor').map(row => row.file).sort(),
@@ -579,14 +672,45 @@ test('the checksums CLI validates the whole release, reuses verified files and i
       await rollout(textLine + sha256(payloads[1]) + ' *../escape.bin\n', 2);
       await rollout(textLine + textLine, 2);
       await assert.rejects(access(destinations[0]), { code: 'ENOENT' });
-      const manifest = textLine + binaryLine;
-      const sent = await rollout(manifest, 0, [2, 0, 0, 0]);
+      const manifest = textLine + binaryLine + rootLine;
+      const sent = await rollout(manifest, 0, [3, 0, 0, 0]);
       assert.deepEqual(sent.sort(), [...destinations].sort());
       assert.deepEqual(await Promise.all(destinations.map(file => readFile(file))), payloads);
-      assert.deepEqual(await rollout(manifest, 0, [0, 2, 0, 0]), []);
+      assert.deepEqual(await rollout(manifest, 0, [0, 3, 0, 0]), []);
       await writeFile(destinations[0], 'local change');
-      assert.deepEqual(await rollout(manifest, 1, [0, 1, 1, 0], [destinations[0]]), []);
+      assert.deepEqual(await rollout(manifest, 1, [0, 2, 1, 0], [destinations[0]]), []);
       assert.equal(await readFile(destinations[0], 'utf8'), 'local change');
       assert.deepEqual(await readFile(destinations[1]), payloads[1]);
+      assert.deepEqual(await readFile(destinations[2]), payloads[2]);
+    });
+  });
+
+test('the checksums CLI rejects redirected, non-directory and missing source parents before SSH',
+  { ...posix, timeout: 30000 }, async () => {
+    await sourceCliFixture(async ({ directory, remote, data, invoke }) => {
+      const sourceDir = join(directory, 'release'), outside = join(directory, 'outside');
+      const checksums = join(directory, 'SHA256SUMS');
+      await mkdir(join(sourceDir, 'nested'), { recursive: true });
+      await mkdir(outside);
+      await writeFile(join(outside, 'payload'), data);
+      await symlink(outside, join(sourceDir, 'linked'));
+      await writeFile(join(sourceDir, 'blocked'), data);
+      for (const [name, error] of [
+        ['linked/payload', /parent must be a real directory/],
+        ['blocked/payload', /parent must be a real directory/],
+        ['nested/absent', /ENOENT/],
+        ['absent/payload', /ENOENT/],
+      ]) {
+        await writeFile(checksums, sha256(data) + '  ' + name + '\n');
+        const result = await invoke(['--checksums', checksums, '--dest', remote,
+          '--source-dir', sourceDir, '--controller-only', 'edge']);
+        assert.equal(result.status, 1, result.stderr + result.stdout);
+        assert.equal(result.rows[0].event, 'atp_fleet_prepare_failed');
+        assert.match(result.rows[0].error, error);
+        assert.deepEqual(result.events, [], 'invalid source must be rejected before any SSH inspection or upload');
+        assert.deepEqual(result.summary.failed_files, [join(remote, name)]);
+        await assert.rejects(access(join(remote, name)), { code: 'ENOENT' });
+      }
+      assert.deepEqual(await readFile(join(outside, 'payload')), data);
     });
   });

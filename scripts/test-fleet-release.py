@@ -85,6 +85,73 @@ class ReleaseVerification(unittest.TestCase):
         self.assertFalse((self.directory / "missing").exists())
         self.assertEqual((self.directory / "damaged").read_bytes(), b"locally edited")
 
+    def test_nested_release_verifies_repeated_basenames_empty_files_and_dot_prefixes(self):
+        contents = [("bin/application", b"executable payload"),
+                    ("share/application", b"different payload"),
+                    ("share/café/empty", b"")]
+        for name, content in contents:
+            path = self.directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        request = self.request_for([("./" + name, content) for name, content in contents])
+        process = self.invoke(request)
+        self.assertEqual(process.returncode, 0, process.stderr.decode())
+        report = json.loads(process.stdout)
+        self.assertEqual(report["status"], "verified")
+        self.assertEqual((report["files"], report["verified_files"], report["missing"], report["failed"]),
+                         (3, 3, 0, 0))
+        self.assertEqual([row["name"] for row in report["results"]], [name for name, _ in contents])
+        self.assertEqual(report["bytes"], sum(len(data) for _, data in contents))
+        self.assertEqual(report["checksums_sha256"], request["checksums_sha256"])
+
+    def test_deep_shared_directories_use_bounded_descriptors(self):
+        prefix = "/".join(["deep"] * 180)
+        contents = [(prefix + "/one", b"first"), (prefix + "/two", b"second")]
+        target = self.directory / prefix
+        target.mkdir(parents=True)
+        for name, content in contents:
+            (self.directory / name).write_bytes(content)
+        original_open, original_close = os.open, os.close
+        descriptors = set()
+        peak = 0
+
+        def opened(*args, **kwargs):
+            nonlocal peak
+            descriptor = original_open(*args, **kwargs)
+            descriptors.add(descriptor)
+            peak = max(peak, len(descriptors))
+            return descriptor
+
+        def closed(descriptor):
+            original_close(descriptor)
+            descriptors.remove(descriptor)
+
+        with mock.patch.object(release.os, "open", side_effect=opened):
+            with mock.patch.object(release.os, "close", side_effect=closed):
+                report = release.verify(self.request_for(contents))
+        self.assertEqual(report["status"], "verified")
+        self.assertLessEqual(peak, 3, "tree depth must not consume one descriptor per ancestor")
+        self.assertEqual(descriptors, set())
+
+    def test_nested_paths_report_missing_parents_and_refuse_links_or_nondirectories(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "payload").write_bytes(b"same bytes")
+        inside = self.directory / "inside"
+        inside.mkdir()
+        (inside / "payload").write_bytes(b"same bytes")
+        (self.directory / "escape").symlink_to(outside, target_is_directory=True)
+        (self.directory / "alias").symlink_to(inside, target_is_directory=True)
+        (self.directory / "ordinary").write_bytes(b"not a directory")
+        (inside / "symbolic").symlink_to(outside / "payload")
+        names = ["missing/payload", "escape/payload", "alias/payload", "ordinary/payload",
+                 "inside/symbolic", "inside/payload"]
+        report = release.verify(self.request_for([(name, b"same bytes") for name in names]))
+        self.assertEqual([row["status"] for row in report["results"]],
+                         ["missing", "failed", "failed", "failed", "failed", "verified"])
+        self.assertEqual((outside / "payload").read_bytes(), b"same bytes")
+        self.assertFalse((self.directory / "missing").exists())
+
     def test_absent_directory_reports_all_files_missing(self):
         request = {**self.request, "directory": str(self.root / "missing" / "release")}
         report = release.verify(request)
@@ -117,8 +184,11 @@ class ReleaseVerification(unittest.TestCase):
         bad = {**self.request, "checksums_sha256": "00" * 32,
                "directory": str(self.root / "missing")}
         self.assertNotEqual(self.invoke(bad).returncode, 0)
-        for name in ("../outside", "/absolute", "a/b", "a\\b", ".", "..", "CON.txt", "x.",
-                     "x ", "x:stream", ".atp-rq-staging-one", ".asupersync-atp-delta-v1"):
+        for name in ("../outside", "/absolute", "a//b", "a/./b", "a/../b", "a/", "./", "././a",
+                     "a\\b", ".", "..", "CON.txt", "x.", "x ", "x:stream",
+                     ".atp-rq-staging-one", ".asupersync-atp-delta-v1", "a/CON/file",
+                     "a/.atp-quic-staging-one/file", "x" * 256, "a/" + "é" * 128,
+                     "/".join(["a"] * 2049)):
             with self.subTest(name=name):
                 process = self.invoke(self.request_for([(name, b"data")]))
                 self.assertNotEqual(process.returncode, 0)
@@ -127,6 +197,19 @@ class ReleaseVerification(unittest.TestCase):
             process = self.invoke(self.request_for([(name, b"data") for name in names]))
             self.assertNotEqual(process.returncode, 0)
             self.assertIn(b"duplicate checksum", process.stderr)
+
+    def test_all_directory_prefixes_reject_portable_aliases_and_file_conflicts_before_io(self):
+        conflicts = [("a", "a/b"), ("a/b", "a"), ("a/b", "a/b/c"),
+                     ("Tree/a", "tree/b"), ("café/a", "cafe\u0301/b"),
+                     ("a/STRASSE/one", "a/straße/two"), ("a/b", "./a/b")]
+        for names in conflicts:
+            with self.subTest(names=names):
+                request = self.request_for([(name, b"payload") for name in names])
+                with mock.patch.object(release.os, "open", side_effect=AssertionError("filesystem touched")):
+                    with self.assertRaises(ValueError):
+                        release.verify(request)
+                    with self.assertRaises(ValueError):
+                        release.activate({**self.activation_request(), **request, "operation": "activate"})
 
     def test_crlf_binary_rows_and_utf8_bom_bind_their_original_bytes(self):
         raw = base64.b64decode(self.request["checksums_base64"])
@@ -201,6 +284,111 @@ class ReleaseVerification(unittest.TestCase):
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual(report["results"][0]["status"], "failed")
         self.assertEqual(report["results"][1]["status"], "verified")
+
+    def test_nested_directory_replacement_is_detected_even_with_the_same_leaf_inode(self):
+        branch = self.directory / "branch"
+        branch.mkdir()
+        first = branch / "payload"
+        first.write_bytes(b"identical inode")
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        os.link(first, replacement / "payload")
+        before = release.identity(first.stat())
+        second = self.directory / self.contents[1][0]
+        second_inode = second.stat().st_ino
+        original_read = os.read
+        changed = False
+
+        def read_and_swap(descriptor, size):
+            nonlocal changed
+            block = original_read(descriptor, size)
+            if not changed and os.fstat(descriptor).st_ino == second_inode:
+                changed = True
+                branch.rename(self.root / "original-branch")
+                replacement.rename(branch)
+            return block
+
+        request = self.request_for([("branch/payload", b"identical inode"), self.contents[1]])
+        with mock.patch.object(release.os, "read", side_effect=read_and_swap):
+            report = release.verify(request)
+        self.assertTrue(changed)
+        self.assertEqual(release.identity(first.stat()), before, "the leaf alone cannot reveal this swap")
+        self.assertEqual([row["status"] for row in report["results"]], ["failed", "verified"])
+        self.assertIn("subdirectory changed", report["results"][0]["error"])
+
+    def test_intermediate_symlink_inserted_during_hashing_never_verifies(self):
+        branch = self.directory / "branch"
+        branch.mkdir()
+        leaf = branch / "payload"
+        leaf.write_bytes(b"payload")
+        original_read = os.read
+        changed = False
+
+        def read_and_redirect(descriptor, size):
+            nonlocal changed
+            block = original_read(descriptor, size)
+            if not changed:
+                changed = True
+                original = self.root / "original-branch"
+                branch.rename(original)
+                branch.symlink_to(original, target_is_directory=True)
+            return block
+
+        with mock.patch.object(release.os, "read", side_effect=read_and_redirect):
+            report = release.verify(self.request_for([("branch/payload", b"payload")]))
+        self.assertTrue(changed)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["results"][0]["status"], "failed")
+
+    def test_nested_activation_verifies_all_files_before_switching(self):
+        contents = [("bin/application", b"application"), ("data/application", b"data"), ("data/empty", b"")]
+        for name, content in contents:
+            path = self.directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        previous = "releases/previous"
+        pointer = self.root / "current"
+        pointer.symlink_to(previous)
+        request = {**self.activation_request(), **self.request_for(contents), "operation": "activate",
+                   "expected_current": previous, "expected_bytes": sum(len(data) for _, data in contents)}
+        process = self.invoke(request)
+        self.assertEqual(process.returncode, 0, process.stderr.decode())
+        report = json.loads(process.stdout)
+        self.assertEqual(report["status"], "activated")
+        self.assertEqual((report["files"], report["bytes"]), (3, request["expected_bytes"]))
+        self.assertEqual(os.readlink(pointer), str(self.directory))
+        self.assertEqual(release.activate(request)["status"], "already_active")
+        (self.directory / "data/application").write_bytes(b"damage")
+        with self.assertRaisesRegex(ValueError, "release is incomplete"):
+            release.activate(request)
+        self.assertEqual(os.readlink(pointer), str(self.directory))
+
+    def test_nested_parent_swap_after_hashing_cannot_activate(self):
+        branch = self.directory / "branch"
+        branch.mkdir()
+        leaf = branch / "payload"
+        leaf.write_bytes(b"same inode")
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        os.link(leaf, replacement / "payload")
+        before = release.identity(leaf.stat())
+        pointer = self.root / "current"
+        pointer.symlink_to("previous")
+        request = {**self.activation_request(), **self.request_for([("branch/payload", b"same inode")]),
+                   "operation": "activate", "expected_current": "previous", "expected_bytes": 10}
+        original_symlink = os.symlink
+
+        def publish_then_swap(*args, **kwargs):
+            original_symlink(*args, **kwargs)
+            branch.rename(self.root / "original-branch")
+            replacement.rename(branch)
+
+        with mock.patch.object(release.os, "symlink", side_effect=publish_then_swap):
+            with self.assertRaisesRegex(ValueError, "release changed before activation"):
+                release.activate(request)
+        self.assertEqual(release.identity(leaf.stat()), before)
+        self.assertEqual(os.readlink(pointer), "previous")
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
 
     def test_activation_creates_a_canonical_pointer_and_reconciles_a_lost_receipt(self):
         alias = self.root / "alias"

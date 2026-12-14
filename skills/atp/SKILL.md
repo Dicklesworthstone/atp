@@ -219,7 +219,11 @@ unstarted seed produces a failure exit even if healthy seeds finish recipients.
 
 For a multi-file release, replace `--file` and `--sha256` with
 `--checksums ./dist/SHA256SUMS --dest /srv/releases/v42`. Use a trusted
-UTF-8 GNU checksum list of basenames. With `--inventory` each artifact gets
+UTF-8 GNU checksum list of relative POSIX paths, optionally prefixed with
+one `./`. Use exact directory spelling, avoid aliases and file/directory
+collisions, and keep both trees under exclusive control. Internal symlinks
+are rejected and destination parents are created as needed. With
+`--inventory` each artifact gets
 a read-only scan. Supply `--source-dir ./dist` for local seeding or let
 verified remote copies supply each file. Files run in order with bounded
 concurrency per file. Check `failed_files` and `unstarted` in the final

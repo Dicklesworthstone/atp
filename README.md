@@ -1144,13 +1144,13 @@ Keep the artifact immutable on donor hosts and give the rollout exclusive access
 
 ### Distribute a multi-file release from SHA256SUMS
 
-Use a trusted checksum list to deliver several artifacts into the same
-absolute release directory. Each file gets its own fresh inventory, so
+Use a trusted checksum list to deliver files and nested application trees
+into an absolute release directory. Each file gets its own fresh inventory, so
 different machines can supply different parts of a release.
 
 ```bash
 # Run from a checkout with release files under ./dist.
-(cd dist && sha256sum app.tar.zst model.bin release.json > SHA256SUMS)
+(cd dist && sha256sum bin/app assets/model.bin config/release.json > SHA256SUMS)
 release=(--checksums ./dist/SHA256SUMS --dest /srv/releases/v42)
 hosts=(deploy@edge1 deploy@edge2 deploy@edge3)
 
@@ -1170,13 +1170,25 @@ The controller inspects recipients even with explicit `--seed` hosts.
 
 The controller validates the entire UTF-8 list before contacting any host.
 Use one regular checksum file up to 8 MiB with standard unescaped GNU
-text or binary rows. Each filename must be a single basename of at most
-255 UTF-8 bytes. Absolute paths, path components, backslashes, control
-characters, ATP staging and delta names, reserved device names and
-case-folding aliases are rejected. Use `--checksums-sha256 HEX` during
+text or binary rows. Names are relative POSIX paths of at most 4,095 UTF-8
+bytes, with each component limited to 255 bytes. One leading `./` is
+accepted, including ordinary `find`/`sha256sum` output. Shared directories
+retain their exact spelling, and different directories may contain files
+with the same basename. Absolute paths, empty or dot components,
+backslashes, control characters, ATP staging and delta names, reserved
+device names, case or Unicode aliases, and file/directory collisions are
+rejected. Use `--checksums-sha256 HEX` during
 distribution or verification to require a specific list before contacting
 any host. The digest covers the exact file bytes including line endings.
 The final `checksums_sha256` identifies the list used.
+
+Native receivers create the required destination parents. Local snapshot
+preparation rejects symlinks inside the source tree and rechecks parent
+identities after copying. Remote inventory and whole-release verification
+open each directory component without following symlinks; verification
+also rechecks those identities before reporting success or activating the
+release. Keep source and destination trees under exclusive control until
+the rollout finishes, including their parent directories.
 
 Files run in list order. For each file the controller verifies the local
 snapshot if supplied and schedules up to `--jobs` concurrent recipients.

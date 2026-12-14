@@ -304,21 +304,41 @@ export function pullCommand(config, donor, recipient) {
 export function probeCommand(config) {
   const script = [
     'import errno, hashlib, json, os, stat, sys',
-    'source, executable, digest, max_bytes = sys.argv[1:]',
+    'source, executable, digest, max_bytes = sys.argv[1:5]',
+    'root = sys.argv[5] if len(sys.argv) > 5 else ""',
+    'parent_fd = None',
     'try:',
-    '    entry = os.lstat(source)',
+    '    if root:',
+    '        prefix = root.rstrip("/") + "/"',
+    '        if not source.startswith(prefix):',
+    '            raise ValueError("artifact must be inside the release directory")',
+    '        parts = source[len(prefix):].split("/")',
+    '        if any(part in ("", ".", "..") for part in parts):',
+    '            raise ValueError("invalid release artifact path")',
+    '        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW',
+    '        parent_fd = os.open(root, flags)',
+    '        for part in parts[:-1]:',
+    '            child_fd = os.open(part, flags, dir_fd=parent_fd)',
+    '            os.close(parent_fd)',
+    '            parent_fd = child_fd',
+    '        entry = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)',
+    '    else:',
+    '        entry = os.lstat(source)',
     'except OSError as error:',
     '    if error.errno != errno.ENOENT:',
     '        raise',
     '    key_id = "rq-auth-sha256:" + hashlib.sha256(bytes.fromhex(sys.stdin.readline())).hexdigest()[:16]',
     '    print(json.dumps({"event": "atp_fleet_missing", "source": source, "expected_file_sha256": digest, "missing": True, "auth_key_id": key_id}))',
     '    sys.exit(0)',
+    'finally:',
+    '    if parent_fd is not None:',
+    '        os.close(parent_fd)',
     'if not stat.S_ISREG(entry.st_mode):',
     '    sys.exit("resume requires a regular file or a missing path; refusing " + source)',
     'os.execvp(executable, [executable, "__bond-descriptor", "--rq-auth-key-stdin", "--max-bytes", max_bytes, "--", source])',
   ].join('\n');
   return ['python3', '-c', script, config.file, config.atp, config.sha256,
-    String(parseMaxBytes(config.maxBytes))].map(shellQuote).join(' ');
+    String(parseMaxBytes(config.maxBytes)), ...(config.releaseRoot ? [config.releaseRoot] : [])].map(shellQuote).join(' ');
 }
 
 function consistentSuccess(report) {
@@ -767,7 +787,7 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
     const directPlacements = config.discover ? (config.minDonors ?? 1) : 0;
     const usesBonding = !config.controllerOnly && config.recipients.length > directPlacements;
     snapshot = await prepare(config.source, config.file.slice(config.file.lastIndexOf('/') + 1),
-      config.sha256, signal, config.maxBytes, usesBonding ? maxBondedBytes : undefined);
+      config.sha256, signal, config.maxBytes, usesBonding ? maxBondedBytes : undefined, config.sourceRoot);
   } catch (error) {
     const message = 'Local artifact preparation failed: ' + String(error?.message || error);
     emit({ event: 'atp_fleet_prepare_failed', error: message });
@@ -910,6 +930,8 @@ export async function releasePlan(options, recipients) {
     source: root && join(root, first.name), inventory,
     discover: options.discover || (!inventory && !options.controllerOnly && options.seed === undefined),
     resume: options.resume || options.seed !== undefined }, recipients);
+  config.releaseRoot = dest;
+  config.sourceRoot = root;
   return { config, entries, digest, prefix, root, checksumsBase64: bytes.toString('base64'),
     verifyOnly: options.verifyOnly ?? false, activateOnly: options.activateOnly ?? false, activation };
 }
@@ -948,7 +970,8 @@ async function runRelease(plan, recipient, request, signal) {
       '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '--', recipient,
       ['python3', '-c', helper].map(shellQuote).join(' '),
     ], { signal, timeout: plan.config.timeout * 1000,
-      maxBuffer: 1024 + 1536 * plan.entries.length, input: JSON.stringify(request) + '\n' });
+      maxBuffer: 1024 + plan.entries.reduce((total, entry) => total + 1536 + 6 * Buffer.byteLength(entry.name), 0),
+      input: JSON.stringify(request) + '\n' });
     return stdout;
   } catch (error) {
     const detail = String(error.stderr || '').trim().slice(-2048);
@@ -1196,7 +1219,8 @@ export async function distributeRelease(plan, pull, emit, signal, operations) {
       }
       emit({ ...row, file, sha256 });
     };
-    const result = await seedFleet({ ...config, sha256, file, source: root && join(root, name) },
+    const result = await seedFleet({ ...config, sha256, file,
+      directory: file.slice(0, file.lastIndexOf('/')) || '/', source: root && join(root, name) },
       pull, report, signal, operations);
     report(result);
     for (const host of complete) {
