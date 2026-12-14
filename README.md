@@ -1035,7 +1035,30 @@ node skills/atp/scripts/fleet-seed.mjs --inventory "${fleet[@]}"
 node skills/atp/scripts/fleet-seed.mjs --discover "${fleet[@]}"
 ```
 
-Both modes require Python 3 and a matching ATP source build on the listed hosts. Omit `--seed`, `--source` and `--resume`. The `atp_fleet_inventory` JSON record lists verified `donors`, explicitly `missing` paths by host, `rejected` hosts and any `unstarted` inspections. Missing files are a normal inventory result. A conflict or inspection failure gives a nonzero exit and leaves that host untouched. Discovery always checks the current files before scheduling pulls. If too few donors are available, it lists the missing hosts as unstarted and exits unsuccessfully. Keep the artifact paths under exclusive control during inspection and transfer.
+Both modes require Python 3 and a matching ATP source build on the listed hosts. Omit `--seed` and `--resume`. Inventory also excludes `--source`. The `atp_fleet_inventory` JSON record lists verified `donors`, explicitly `missing` paths by host, `rejected` hosts and any `unstarted` inspections. Missing files are a normal inventory result. A conflict or inspection failure gives a nonzero exit and leaves that host untouched. Discovery checks the current files before scheduling pulls. Without a local source, insufficient donor capacity leaves missing hosts unstarted. Keep the artifact paths under exclusive control during inspection and transfer.
+
+If you have a local release and no fixed seed list, supply the source and the entire fleet.
+
+```bash
+node skills/atp/scripts/fleet-seed.mjs --source ./release.tar "${fleet[@]}"
+```
+
+This enables discovery automatically. The controller verifies its snapshot,
+checks all hosts, then uploads only enough initial copies to meet
+`--min-donors` (one by default). It chooses missing hosts in argument order
+and rechecks the path before each upload. A failed candidate stays failed
+and the next missing host can supply its place. Each subsequent bonded pull
+requires the full requested minimum. If the fleet already has enough copies,
+no initial upload is needed.
+
+For machines that cannot SSH to each other, run the same command with
+`--controller-only`. The controller inspects every path, uploads missing
+files through SSH-stdio and verifies each copy. No peer connections or UDP
+listeners are needed. This costs one outbound copy per missing host. Use
+`--jobs` for concurrency and omit peer, seed and discovery options.
+Both modes count each host once. The final `controller_committed` count is
+the portion of `committed` delivered directly. These uploads bypass the
+bonded donor bandwidth limit.
 
 To start from a release file on the controller, add `--source`. The controller also needs the pinned ATP source build; `--local-atp` selects its executable independently of the remote `--atp` path. Seeds need Python 3 for inspection:
 
@@ -1048,7 +1071,7 @@ node skills/atp/scripts/fleet-seed.mjs \
 
 Before connecting, the helper streams the source into a private local snapshot and verifies the release digest. The snapshot uses the requested remote filename, so the original local name may differ. Allow temporary disk space for one artifact copy. All seed uploads read that same verified snapshot, even if the original source changes afterward. Each selected seed is inspected first: matching files are reused, missing files receive an outbound SSH-stdio upload, and conflicts or unavailable inspections fail without uploading. A successful upload must then pass a fresh descriptor check of the exact remote path, digest, and byte count before the seed can donate. The initial upload needs no ATP listener or inbound SSH access to the controller, and retains strict known-host checking and disabled agent forwarding. Repeat `--seed` to prepare more initial copies; uploads are bounded by `--jobs`. Omit recipients to prepare only the selected seeds.
 
-Source mode emits an `atp_fleet_seed` result per attempted seed and adds `seed_committed`, `seed_already_present`, `seed_failed`, and a `seed_unstarted` list to the summary. Failed seeds do not enter the donor pool; successful seeds can still complete the remaining rollout. Any failed or unstarted seed makes the command exit unsuccessfully. An upload that disconnects after publication is not retried automatically. After ensuring remote work is idle, rerun the command to inspect and reuse any completed seed copy.
+With explicit seeds the controller emits an `atp_fleet_seed` result per attempted seed and adds `seed_committed`, `seed_already_present`, `seed_failed`, and a `seed_unstarted` list to the summary. Failed seeds do not enter the donor pool. Successful seeds can still complete the remaining rollout. Any failed or unstarted seed makes the command exit unsuccessfully. An upload that disconnects after publication is not retried automatically. After ensuring remote work is idle, rerun the command to inspect and reuse any completed seed copy.
 
 To continue an interrupted rollout, repeat the original recipient list and add `--resume`. This mode also requires Python 3 on each recipient:
 

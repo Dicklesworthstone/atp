@@ -161,8 +161,18 @@ When the initial donors are unknown, replace `--seed HOST` with `--inventory`
 and list all authorized hosts as positional arguments. This read-only scan
 reports donors, missing files and rejected hosts. Use `--discover` in its place
 to inspect again and distribute from verified copies to missing paths. Both
-modes require Python 3 on every host and exclude `--source` and `--resume`.
+modes require Python 3 on every host and exclude `--resume`. Read-only
+inventory also excludes `--source`.
 Conflicted or inaccessible hosts stay untouched and cause a failure exit.
+
+With a local release, use `--source ./release.tar` without `--seed` to
+discover copies first and supply only enough missing copies to start a
+cascade. Candidate hosts are tried in argument order. The default needs one
+verified donor, or choose a higher `--min-donors` with `--donors-per-transfer`.
+When hosts cannot contact each other, add `--controller-only` to `--source`
+and omit discovery, seed and peer options. This inspects, uploads and verifies
+directly over outbound SSH with up to `--jobs` concurrent hosts. In both
+modes `controller_committed` is a subset of the total recipient `committed`.
 
 To tolerate an unavailable extra donor, combine `--donors-per-transfer 3` with
 `--min-donors 2`. The scheduler reserves at least two donors for every started

@@ -303,6 +303,11 @@ for (let i = 0; i < end; i++) {
 const first = options.find(option => option.startsWith('StrictHostKeyChecking='));
 assert.equal(first, 'StrictHostKeyChecking=yes', 'ATP accept-new must not override fleet host-key policy');
 const host = args[end + 1], command = args[end + 2];
+if (process.env.TEST_MODE === 'stale-missing') {
+  console.log(JSON.stringify({event:'atp_fleet_missing', source:process.env.TEST_TARGET, missing:true,
+    expected_file_sha256:process.env.TEST_PIN, auth_key_id:'rq-auth-sha256:0000000000000000'}));
+  process.exit(0);
+}
 fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify({type:'ssh', host,
   phase:command.includes('__receive')?'upload':'probe', first}) + '\n');
 const result = cp.spawnSync('/bin/sh', ['-c', command], {stdio:'inherit', env:process.env});
@@ -363,14 +368,15 @@ if (args[0] === '__receive') {
         try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
         catch (error) { if (error.code === 'ENOENT') return []; throw error; }
       };
-      const run = async (file, { digest = sha256(data), mode = 'success', recipients = [], maxBytes } = {}) => {
+      const run = async (file, { digest = sha256(data), mode = 'success', recipients = [], maxBytes,
+        seedArgs = ['--seed', 'seed'] } = {}) => {
         const before = (await events()).length;
-        const result = spawnSync(process.execPath, [script, '--source', source, '--seed', 'seed',
+        const result = spawnSync(process.execPath, [script, '--source', source, ...seedArgs,
           '--file', file, '--sha256', digest, '--local-atp', localAtp, '--atp', remoteAtp,
           '--timeout', '5', ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...recipients], {
           encoding: 'utf8', timeout: 10000,
           env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
-            TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode,
+            TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode, TEST_TARGET: file, TEST_PIN: digest,
             TEST_MAX_BYTES: String(maxBytes ?? 4294967296) },
         });
         assert.equal(result.signal, null, result.stderr);
@@ -397,6 +403,24 @@ if (args[0] === '__receive') {
       assert.deepEqual([reused.summary.seed_committed, reused.summary.seed_already_present], [0, 1]);
       assert.equal(reused.events.filter(row => row.type === 'descriptor').length, 1);
       assert.ok(!reused.events.some(row => ['send', 'receive'].includes(row.type)));
+
+      const automatic = join(remote, 'automatic.bin');
+      const placed = await run(automatic, { seedArgs: [], recipients: ['edge'] });
+      assert.equal(placed.status, 0, placed.stderr + placed.stdout);
+      assert.equal(placed.rows[0].event, 'atp_fleet_inventory');
+      assert.deepEqual(placed.rows[0].missing, ['edge']);
+      assert.equal(placed.summary.controller_committed, 1);
+      assert.equal(placed.summary.committed, 1);
+      assert.deepEqual(await readFile(automatic), data);
+      const checked = await run(automatic, { seedArgs: ['--controller-only'], recipients: ['edge'] });
+      assert.equal(checked.status, 0, checked.stderr + checked.stdout);
+      assert.equal(checked.summary.already_present, 1);
+      assert.ok(!checked.events.some(row => row.type === 'send'));
+      const stale = await run(automatic, { seedArgs: [], recipients: ['edge'], mode: 'stale-missing' });
+      assert.equal(stale.status, 1);
+      assert.match(stale.stdout, /missing-file report does not match this inspection/);
+      assert.equal(stale.summary.controller_committed, 0);
+      assert.ok(!stale.events.some(row => row.type === 'send'));
 
       const exact = await run(join(remote, 'exact-limit.bin'), { maxBytes: data.length });
       assert.equal(exact.status, 0, exact.stderr + exact.stdout);

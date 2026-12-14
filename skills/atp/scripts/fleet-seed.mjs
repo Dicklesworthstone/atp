@@ -162,13 +162,20 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
     minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp,
-    inventory = false, discover = false, uploadsPerDonor = '1', allowUdp = [] }, recipients) {
+    inventory = false, discover = false, controllerOnly = false, uploadsPerDonor = '1', allowUdp = [] }, recipients) {
   if (typeof inventory !== 'boolean' || typeof discover !== 'boolean' || (inventory && discover)) {
     throw new Error('choose either --inventory or --discover');
   }
-  const scan = inventory || discover;
-  if (scan && (seed !== undefined || source !== undefined || resume || !recipients.length)) {
-    throw new Error('--inventory and --discover require a host list without --seed, --source or --resume');
+  if (typeof controllerOnly !== 'boolean' || (controllerOnly && (source === undefined
+      || seed !== undefined || discover || inventory || resume || minDonors !== undefined
+      || bwlimit !== undefined || Number(donorsPerTransfer) !== 1 || Number(uploadsPerDonor) !== 1
+      || !Array.isArray(allowUdp) || allowUdp.length))) {
+    throw new Error('--controller-only requires --source and a host list without discovery, seeds or peer options');
+  }
+  if (seed === undefined && source !== undefined && !inventory && !controllerOnly) discover = true;
+  const scan = inventory || discover || controllerOnly;
+  if (scan && (seed !== undefined || (inventory && source !== undefined) || resume || !recipients.length)) {
+    throw new Error('list distinct hosts without --seed or --resume. --inventory cannot use --source');
   }
   const seeds = scan ? [] : Array.isArray(seed) ? seed : [seed];
   const host = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
@@ -230,7 +237,7 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
     bwlimit: cap, uploadsPerDonor: parallel,
     maxBytes: parseMaxBytes(maxBytes),
-    timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source, inventory, discover,
+    timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source, inventory, discover, controllerOnly,
     localAtp: localAtp ?? 'atp', recipients };
 }
 
@@ -275,14 +282,15 @@ export function pullCommand(config, donor, recipient) {
 // replaces the probe process with ATP to hash the current file read-only.
 export function probeCommand(config) {
   const script = [
-    'import errno, json, os, stat, sys',
+    'import errno, hashlib, json, os, stat, sys',
     'source, executable, digest, max_bytes = sys.argv[1:]',
     'try:',
     '    entry = os.lstat(source)',
     'except OSError as error:',
     '    if error.errno != errno.ENOENT:',
     '        raise',
-    '    print(json.dumps({"event": "atp_fleet_missing", "source": source, "expected_file_sha256": digest, "missing": True}))',
+    '    key_id = "rq-auth-sha256:" + hashlib.sha256(bytes.fromhex(sys.stdin.readline())).hexdigest()[:16]',
+    '    print(json.dumps({"event": "atp_fleet_missing", "source": source, "expected_file_sha256": digest, "missing": True, "auth_key_id": key_id}))',
     '    sys.exit(0)',
     'if not stat.S_ISREG(entry.st_mode):',
     '    sys.exit("resume requires a regular file or a missing path; refusing " + source)',
@@ -307,7 +315,7 @@ export function inspectedArtifact(output, config) {
   if (report.event === 'atp_fleet_missing') {
     if (report.source !== config.file || report.expected_file_sha256 !== config.sha256
         || report.missing !== true || Object.keys(report).some(key =>
-          !['event', 'source', 'expected_file_sha256', 'missing'].includes(key))) {
+          !['event', 'source', 'expected_file_sha256', 'missing', 'auth_key_id'].includes(key))) {
       throw new Error('recipient did not confirm the exact artifact path is absent');
     }
     return { state: 'absent' };
@@ -464,7 +472,7 @@ export function verifiedReceipt(output, donor, digest, minimum, maxBytes, file, 
 // Each donor can serve several independent pulls, at most once per pull.
 // Admit a host once its process exits successfully with a verified receipt,
 // or a resume inspection verifies the pinned artifact already on that host.
-export async function distribute(config, pull, emit, signal, probe = runProbe) {
+export async function distribute(config, pull, emit, signal, probe = runProbe, bootstrap) {
   const available = [...(config.seeds ?? [config.seed])];
   const minimum = config.minDonors ?? 1;
   const parallel = config.uploadsPerDonor ?? 1;
@@ -473,7 +481,7 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   const capacity = hosts => hosts.reduce((sum, host) => sum + free(host), 0);
   const active = new Map();
   const retries = [];
-  let next = 0, committed = 0, failed = 0, alreadyPresent = 0;
+  let next = 0, committed = 0, failed = 0, alreadyPresent = 0, fromController = 0;
   let artifactBytes = config.artifactBytes;
   let recipients = config.recipients, uninspected = [];
   if (config.resume || config.inventory || config.discover) {
@@ -489,6 +497,24 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
     failed = inspected.failed;
     recipients = inspected.missing;
     uninspected = inspected.unstarted;
+  }
+
+  // Only an explicitly supplied, verified snapshot can create new initial
+  // holders. Inspect candidates again immediately before writing. A host
+  // belongs to the recipient list even when the controller supplies its copy.
+  if (bootstrap) {
+    const deficit = config.controllerOnly ? recipients.length : Math.max(0, minimum - available.length);
+    if (deficit && deficit <= recipients.length) {
+      next = await bootstrap(recipients, deficit, (recipient, result) => {
+        if (result.status === 'failed') failed++;
+        else {
+          if (result.status === 'committed') { committed++; fromController++; }
+          else alreadyPresent++;
+          if (!config.controllerOnly) available.push(recipient);
+        }
+        emit({ event: 'atp_fleet_recipient', stage: 'bootstrap', recipient, ...result });
+      });
+    }
   }
 
   function finish(result) {
@@ -566,7 +592,8 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
   }
   const unstarted = new Set([...recipients.slice(next), ...uninspected]);
   const summary = { event: 'atp_fleet_complete', sha256: config.sha256, committed, failed,
-    already_present: alreadyPresent, unstarted: config.recipients.filter(host => unstarted.has(host)) };
+    already_present: alreadyPresent, unstarted: config.recipients.filter(host => unstarted.has(host)),
+    ...(bootstrap ? { controller_committed: fromController } : {}) };
   if (!signal?.aborted && summary.unstarted.length && available.length < minimum) {
     summary.unstarted_reason = 'need at least ' + minimum + ' available verified donors; only '
       + available.length + ' remain';
@@ -576,7 +603,9 @@ export async function distribute(config, pull, emit, signal, probe = runProbe) {
 
 const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--uploads-per-donor N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--max-bytes BYTES] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]
 
---source verifies a private local snapshot, inspects seeds, and uploads only missing seed files through SSH. Matching seed files are reused; conflicts fail. Requires a local ATP source build and Python 3 on seeds. --local-atp selects the local executable; --atp selects remote ATP. Recipients may be omitted with --source.
+--source LOCALFILE without --seed inspects the listed hosts and creates only enough verified seeds to start the cascade. With --seed it prepares the named seeds first. Matching seed files are reused and conflicts fail. Requires a local ATP source build and Python 3 on inspected hosts. --local-atp selects the local executable and --atp selects remote ATP. Recipients may be omitted only with explicit seeds and --source.
+
+--controller-only with --source sends directly over SSH-stdio to every missing host, with no peer connections. Do not combine with --seed or peer transfer options.
 
 --allow-udp RECIPIENT=IPv4 permits native per-donor UDP probes on a specific receiver interface with SSH fallback. Repeat for multiple recipients. Direct UDP is unencrypted. All other recipients use only SSH.
 
@@ -649,8 +678,9 @@ async function runProbe(config, recipient, signal) {
     // A cached descriptor cannot demonstrate that this inspection ran.
     const report = parseReport(stdout);
     const id = 'rq-auth-sha256:' + createHash('sha256').update(key).digest('hex').slice(0, 16);
-    if (report?.event !== 'atp_fleet_missing' && report?.auth_key_id !== id) {
-      throw new Error('descriptor does not match this inspection');
+    if (report?.auth_key_id !== id) {
+      const kind = report?.event === 'atp_fleet_missing' ? 'missing-file report' : 'descriptor';
+      throw new Error(kind + ' does not match this inspection');
     }
     return stdout;
   } catch (error) {
@@ -699,7 +729,7 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
   const cancelWorkers = () => workers.abort();
   signal?.addEventListener('abort', cancelWorkers, { once: true });
   if (signal?.aborted) cancelWorkers();
-  let next = 0, cleanupError, coordinated = false;
+  let cleanupError, coordinated = false, automatic;
   const checkAbort = () => {
     if (workers.signal.aborted) throw new Error('seed preparation cancelled');
   };
@@ -722,10 +752,12 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
     checkSize(after.verification);
     return { status: 'committed', receipt, verification: after.verification };
   }
-  try {
-    while (next < seeds.length || active.size) {
-      while (!workers.signal.aborted && next < seeds.length && active.size < config.jobs) {
-        const host = seeds[next++];
+  async function prepareHosts(candidates, goal, report) {
+    let next = 0, verified = 0;
+    while (active.size || (next < candidates.length && verified < goal)) {
+      while (!workers.signal.aborted && next < candidates.length && active.size < config.jobs
+          && verified + active.size < goal) {
+        const host = candidates[next++];
         active.set(host, Promise.resolve().then(() => prepareSeed(host))
           .then(result => ({ seed: host, ...result }),
             error => ({ seed: host, status: 'failed', error: String(error?.message || error) })));
@@ -733,15 +765,28 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
       if (!active.size) break;
       const result = await Promise.race(active.values());
       active.delete(result.seed);
-      if (result.status === 'failed') stats.seed_failed++;
-      else {
-        ready.push(result.seed);
-        if (result.status === 'committed') stats.seed_committed++;
-        else stats.seed_already_present++;
-      }
-      emit({ event: 'atp_fleet_seed', ...result });
+      if (result.status !== 'failed') verified++;
+      const { seed, ...outcome } = result;
+      report(seed, outcome);
     }
-    stats.seed_unstarted = seeds.slice(next);
+    return next;
+  }
+  try {
+    if (config.discover || config.controllerOnly) {
+      automatic = await distribute({ ...config, artifactBytes: snapshot.bytes }, pull, emit,
+        workers.signal, probe, prepareHosts);
+    } else {
+      const next = await prepareHosts(seeds, seeds.length, (seed, result) => {
+        if (result.status === 'failed') stats.seed_failed++;
+        else {
+          ready.push(seed);
+          if (result.status === 'committed') stats.seed_committed++;
+          else stats.seed_already_present++;
+        }
+        emit({ event: 'atp_fleet_seed', seed, ...result });
+      });
+      stats.seed_unstarted = seeds.slice(next);
+    }
     coordinated = true;
   } finally {
     // Every worker resolves to an outcome, so ordinary failures and aborts
@@ -753,6 +798,7 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
     catch (error) { cleanupError = String(error?.message || error); }
     signal?.removeEventListener('abort', cancelWorkers);
   }
+  if (automatic) return cleanupError ? { ...automatic, cleanup_error: cleanupError } : automatic;
   // An empty verified seed set must stay empty; --resume may still discover
   // complete recipients that can donate without trusting any failed seed.
   const result = await distribute({ ...config, seeds: ready, artifactBytes: snapshot.bytes }, pull, emit, signal, probe);
@@ -766,6 +812,7 @@ async function main() {
     'max-bytes': { type: 'string' },
     'uploads-per-donor': { type: 'string' },
     'allow-udp': { type: 'string', multiple: true },
+    'controller-only': { type: 'boolean' },
     resume: { type: 'boolean' }, inventory: { type: 'boolean' }, discover: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
@@ -775,12 +822,12 @@ async function main() {
     console.log(help + '\n\nAlternatively: fleet-seed.mjs (--inventory | --discover) --file /srv/artifact --sha256 HEX HOST...\n'
       + '--inventory reports verified donors, missing files and rejected hosts without transferring. '
       + '--discover repeats this inspection and distributes from verified donors to missing hosts. '
-      + 'Both require Python 3 and ATP on the hosts. Omit --seed, --source and --resume.');
+      + 'Both require Python 3 and ATP on the hosts. Omit --seed and --resume. Inventory also excludes --source.');
     return;
   }
   const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
     uploadsPerDonor: values['uploads-per-donor'],
-    allowUdp: values['allow-udp'],
+    allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();

@@ -373,10 +373,11 @@ test('resume accepts only exact regular-file descriptors or explicit bound absen
 test('discovery builds a fresh ordered inventory and cascades only from verified hosts', async () => {
   const hosts = ['need1', 'holder', 'stale', 'need2', 'denied', 'need3'];
   const scan = { file: options.file, sha256: digest, jobs: '2' };
-  for (const flags of [{ seed: 'seed' }, { source: '/tmp/release' }, { resume: true }, { inventory: true }]) {
+  for (const flags of [{ seed: 'seed' }, { resume: true }, { inventory: true }]) {
     assert.throws(() => fleetOptions({ ...scan, discover: true, ...flags }, hosts));
   }
   assert.throws(() => fleetOptions({ ...scan, inventory: true }, []));
+  assert.throws(() => fleetOptions({ ...scan, inventory: true, source: '/tmp/release' }, hosts));
   assert.throws(() => fleetOptions({ ...scan, discover: true }, ['host', 'x@HOST']));
   const never = () => assert.fail('unexpected transfer');
   const inventory = fleetOptions({ ...scan, inventory: true }, hosts);
@@ -874,6 +875,109 @@ function bootstrapReceipt(bytes = 80) {
     symbols_sent: 0, feedback_rounds: 0, transfer_id: '12'.repeat(16),
     merkle_root: '34'.repeat(32), peer: '127.0.0.1:0' });
 }
+
+const localRelease = { file: options.file, sha256: digest, source: '/local/release' };
+
+test('seedless releases use verified copies and supply only the missing donor capacity', async () => {
+  for (const holders of [0, 1, 2]) {
+    const present = new Set(['c', 'd'].slice(0, holders));
+    const config = fleetOptions({ ...localRelease, donorsPerTransfer: '2', minDonors: '2',
+      jobs: '3', discover: holders === 1 }, ['a', 'b', 'c', 'd', 'e']);
+    assert.equal(config.discover, true);
+    const rows = [], uploads = [], probes = new Map();
+    const result = await seedFleet(config, (cfg, donors, recipient) => {
+      assert.equal(cfg.artifactBytes, 80);
+      assert.equal(donors.length, 2);
+      assert.ok(donors.every(host => present.has(host)));
+      present.add(recipient);
+      return JSON.stringify(minimumReceipt(donors, 2, []));
+    }, row => rows.push(row), undefined, {
+      prepare: async () => ({ bytes: 80 }), cleanup: async () => {},
+      probe: (_, host) => {
+        probes.set(host, (probes.get(host) ?? 0) + 1);
+        return present.has(host) ? descriptor() : missing();
+      },
+      send: (_, snapshot, host) => {
+        assert.equal(probes.size, 5, 'finish inventory before writing');
+        assert.equal(probes.get(host), 2, 'recheck absence immediately before upload');
+        uploads.push(host);
+        present.add(host);
+        return bootstrapReceipt();
+      },
+    });
+    assert.deepEqual(uploads.sort(), ['a', 'b'].slice(0, 2 - holders));
+    assert.equal(result.controller_committed, 2 - holders);
+    assert.deepEqual([result.committed, result.already_present, result.failed, result.unstarted],
+      [5 - holders, holders, 0, []]);
+    assert.equal(rows.filter(row => row.event === 'atp_fleet_recipient').length, 5);
+  }
+});
+
+test('seedless rollouts replace failed candidates without retrying uncertain publications', async () => {
+  const config = fleetOptions(localRelease, ['conflict', 'late', 'bad', 'appeared', 'ok', 'next']);
+  const uploaded = new Set(), probes = new Set(), pulls = [];
+  const result = await seedFleet(config, (_, donor, host) => {
+    pulls.push([donor, host]);
+    return receipt(donor);
+  }, () => {}, undefined, {
+    prepare: async () => ({ bytes: 80 }), cleanup: async () => {},
+    probe: (_, host) => {
+      if (host === 'conflict' || (host === 'appeared' && probes.has(host))) return descriptor(options, 81);
+      probes.add(host);
+      if (uploaded.has(host)) return host === 'bad' ? missing() : descriptor();
+      return missing();
+    },
+    send: (_, snapshot, host) => {
+      assert.ok(!uploaded.has(host));
+      uploaded.add(host);
+      if (host === 'late') throw new Error('connection lost after publication');
+      return bootstrapReceipt();
+    },
+  });
+  assert.deepEqual([...uploaded], ['late', 'bad', 'ok']);
+  assert.deepEqual(pulls, [['ok', 'next']]);
+  assert.deepEqual([result.failed, result.committed, result.controller_committed, result.unstarted],
+    [4, 2, 1, []]);
+});
+
+test('controller-only uses bounded outbound uploads without any recipient-to-donor access', async () => {
+  const flags = { ...localRelease, controllerOnly: true, jobs: '2' };
+  for (const extra of [{ seed: 'source' }, { discover: true }, { inventory: true }, { resume: true },
+    { bwlimit: '1024' }, { minDonors: 1 }, { donorsPerTransfer: 2 }, { uploadsPerDonor: 2 },
+    { allowUdp: ['x=10.1.2.3'] }, { source: undefined }]) {
+    assert.throws(() => fleetOptions({ ...flags, ...extra }, ['x']));
+  }
+  const config = fleetOptions(flags, ['cached', 'x', 'y', 'z', 'bad']);
+  const sent = new Set();
+  let active = 0, peak = 0;
+  const result = await seedFleet(config, () => assert.fail('peer contact forbidden'), () => {}, undefined, {
+    prepare: async () => ({ bytes: 80 }), cleanup: async () => { assert.equal(active, 0); },
+    probe: (_, host) => host === 'bad' ? descriptor(options, 77)
+      : host === 'cached' || sent.has(host) ? descriptor() : missing(),
+    send: async (_, snapshot, host) => {
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      active--;
+      sent.add(host);
+      return bootstrapReceipt();
+    },
+  });
+  assert.equal(peak, 2);
+  assert.deepEqual([...sent].sort(), ['x', 'y', 'z']);
+  assert.deepEqual([result.committed, result.controller_committed, result.already_present, result.failed],
+    [3, 3, 1, 1]);
+});
+
+test('seedless cancellation drains the active upload and leaves untouched hosts unstarted', async () => {
+  const controller = new AbortController();
+  const result = await seedFleet(fleetOptions(localRelease, ['a', 'b', 'c']),
+    () => assert.fail('no pulls'), () => {}, controller.signal, {
+      prepare: async () => ({ bytes: 80 }), cleanup: async () => {},
+      probe: () => missing(),
+      send: () => { controller.abort(); return bootstrapReceipt(); },
+    });
+  assert.deepEqual([result.committed, result.failed, result.unstarted], [0, 1, ['b', 'c']]);
+});
 
 test('local bootstrap verifies every seed and starts the cascade only from proven copies', async () => {
   const seeds = ['present', 'new', 'conflict', 'denied', 'late', 'badproof', 'wrongsize'];
