@@ -1187,8 +1187,9 @@ event identifies the destination file and its digest. The final
 `failed_files`. Cancellation or a failure to clean up a snapshot stops
 further files. Any failure or unstarted work produces a nonzero exit.
 
-Publication is per file. Use a fresh versioned release directory and wait
-for a successful summary before switching consumers to it. The summary
+Artifact publication is per file. Use a fresh versioned release directory.
+The optional activation step below switches consumers after whole-release
+verification. The summary
 lists `complete_hosts` and `incomplete_hosts` based on the individual
 files verified during that run. To check a deployment again, `--verify-only`
 reads every destination afresh and exits unsuccessfully if even one file
@@ -1201,11 +1202,91 @@ require an ATP executable. The `--timeout` applies to each host's whole
 inspection and `--max-bytes` still applies to each individual file.
 The per-host `atp_fleet_release_recipient` record includes the outcome of
 every listed artifact. The summary retains file/host counts and adds
-`unstarted_hosts` for inspections cancelled before they began. Files
+`unstarted_hosts` for inspections cancelled before they began, plus
+`verified_releases` with each complete host's canonical directory and byte
+count. Files
 outside the list are left alone and do not affect verification.
 A normal `--inventory` scan treats
 missing files as expected. After ensuring remote writers have stopped,
 repeat the distribution command to reuse completed files.
+
+### Activate or roll back a complete release
+
+Add `--activate /srv/app/current` to switch a symlink after distributing a
+checksum release. Provide either `--expect-current TARGET`, containing the
+exact text currently stored in that symlink, or `--expect-absent` for an
+initial deployment. Existing relative targets such as `releases/v41` are
+accepted as literal expectations. The new pointer stores the canonical
+absolute release directory, resolving any ancestor aliases.
+
+```bash
+release=(--checksums ./dist/SHA256SUMS --checksums-sha256 "$LIST_SHA256"
+         --dest /srv/app/releases/v42)
+hosts=(deploy@edge1 deploy@edge2 deploy@edge3)
+
+node skills/atp/scripts/fleet-seed.mjs "${release[@]}" \
+  --source-dir ./dist --source-bwlimit 10485760 \
+  --activate /srv/app/current --expect-current /srv/app/releases/v41 \
+  "${hosts[@]}"
+```
+
+Every requested destination must finish distribution successfully. The
+controller then rechecks every listed artifact on every host before it
+starts any pointer changes. Each host checks its current pointer and hashes
+the whole release again while holding an advisory lock, then atomically
+renames a private symlink over the active pointer. Its canonical target and
+verified byte count must still match that host's preceding verification,
+so redirecting an ancestor alias between the two phases cannot change the
+published target. A conflicting pointer,
+regular file, directory, missing artifact or corrupt artifact cannot
+authorize that host's switch. The active path must be outside the release
+directory and its ancestors. Its parent directory must already exist.
+
+Use `--activate-only` to switch an already distributed release without
+transferring files. This also supports an explicit rollback using the older
+release's trusted checksum list and the currently active target.
+
+```bash
+node skills/atp/scripts/fleet-seed.mjs \
+  --checksums ./retained/v41/SHA256SUMS --checksums-sha256 "$V41_LIST_SHA256" \
+  --dest /srv/app/releases/v41 --activate-only \
+  --activate /srv/app/current --expect-current /srv/app/releases/v42 \
+  "${hosts[@]}"
+```
+
+Activation never changes the retained release files or deletes an older
+release. If the pointer already names the requested canonical directory,
+the helper still rehashes all required files before reporting `already_active`.
+After an interrupted invocation, ensure remote work has stopped and repeat
+`--activate-only` to reconcile the current state. Never infer an unchanged
+pointer from a disconnected SSH session.
+
+The final summary's `activation` object reports `verified_hosts`,
+`activated_hosts`, `already_active_hosts`, `failed_hosts`, `uncertain_hosts`
+and `unstarted_hosts`. An activation error stops new switches and waits for
+started calls to finish. A missing or invalid receipt leaves publication
+uncertain. If pointer replacement succeeds but its parent-directory sync
+fails, the receipt explicitly reports `status: "uncertain"`,
+`published: true` and `durable: false`. The command exits unsuccessfully
+unless every target is active with a verified receipt. It does not
+automatically retry a write or reverse a successful switch.
+
+The atomic operation is one pointer replacement on one host. Hosts can be
+on different versions after interruption or partial failure. Readers that
+need several files from one version should resolve or open the versioned
+directory once and retain that directory while reading. Keep release
+content and parent directories under exclusive control during verification
+and activation. The persistent `.atp-activate-*.lock` file coordinates ATP
+activators and must remain in place. It does not lock unrelated writers.
+Successful `durable` evidence applies to the active pointer's parent
+directory sync. Artifact durability follows the existing transfer behavior.
+Unlisted files are outside the checksum list's verification scope.
+
+With `--source-dir`, explicitly named seed hosts are also deployment targets
+and participate in activation. Seeds that only supply existing remote data
+are donors and are not activation targets. `--activate-only` accepts a host
+list without source, seed or discovery flags. `--verify-only` and
+`--inventory` remain read-only and exclude activation options.
 
 ### Prepare a piped upload for later delivery (Unix source builds)
 

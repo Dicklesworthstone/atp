@@ -646,6 +646,8 @@ const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/ar
 
 --checksums-sha256 HEX verifies the checksum list itself against a trusted digest before contacting any hosts. Use --verify-only with --checksums for a read-only check that fails if any requested file is missing or rejected. The release summary identifies complete and incomplete hosts.
 
+--activate /srv/current switches each host's symlink to the verified release after every host passes a fresh whole-release check. Require either --expect-current TARGET (the exact existing symlink text, including relative targets) or --expect-absent. Add --activate-only to verify and switch an already distributed release without transferring files. These options require --checksums and exclude --inventory and --verify-only. Each switch is atomic on its host. Failed or uncertain activation stops new switches and never triggers automatic rollback.
+
 --source LOCALFILE without --seed inspects the listed hosts and creates only enough verified seeds to start the cascade. With --seed it prepares the named seeds first. Matching seed files are reused and conflicts fail. Requires a local ATP source build and Python 3 on inspected hosts. --local-atp selects the local executable and --atp selects remote ATP. Recipients may be omitted only with explicit seeds and --source.
 
 --controller-only with --source sends directly over SSH-stdio to every missing host, with no peer connections. Do not combine with --seed or peer transfer options.
@@ -869,9 +871,26 @@ export async function releasePlan(options, recipients) {
       || typeof dest !== 'string' || !dest.startsWith('/') || (dest !== '/' && dest.endsWith('/'))) {
     throw new Error('--checksums requires --dest /absolute/directory and excludes --file, --sha256 and --source');
   }
-  if (options.verifyOnly && (options.inventory || options.discover || options.controllerOnly
+  if ((options.verifyOnly || options.activateOnly) && (options.inventory || options.discover || options.controllerOnly
       || options.seed !== undefined || options.resume || sourceDir !== undefined)) {
-    throw new Error('--verify-only requires a checksum list and a host list without transfer or inventory modes');
+    throw new Error('--verify-only and --activate-only require a checksum list and a host list without transfer or inventory modes');
+  }
+  let activation;
+  if (options.activate !== undefined) {
+    if (!absolutePath(options.activate) || options.activate === '/' || dest === '/'
+        || containsPath(dest, options.activate) || containsPath(options.activate, dest)) {
+      throw new Error('--activate must name an absolute symlink path outside the release directory');
+    }
+    if (options.verifyOnly || options.inventory
+        || (options.expectCurrent !== undefined) === Boolean(options.expectAbsent)) {
+      throw new Error('--activate requires exactly one of --expect-current TARGET or --expect-absent and excludes read-only modes');
+    }
+    if (options.expectCurrent !== undefined && !linkTarget(options.expectCurrent)) {
+      throw new Error('--expect-current must be the exact nonempty symlink target without control characters');
+    }
+    activation = { link: options.activate, expected_current: options.expectAbsent ? null : options.expectCurrent };
+  } else if (options.activateOnly || options.expectCurrent !== undefined || options.expectAbsent) {
+    throw new Error('--activate-only, --expect-current and --expect-absent require --activate');
   }
   const { entries, digest, bytes } = await readChecksums(checksums);
   if (options.checksumsSha256 !== undefined && (!/^[a-f0-9]{64}$/i.test(options.checksumsSha256)
@@ -886,19 +905,38 @@ export async function releasePlan(options, recipients) {
   }
   const prefix = dest === '/' ? '/' : dest + '/';
   const first = entries[0];
-  const inventory = options.inventory || options.verifyOnly || false;
+  const inventory = options.inventory || options.verifyOnly || options.activateOnly || false;
   const config = fleetOptions({ ...options, file: prefix + first.name, sha256: first.sha256,
     source: root && join(root, first.name), inventory,
     discover: options.discover || (!inventory && !options.controllerOnly && options.seed === undefined),
     resume: options.resume || options.seed !== undefined }, recipients);
   return { config, entries, digest, prefix, root, checksumsBase64: bytes.toString('base64'),
-    verifyOnly: options.verifyOnly ?? false };
+    verifyOnly: options.verifyOnly ?? false, activateOnly: options.activateOnly ?? false, activation };
 }
 
-function releaseRequest(plan, operation = 'verify') {
+function absolutePath(path) {
+  return typeof path === 'string' && path.startsWith('/') && !/[\\\x00-\x1f\x7f]/.test(path)
+    && (path === '/' || path.slice(1).split('/').every(part => part && part !== '.' && part !== '..'));
+}
+
+function linkTarget(target) {
+  return typeof target === 'string' && target.length > 0 && !/[\x00-\x1f\x7f]/.test(target);
+}
+
+function containsPath(parent, child) {
+  return child === parent || child.startsWith(parent + '/');
+}
+
+function releaseTargets(plan) {
+  return plan.root ? [...plan.config.seeds, ...plan.config.recipients] : plan.config.recipients;
+}
+
+function releaseRequest(plan, operation = 'verify', verified) {
   return { version: 1, operation, directory: plan.prefix === '/' ? '/' : plan.prefix.slice(0, -1),
     checksums_base64: plan.checksumsBase64, checksums_sha256: plan.digest,
-    max_bytes: plan.config.maxBytes, nonce: randomBytes(32).toString('hex') };
+    max_bytes: plan.config.maxBytes, nonce: randomBytes(32).toString('hex'),
+    ...(operation === 'activate' ? { ...plan.activation,
+      expected_target: verified.directory, expected_bytes: verified.bytes } : {}) };
 }
 
 async function runRelease(plan, recipient, request, signal) {
@@ -924,6 +962,7 @@ export function verifiedReleaseReceipt(output, plan, nonce) {
   const directory = plan.prefix === '/' ? '/' : plan.prefix.slice(0, -1);
   if (!consistentSuccess(report) || report.event !== 'atp_fleet_release_verified'
       || report.version !== 1 || report.nonce !== nonce || report.directory !== directory
+      || !absolutePath(report.canonical_directory)
       || report.checksums_sha256 !== plan.digest || report.files !== plan.entries.length
       || !Array.isArray(report.results) || report.results.length !== plan.entries.length) {
     throw new Error('release verification does not match the requested manifest, directory and inspection');
@@ -956,6 +995,7 @@ export async function verifyRelease(plan, emit, signal, operations = {}) {
   const controller = new AbortController();
   const workersSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   const hosts = config.recipients, complete = new Set(), failedFiles = new Set(), active = new Map();
+  const verifiedReleases = new Map();
   const summary = { event: 'atp_fleet_release_complete', checksums_sha256: digest, files: entries.length,
     mode: 'verify', files_started: 0, failed_files: [], committed: 0, already_present: 0,
     controller_committed: 0, failed: 0, missing: 0, unstarted: 0 };
@@ -978,7 +1018,11 @@ export async function verifyRelease(plan, emit, signal, operations = {}) {
         summary.already_present += receipt.verified_files;
         summary.missing += receipt.missing;
         summary.failed += receipt.failed;
-        if (receipt.status === 'verified') complete.add(result.recipient);
+        if (receipt.status === 'verified') {
+          complete.add(result.recipient);
+          verifiedReleases.set(result.recipient, { recipient: result.recipient,
+            directory: receipt.canonical_directory, bytes: receipt.bytes });
+        }
         for (const row of receipt.results) {
           if (row.status !== 'verified') failedFiles.add(prefix + row.name);
         }
@@ -1001,16 +1045,137 @@ export async function verifyRelease(plan, emit, signal, operations = {}) {
   summary.unstarted = summary.unstarted_hosts.length * entries.length;
   summary.failed_files = entries.map(entry => prefix + entry.name).filter(file => failedFiles.has(file));
   summary.complete_hosts = hosts.filter(host => complete.has(host));
+  summary.verified_releases = summary.complete_hosts.map(host => verifiedReleases.get(host));
   summary.incomplete_hosts = hosts.filter(host => !complete.has(host));
+  return summary;
+}
+
+export function verifiedActivationReceipt(output, plan, request) {
+  const report = parseReport(output);
+  if (!report || typeof report !== 'object' || report.event !== 'atp_fleet_activation'
+      || report.version !== 1 || report.nonce !== request.nonce || report.directory !== request.directory
+      || report.checksums_sha256 !== plan.digest || report.files !== plan.entries.length
+      || report.link !== plan.activation.link || !absolutePath(report.target) || report.target === '/'
+      || report.target !== request.expected_target || report.bytes !== request.expected_bytes
+      || containsPath(report.target, plan.activation.link) || containsPath(plan.activation.link, report.target)
+      || !Number.isSafeInteger(report.bytes) || report.bytes < 0
+      || report.bytes > plan.config.maxBytes * plan.entries.length || report.published !== true) {
+    throw new Error('activation receipt does not match the requested release, symlink and invocation');
+  }
+  if (report.status === 'already_active') {
+    if (report.previous_target !== report.target) throw new Error('already-active receipt has a different previous target');
+  } else if (report.status === 'activated' || report.status === 'uncertain') {
+    if (report.previous_target !== plan.activation.expected_current
+        && !(report.status === 'uncertain' && report.previous_target === report.target)) {
+      throw new Error('activation receipt does not match the expected previous target');
+    }
+  } else throw new Error('activation receipt has no recognized publication outcome');
+  if (report.status === 'uncertain') {
+    if (report.durable !== false || typeof report.error !== 'string' || !report.error || report.error.length > 2048) {
+      throw new Error('uncertain activation receipt has invalid durability evidence');
+    }
+  } else if (report.durable !== true || !consistentSuccess(report)) {
+    throw new Error('activation receipt contains conflicting completion evidence');
+  }
+  return report;
+}
+
+export async function activateRelease(plan, summary, emit, signal, operations = {}, verified = false) {
+  const hosts = releaseTargets(plan), active = new Map();
+  const controller = new AbortController();
+  const workersSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const activation = { ...plan.activation, status: 'blocked', verified_hosts: [],
+    activated_hosts: [], already_active_hosts: [], failed_hosts: [], uncertain_hosts: [], unstarted_hosts: [...hosts] };
+  summary.activation = activation;
+  if (summary.failed_files.length || summary.failed || summary.unstarted || summary.files_unstarted
+      || summary.incomplete_hosts.length || workersSignal.aborted) {
+    activation.reason = 'every requested host must finish the release successfully before activation';
+    if (workersSignal.aborted) activation.status = 'cancelled';
+    return summary;
+  }
+  // Recheck the complete release everywhere before the first pointer changes.
+  // A per-file success accumulated during distribution cannot authorize it.
+  const barrierPlan = { ...plan, config: { ...plan.config, recipients: hosts } };
+  const barrier = verified ? summary : await verifyRelease(barrierPlan, emit, workersSignal, operations);
+  summary.complete_hosts = [...barrier.complete_hosts];
+  summary.incomplete_hosts = [...barrier.incomplete_hosts];
+  summary.failed_files = [...new Set([...summary.failed_files, ...barrier.failed_files])];
+  activation.verified_hosts = [...barrier.complete_hosts];
+  emit({ event: 'atp_fleet_activation_barrier', checksums_sha256: plan.digest,
+    complete_hosts: barrier.complete_hosts, incomplete_hosts: barrier.incomplete_hosts });
+  if (barrier.incomplete_hosts.length || workersSignal.aborted) {
+    activation.reason = 'fresh whole-release verification must succeed on every host';
+    if (workersSignal.aborted) activation.status = 'cancelled';
+    return summary;
+  }
+  const observed = new Map((barrier.verified_releases ?? []).map(row => [row.recipient, row]));
+  if (observed.size !== hosts.length || hosts.some(host => {
+    const row = observed.get(host);
+    return !row || !absolutePath(row.directory) || !Number.isSafeInteger(row.bytes) || row.bytes < 0;
+  })) {
+    activation.reason = 'fresh verification must bind each host to one directory and byte count';
+    return summary;
+  }
+  let next = 0, stopped = false;
+  try {
+    while (next < hosts.length || active.size) {
+      while (!stopped && !workersSignal.aborted && next < hosts.length && active.size < plan.config.jobs) {
+        const recipient = hosts[next++], request = releaseRequest(plan, 'activate', observed.get(recipient));
+        active.set(recipient, Promise.resolve().then(async () => {
+          try {
+            const output = await (operations.release ?? runRelease)(plan, recipient, request, workersSignal);
+            const receipt = verifiedActivationReceipt(output, plan, request);
+            // A settled failure stops scheduling immediately, even if another
+            // already-finished success is consumed by Promise.race first.
+            if (receipt.status === 'uncertain') stopped = true;
+            return { recipient, receipt };
+          } catch (error) {
+            stopped = true;
+            return { recipient, error: String(error?.message || error) };
+          }
+        }));
+      }
+      if (!active.size) break;
+      const result = await Promise.race(active.values());
+      active.delete(result.recipient);
+      if (result.receipt?.status === 'activated') activation.activated_hosts.push(result.recipient);
+      else if (result.receipt?.status === 'already_active') activation.already_active_hosts.push(result.recipient);
+      else {
+        stopped = true;
+        activation.failed_hosts.push(result.recipient);
+        // Even a disconnected command may have replaced the symlink. A
+        // failed receipt never authorizes a repeat write or a rollback.
+        activation.uncertain_hosts.push(result.recipient);
+      }
+      emit({ event: 'atp_fleet_release_recipient', stage: 'activate', recipient: result.recipient,
+        status: result.receipt?.status ?? 'failed',
+        ...(result.receipt ? { receipt: result.receipt } : { error: result.error }) });
+    }
+  } finally {
+    controller.abort();
+    await Promise.allSettled(active.values());
+  }
+  activation.unstarted_hosts = hosts.slice(next);
+  for (const key of ['activated_hosts', 'already_active_hosts', 'failed_hosts', 'uncertain_hosts']) {
+    const observed = new Set(activation[key]);
+    activation[key] = hosts.filter(host => observed.has(host));
+  }
+  activation.status = workersSignal.aborted && signal?.aborted ? 'cancelled'
+    : activation.failed_hosts.length || activation.unstarted_hosts.length ? 'partial' : 'complete';
   return summary;
 }
 
 export async function distributeRelease(plan, pull, emit, signal, operations) {
   if (plan.verifyOnly) return verifyRelease(plan, emit, signal, operations);
+  if (plan.activateOnly) {
+    const summary = await verifyRelease(plan, emit, signal, operations);
+    summary.mode = 'activate';
+    return activateRelease(plan, summary, emit, signal, operations, true);
+  }
   const { config, entries, digest, prefix, root, verifyOnly } = plan;
   // Existing seed aliases without a controller source are inputs, not
   // destinations. A host must have positive evidence for every artifact.
-  const targets = root ? [...config.seeds, ...config.recipients] : config.recipients;
+  const targets = releaseTargets(plan);
   const complete = new Set(targets);
   const summary = { event: 'atp_fleet_release_complete', checksums_sha256: digest, files: entries.length,
     mode: verifyOnly ? 'verify' : config.inventory ? 'inventory' : 'distribute',
@@ -1057,7 +1222,7 @@ export async function distributeRelease(plan, pull, emit, signal, operations) {
   if (summary.files_unstarted) complete.clear();
   summary.complete_hosts = [...complete];
   summary.incomplete_hosts = targets.filter(host => !complete.has(host));
-  return summary;
+  return plan.activation ? activateRelease(plan, summary, emit, signal, operations) : summary;
 }
 
 async function main() {
@@ -1065,6 +1230,8 @@ async function main() {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
     checksums: { type: 'string' }, dest: { type: 'string' }, 'source-dir': { type: 'string' },
     'checksums-sha256': { type: 'string' }, 'verify-only': { type: 'boolean' },
+    activate: { type: 'string' }, 'activate-only': { type: 'boolean' },
+    'expect-current': { type: 'string' }, 'expect-absent': { type: 'boolean' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     'max-bytes': { type: 'string' },
     'uploads-per-donor': { type: 'string' },
@@ -1086,14 +1253,16 @@ async function main() {
   }
   const options = { ...values, sourceDir: values['source-dir'], donorsPerTransfer: values['donors-per-transfer'],
     checksumsSha256: values['checksums-sha256'], verifyOnly: values['verify-only'],
+    activateOnly: values['activate-only'], expectCurrent: values['expect-current'], expectAbsent: values['expect-absent'],
     uploadsPerDonor: values['uploads-per-donor'],
     allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
     sourceFallbackAfter: values['source-fallback-after'],
     sourceBwlimit: values['source-bwlimit'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] };
   if (options.checksums === undefined && (options.sourceDir !== undefined || options.dest !== undefined
-      || options.verifyOnly || options.checksumsSha256 !== undefined)) {
-    throw new Error('--dest, --source-dir, --verify-only and --checksums-sha256 require --checksums');
+      || options.verifyOnly || options.checksumsSha256 !== undefined || options.activate !== undefined
+      || options.activateOnly || options.expectCurrent !== undefined || options.expectAbsent)) {
+    throw new Error('release directory, verification and activation options require --checksums');
   }
   const controller = new AbortController();
   const interrupt = () => controller.abort();
@@ -1106,7 +1275,8 @@ async function main() {
       const result = await distributeRelease(plan, runPull, print, controller.signal);
       print(result);
       if (result.failed_files.length || result.files_unstarted || controller.signal.aborted
-          || (plan.verifyOnly && result.incomplete_hosts.length)) process.exitCode = 1;
+          || (plan.verifyOnly && result.incomplete_hosts.length)
+          || (result.activation && result.activation.status !== 'complete')) process.exitCode = 1;
     } else {
       const config = fleetOptions(options, positionals);
       const result = await seedFleet(config, runPull, print, controller.signal);

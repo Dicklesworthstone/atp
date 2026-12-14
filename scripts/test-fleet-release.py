@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -47,6 +48,12 @@ class ReleaseVerification(unittest.TestCase):
         return subprocess.run([sys.executable, str(HELPER)], input=payload, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=10, check=False)
 
+    def activation_request(self, **changes):
+        return {**self.request, "operation": "activate", "link": str(self.root / "current"),
+                "expected_current": None,
+                "expected_target": os.path.realpath(changes.get("directory", self.directory)),
+                "expected_bytes": sum(len(data) for _name, data in self.contents), **changes}
+
     def test_cli_verifies_every_file_and_binds_the_original_manifest_and_request(self):
         # An unrelated file remains outside the selected checksum manifest.
         (self.directory / "unlisted").write_text("leave this alone")
@@ -60,6 +67,7 @@ class ReleaseVerification(unittest.TestCase):
         self.assertEqual(report["bytes"], sum(len(data) for _, data in self.contents))
         self.assertEqual(report["nonce"], self.request["nonce"])
         self.assertEqual(report["checksums_sha256"], self.request["checksums_sha256"])
+        self.assertEqual(report["canonical_directory"], str(self.directory))
         self.assertEqual([row["name"] for row in report["results"]], [name for name, _ in self.contents])
         self.assertEqual(len(process.stdout.splitlines()), 1)
         self.assertEqual((self.directory / "unlisted").read_text(), "leave this alone")
@@ -81,6 +89,7 @@ class ReleaseVerification(unittest.TestCase):
         request = {**self.request, "directory": str(self.root / "missing" / "release")}
         report = release.verify(request)
         self.assertEqual((report["status"], report["missing"], report["failed"]), ("incomplete", 2, 0))
+        self.assertEqual(report["canonical_directory"], request["directory"])
         self.assertFalse((self.root / "missing").exists())
 
     def test_final_directory_links_and_nonregular_entries_are_rejected(self):
@@ -102,6 +111,7 @@ class ReleaseVerification(unittest.TestCase):
         alias.symlink_to(self.root, target_is_directory=True)
         report = release.verify({**self.request, "directory": str(alias / self.directory.name)})
         self.assertEqual(report["status"], "verified")
+        self.assertEqual(report["canonical_directory"], str(self.directory))
 
     def test_manifest_pin_and_structure_are_validated_before_remote_files(self):
         bad = {**self.request, "checksums_sha256": "00" * 32,
@@ -191,6 +201,225 @@ class ReleaseVerification(unittest.TestCase):
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual(report["results"][0]["status"], "failed")
         self.assertEqual(report["results"][1]["status"], "verified")
+
+    def test_activation_creates_a_canonical_pointer_and_reconciles_a_lost_receipt(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        request = self.activation_request(directory=str(alias / self.directory.name),
+                                          link=str(alias / "current"))
+        first = self.invoke(request)
+        self.assertEqual(first.returncode, 0, first.stderr.decode())
+        report = json.loads(first.stdout)
+        self.assertEqual(report["event"], "atp_fleet_activation")
+        self.assertEqual(report["status"], "activated")
+        self.assertEqual(report["target"], str(self.directory))
+        self.assertEqual(report["directory"], request["directory"])
+        self.assertIsNone(report["previous_target"])
+        self.assertTrue(report["published"] and report["durable"])
+        self.assertEqual(os.readlink(self.root / "current"), str(self.directory))
+        lock = next(self.root.glob(".atp-activate-*.lock"))
+        first_inode = lock.stat().st_ino
+        again = self.invoke(request)
+        self.assertEqual(again.returncode, 0, again.stderr.decode())
+        self.assertEqual(json.loads(again.stdout)["status"], "already_active")
+        self.assertEqual(lock.stat().st_ino, first_inode, "locking must reuse one persistent inode")
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
+        (self.directory / self.contents[0][0]).write_bytes(b"changed after publication")
+        damaged = self.invoke(request)
+        self.assertNotEqual(damaged.returncode, 0)
+        self.assertEqual(damaged.stdout, b"")
+        self.assertEqual(os.readlink(self.root / "current"), str(self.directory))
+
+    def test_activation_switches_only_the_explicit_expected_symlink(self):
+        pointer = self.root / "current"
+        old = str(self.root / "previous-version")
+        pointer.symlink_to(old)
+        refused = self.invoke(self.activation_request(expected_current=str(self.root / "stale-version")))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(os.readlink(pointer), old)
+        accepted = self.invoke(self.activation_request(expected_current=old))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr.decode())
+        self.assertEqual(json.loads(accepted.stdout)["previous_target"], old)
+        self.assertEqual(os.readlink(pointer), str(self.directory))
+
+    def test_activation_accepts_the_literal_relative_previous_target(self):
+        pointer = self.root / "current"
+        pointer.symlink_to("releases/old build")
+        result = self.invoke(self.activation_request(expected_current="releases/old build"))
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(json.loads(result.stdout)["previous_target"], "releases/old build")
+        self.assertEqual(os.readlink(pointer), str(self.directory))
+
+    def test_activation_requires_the_verified_target_and_byte_count_even_when_already_active(self):
+        pointer = self.root / "current"
+        wrong = ({"expected_target": str(self.root / "another-release")},
+                 {"expected_bytes": 0})
+        for change in wrong:
+            with self.subTest(change=change):
+                result = self.invoke(self.activation_request(**change))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertFalse(os.path.lexists(pointer))
+        accepted = self.invoke(self.activation_request())
+        self.assertEqual(accepted.returncode, 0, accepted.stderr.decode())
+        for change in wrong:
+            with self.subTest(already_active=change):
+                result = self.invoke(self.activation_request(**change))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(os.readlink(pointer), str(self.directory))
+        for change in ({"expected_bytes": True}, {"expected_bytes": -1},
+                       {"expected_bytes": 9007199254740992}, {"expected_target": "relative"}):
+            self.assertNotEqual(self.invoke(self.activation_request(**change)).returncode, 0)
+
+    def test_parent_alias_reroute_after_verification_cannot_change_the_activation_target(self):
+        alternate = self.root / "alternate"
+        alternate.mkdir()
+        copy = alternate / self.directory.name
+        copy.mkdir()
+        for name, content in self.contents:
+            (copy / name).write_bytes(content)
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        directory = str(alias / self.directory.name)
+        verified = release.verify({**self.request, "directory": directory})
+        self.assertEqual(verified["canonical_directory"], str(self.directory))
+        replacement = self.root / "redirected-alias"
+        replacement.symlink_to(alternate, target_is_directory=True)
+        os.replace(replacement, alias)
+        request = self.activation_request(directory=directory,
+                                          expected_target=verified["canonical_directory"],
+                                          expected_bytes=verified["bytes"])
+        result = self.invoke(request)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"expected_target", result.stderr)
+        self.assertFalse(os.path.lexists(self.root / "current"))
+
+    def test_activation_refuses_incomplete_content_and_nonlink_active_paths(self):
+        first = self.directory / self.contents[0][0]
+        first.write_bytes(b"local conflict")
+        process = self.invoke(self.activation_request())
+        self.assertNotEqual(process.returncode, 0)
+        self.assertFalse(os.path.lexists(self.root / "current"))
+        first.write_bytes(self.contents[0][1])
+        for leaf, directory in (("ordinary-file", False), ("ordinary-directory", True)):
+            with self.subTest(leaf=leaf):
+                path = self.root / leaf
+                if directory:
+                    path.mkdir()
+                else:
+                    path.write_bytes(b"do not overwrite")
+                process = self.invoke(self.activation_request(link=str(path)))
+                self.assertNotEqual(process.returncode, 0)
+                self.assertFalse(path.is_symlink())
+                if not directory:
+                    self.assertEqual(path.read_bytes(), b"do not overwrite")
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
+
+    def test_activation_rejects_destination_link_overlap_through_aliases(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.directory, target_is_directory=True)
+        for change in ({"link": str(self.directory)},
+                       {"link": str(self.directory / "current")},
+                       {"link": str(alias / "current")},
+                       {"directory": "/"},
+                       {"link": str(self.root), "directory": str(self.root / "child")}):
+            with self.subTest(change=change):
+                process = self.invoke(self.activation_request(**change))
+                self.assertNotEqual(process.returncode, 0)
+                self.assertEqual(process.stdout, b"")
+        self.assertFalse(os.path.lexists(self.directory / "current"))
+
+    def test_activation_preserves_an_external_pointer_change_during_hashing(self):
+        pointer = self.root / "current"
+        old, external = str(self.root / "old"), str(self.root / "external")
+        pointer.symlink_to(old)
+        original_read = os.read
+        changed = False
+
+        def read_and_change(descriptor, size):
+            nonlocal changed
+            block = original_read(descriptor, size)
+            if not changed:
+                changed = True
+                replacement = self.root / "external-pointer"
+                replacement.symlink_to(external)
+                os.replace(replacement, pointer)
+            return block
+
+        with mock.patch.object(release.os, "read", side_effect=read_and_change):
+            with self.assertRaisesRegex(ValueError, "active symlink changed"):
+                release.activate(self.activation_request(expected_current=old))
+        self.assertEqual(os.readlink(pointer), external)
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
+
+    def test_activation_reports_published_uncertainty_if_directory_sync_fails(self):
+        request = self.activation_request()
+        with mock.patch.object(release.os, "fsync", side_effect=OSError("injected storage failure")):
+            report = release.activate(request)
+        self.assertEqual(report["status"], "uncertain")
+        self.assertTrue(report["published"])
+        self.assertFalse(report["durable"])
+        self.assertEqual(os.readlink(self.root / "current"), str(self.directory))
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
+        recovered = release.activate(request)
+        self.assertEqual(recovered["status"], "already_active")
+        self.assertTrue(recovered["durable"])
+
+    def test_two_processes_serialize_competing_expected_current_updates(self):
+        second = self.root / "another release"
+        second.mkdir()
+        for name, content in self.contents:
+            (second / name).write_bytes(content)
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        requests = [self.activation_request(), self.activation_request(directory=str(second), link=str(alias / "current"))]
+        outputs = [None, None]
+
+        def run(index):
+            outputs[index] = self.invoke(requests[index])
+
+        workers = [threading.Thread(target=run, args=(index,)) for index in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(15)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(sorted(process.returncode for process in outputs), [0, 1])
+        winner = next(json.loads(process.stdout) for process in outputs if process.returncode == 0)
+        self.assertEqual(os.readlink(self.root / "current"), winner["target"])
+        self.assertEqual(len(list(self.root.glob(".atp-activate-*.lock"))), 1)
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
+
+    def test_temporary_name_cannot_publish_directly_at_the_active_path(self):
+        token = "aa" * 16
+        name = ".atp-activate-" + token + ".tmp"
+        request = self.activation_request(link=str(self.root / name))
+        original_symlink = os.symlink
+        created = []
+
+        def create(target, path, **options):
+            created.append(path)
+            self.assertNotEqual(path.upper(), name.upper(), "staging must never expose the active pointer")
+            return original_symlink(target, path, **options)
+
+        with mock.patch.object(release.secrets, "token_hex", side_effect=[token, "bb" * 16]):
+            with mock.patch.object(release.os, "symlink", side_effect=create):
+                report = release.activate(request)
+        self.assertEqual(report["status"], "activated")
+        self.assertEqual(created, [".atp-activate-" + "bb" * 16 + ".tmp"])
+        self.assertEqual(os.readlink(self.root / name), str(self.directory))
+
+    def test_exhausted_temporary_names_never_change_the_existing_pointer(self):
+        token = "cc" * 16
+        blocked = self.root / (".atp-activate-" + token + ".tmp")
+        blocked.write_text("other operation")
+        request = self.activation_request()
+        with mock.patch.object(release.secrets, "token_hex", return_value=token):
+            with self.assertRaisesRegex(ValueError, "private activation symlink"):
+                release.activate(request)
+        self.assertFalse(os.path.lexists(self.root / "current"))
+        self.assertEqual(blocked.read_text(), "other operation")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { distribute, distributeRelease, fleetOptions, inspectedArtifact, pullCommand, releasePlan,
-  seedFleet, verifiedReceipt, verifiedReleaseReceipt, verifyRelease } from '../skills/atp/scripts/fleet-seed.mjs';
+  seedFleet, verifiedReceipt, verifiedReleaseReceipt, verifyRelease, verifiedActivationReceipt,
+  activateRelease } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
@@ -1278,7 +1279,8 @@ function releaseReceipt(plan, request, outcome = () => ({ status: 'verified', by
   const verified = results.filter(row => row.status === 'verified');
   return JSON.stringify({ event: 'atp_fleet_release_verified', version: 1,
     status: verified.length === results.length ? 'verified' : 'incomplete',
-    directory: request.directory, checksums_sha256: plan.digest, nonce: request.nonce,
+    directory: request.directory, canonical_directory: request.directory,
+    checksums_sha256: plan.digest, nonce: request.nonce,
     files: results.length, verified_files: verified.length, missing: results.filter(row => row.status === 'missing').length,
     failed: results.filter(row => row.status === 'failed').length,
     bytes: verified.reduce((sum, row) => sum + row.bytes, 0), results });
@@ -1294,6 +1296,7 @@ test('whole-release receipts reject stale, partial and contradictory success evi
   assert.equal(verifiedReleaseReceipt(good, plan, request.nonce).verified_files, 2);
   for (const change of [
     row => { row.nonce = 'c'.repeat(64); }, row => { row.directory = '/other'; },
+    row => { row.canonical_directory = '../other'; },
     row => { row.checksums_sha256 = digest; }, row => { row.verified_files = 1; },
     row => { row.results.reverse(); }, row => { row.results.pop(); },
     row => { row.results[1] = row.results[0]; }, row => { row.bytes++; },
@@ -1341,6 +1344,152 @@ test('whole-release verification bounds host concurrency and drains cancellation
     },
   }), /report failed/);
   assert.equal(drained, true);
+});
+
+function activationReceipt(plan, request, extra = {}) {
+  return JSON.stringify({ event: 'atp_fleet_activation', version: 1, status: 'activated',
+    directory: request.directory, link: request.link, previous_target: request.expected_current,
+    target: request.expected_target ?? request.directory, checksums_sha256: plan.digest, files: plan.entries.length,
+    bytes: request.expected_bytes ?? plan.entries.length * 80, nonce: request.nonce, published: true, durable: true, ...extra });
+}
+
+test('release activation validates explicit intent and binds every publication receipt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-activation-args-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  file\n');
+  const flags = { checksums, dest: '/srv/v2', activate: '/srv/current', expectCurrent: 'v1', activateOnly: true };
+  const plan = await releasePlan(flags, ['a']);
+  for (const extra of [{ activate: undefined }, { expectCurrent: undefined }, { expectAbsent: true },
+    { expectCurrent: '' }, { expectCurrent: 'bad\nvalue' }, { activate: '/srv/v2/current' },
+    { activate: '/srv' }, { activate: '/srv/current/..' }, { activate: '/' },
+    { verifyOnly: true }, { inventory: true }, { sourceDir: dir }, { seed: 'seed' },
+    { source: '/source' }, { sourceBwlimit: '1000' }, { discover: true }, { controllerOnly: true }]) {
+    await assert.rejects(releasePlan({ ...flags, ...extra }, ['a']));
+  }
+  const empty = await releasePlan({ ...flags, expectCurrent: undefined, expectAbsent: true }, ['a']);
+  assert.equal(empty.activation.expected_current, null);
+  const request = { operation: 'activate', directory: '/srv/v2', link: '/srv/current',
+    expected_current: 'v1', nonce: 'b'.repeat(64), expected_target: '/srv/v2', expected_bytes: 80 };
+  const good = activationReceipt(plan, request);
+  assert.equal(verifiedActivationReceipt(good, plan, request).status, 'activated');
+  const already = activationReceipt(plan, request, { status: 'already_active', previous_target: '/srv/v2' });
+  assert.equal(verifiedActivationReceipt(already, plan, request).status, 'already_active');
+  const uncertain = activationReceipt(plan, request, { status: 'uncertain', durable: false, error: 'fsync failed' });
+  assert.equal(verifiedActivationReceipt(uncertain, plan, request).published, true);
+  for (const extra of [{ nonce: digest }, { checksums_sha256: digest }, { directory: '/other' },
+    { link: '/other' }, { previous_target: '/unexpected' }, { target: '/srv/current' },
+    { target: '/unrelated' }, { bytes: 0 },
+    { target: '/srv/current/loop' }, { target: '/' }, { target: 'relative' }, { files: 2 },
+    { published: false }, { durable: false }, { error: 'failed' }, { committed: false },
+    { status: 'already_active' }, { status: 'uncertain' }, { status: 'success' }, { bytes: -1 }]) {
+    assert.throws(() => verifiedActivationReceipt(activationReceipt(plan, request, extra), plan, request));
+  }
+  assert.throws(() => verifiedActivationReceipt(good + '\n' + good, plan, request));
+});
+
+test('activation verifies all deployment targets together and blocks changed or incomplete releases', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-activation-barrier-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  file\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/v2', sourceDir: dir, seed: 'seed',
+    activate: '/srv/current', expectCurrent: '/srv/v1', jobs: '1' }, ['a', 'b']);
+  const events = [], calls = [];
+  const operations = {
+    prepare: async () => ({ bytes: 80 }), probe: cfg => descriptor(cfg), cleanup: async () => {},
+    release: async (cfg, host, request) => {
+      calls.push([request.operation, host]);
+      return request.operation === 'verify' ? releaseReceipt(cfg, request) : activationReceipt(cfg, request);
+    },
+  };
+  const result = await distributeRelease(plan, () => assert.fail('all files present'), row => events.push(row), undefined, operations);
+  assert.equal(result.activation.status, 'complete');
+  assert.deepEqual(calls, [['verify', 'seed'], ['verify', 'a'], ['verify', 'b'],
+    ['activate', 'seed'], ['activate', 'a'], ['activate', 'b']]);
+  assert.deepEqual(result.activation.activated_hosts, ['seed', 'a', 'b']);
+  assert.equal(events.filter(row => row.event === 'atp_fleet_activation_barrier').length, 1);
+  calls.length = 0;
+  const stale = await distributeRelease(plan, () => assert.fail('all files initially present'), () => {}, undefined, {
+    ...operations,
+    release: async (cfg, host, request) => {
+      calls.push([request.operation, host]);
+      assert.equal(request.operation, 'verify');
+      return releaseReceipt(cfg, request, () => host === 'b'
+        ? { status: 'failed', error: 'changed since distribution' } : { status: 'verified', bytes: 80 });
+    },
+  });
+  assert.equal(stale.activation.status, 'blocked');
+  assert.deepEqual(stale.complete_hosts, ['seed', 'a']);
+  assert.deepEqual(stale.incomplete_hosts, ['b']);
+  assert.deepEqual(stale.failed_files, ['/srv/v2/file']);
+  assert.deepEqual(stale.activation.unstarted_hosts, ['seed', 'a', 'b']);
+  const failed = await distributeRelease(plan, () => assert.fail('no transfers'), () => {}, undefined, {
+    ...operations, prepare: async () => { throw new Error('bad local source'); },
+    release: () => assert.fail('failed staging must block activation before SSH'),
+  });
+  assert.equal(failed.activation.status, 'blocked');
+});
+
+test('activation stops new switches after uncertainty and drains in-flight work on cancellation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-activation-drain-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  file\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/v2', activate: '/srv/current',
+    expectAbsent: true, activateOnly: true, jobs: '2' }, ['a', 'b', 'c']);
+  const ready = () => ({ failed_files: [], failed: 0, unstarted: 0, files_unstarted: 0,
+    complete_hosts: ['a', 'b', 'c'], incomplete_hosts: [],
+    verified_releases: ['a', 'b', 'c'].map(recipient => ({ recipient, directory: '/srv/v2', bytes: 80 })) });
+  const calls = [];
+  const result = await activateRelease(plan, ready(), () => {}, undefined, {
+    release: async (cfg, host, request) => {
+      calls.push(host);
+      if (host === 'a') return activationReceipt(cfg, request, { status: 'uncertain', durable: false, error: 'fsync failed' });
+      await new Promise(resolve => setTimeout(resolve, 15));
+      return activationReceipt(cfg, request);
+    },
+  }, true);
+  assert.deepEqual(calls, ['a', 'b']);
+  assert.equal(result.activation.status, 'partial');
+  assert.deepEqual(result.activation.activated_hosts, ['b']);
+  assert.deepEqual(result.activation.uncertain_hosts, ['a']);
+  assert.deepEqual(result.activation.unstarted_hosts, ['c']);
+  for (const failure of ['uncertain', 'disconnect']) {
+    const started = [];
+    const raced = await activateRelease(plan, ready(), () => {}, undefined, {
+      release: async (cfg, host, request) => {
+        started.push(host);
+        if (host === 'a') return activationReceipt(cfg, request);
+        if (failure === 'disconnect') throw new Error('SSH disconnected');
+        return activationReceipt(cfg, request, { status: 'uncertain', durable: false, error: 'fsync failed' });
+      },
+    }, true);
+    assert.deepEqual(started, ['a', 'b'], 'an already-settled failure must prevent the next switch');
+    assert.deepEqual(raced.activation.failed_hosts, ['b']);
+    assert.deepEqual(raced.activation.unstarted_hosts, ['c']);
+  }
+  let drained = false;
+  await assert.rejects(activateRelease(plan, ready(), row => {
+    if (row.stage === 'activate') throw new Error('reporting failed');
+  }, undefined, {
+    release: async (cfg, host, request, signal) => {
+      if (host === 'a') return activationReceipt(cfg, request);
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      drained = true;
+      throw new Error('cancelled');
+    },
+  }, true), /reporting failed/);
+  assert.equal(drained, true);
+  const controller = new AbortController();
+  const cancelled = await activateRelease(plan, ready(), row => {
+    if (row.stage === 'activate') controller.abort();
+  }, controller.signal, {
+    release: async (cfg, host, request, signal) => {
+      if (host === 'a') return activationReceipt(cfg, request);
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      throw new Error('cancelled');
+    },
+  }, true);
+  assert.equal(cancelled.activation.status, 'cancelled');
+  assert.deepEqual(cancelled.activation.unstarted_hosts, ['c']);
 });
 
 test('verify-only CLI rejects the wrong list before SSH and returns failure on missing content', () => {
@@ -1692,5 +1841,296 @@ test('local SSH process groups retire proxies on completion, failure, timeout an
           for (const recipient of ['first', 'later']) writeFileSync(marker(recipient) + '.retire', 'stop');
         }
       });
+    }
+  });
+
+async function activationCliFixture(hosts = ['first', 'second']) {
+  const { realpathSync, readlinkSync, renameSync } = await import('node:fs');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'atp-activation-cli-')));
+  const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+  const directory = '/srv/releases/current-build', previous = '/srv/releases/previous-build';
+  const link = '/srv/current', names = ["application's bundle.bin", 'metadata.json'];
+  const payloads = [Buffer.from('current executable payload\n'), Buffer.from('{"build":42}\n')];
+  const oldPayloads = [Buffer.from('previous executable payload\n'), Buffer.from('{"build":41}\n')];
+  const manifest = bytes => Buffer.from(names.map((name, index) =>
+    createHash('sha256').update(bytes[index]).digest('hex') + '  ' + name + '\n').join(''));
+  const content = manifest(payloads), oldContent = manifest(oldPayloads);
+  const checksums = join(root, 'SHA256SUMS'), oldChecksums = join(root, 'OLD-SHA256SUMS');
+  const pin = createHash('sha256').update(content).digest('hex');
+  const oldPin = createHash('sha256').update(oldContent).digest('hex');
+  writeFileSync(checksums, content);
+  writeFileSync(oldChecksums, oldContent);
+  const local = (host, path) => join(root, 'hosts', host, path.slice(1));
+  for (const host of hosts) {
+    for (const [path, bytes] of [[directory, payloads], [previous, oldPayloads]]) {
+      mkdirSync(local(host, path), { recursive: true });
+      for (const [index, name] of names.entries()) writeFileSync(join(local(host, path), name), bytes[index]);
+    }
+    symlinkSync(local(host, previous), local(host, link));
+  }
+  writeFileSync(join(root, 'calls.jsonl'), '');
+  writeFileSync(join(root, 'ssh'), String.raw`#!/usr/bin/env python3
+import fcntl, hashlib, json, os, pathlib, shlex, subprocess, sys, unicodedata
+
+args = sys.argv[1:]
+end = args.index("--")
+assert "StrictHostKeyChecking=yes" in args[:end]
+assert "ForwardAgent=no" in args[:end]
+host = args[end + 1]
+command = shlex.split(args[end + 2])
+assert command[:2] == ["python3", "-c"] and len(command) == 3
+request = json.load(sys.stdin)
+base = pathlib.Path(os.environ["FLEET_ACTIVATION_ROOT"])
+root = base / "hosts" / host
+operation = request["operation"]
+with open(base / "calls.jsonl", "a", encoding="utf-8") as calls:
+    calls.write(json.dumps({"host": host, "operation": operation,
+                           "checksums_sha256": request["checksums_sha256"],
+                           "nonce": request["nonce"], "expected_target": request.get("expected_target"),
+                           "expected_bytes": request.get("expected_bytes")}) + "\n")
+if operation == "verify" and host == "first" and os.environ.get("FLEET_ACTIVATION_MUTATE"):
+    pathlib.Path(os.environ["FLEET_ACTIVATION_MUTATE"]).write_text("changed after the controller read its pin\n")
+for field in ("directory", "link", "expected_current", "expected_target"):
+    value = request.get(field)
+    if isinstance(value, str) and value.startswith("/"):
+        request[field] = str(root / value[1:])
+mode = os.environ.get("FLEET_ACTIVATION_MODE")
+if operation == "activate" and host == "first" and mode == "corrupt":
+    (pathlib.Path(request["directory"]) / "metadata.json").write_text("changed after the fleet verification")
+holder = None
+if operation == "activate" and host == "first" and mode == "stall":
+    link = pathlib.Path(request["link"])
+    key = unicodedata.normalize("NFC", unicodedata.normalize("NFC", link.name).upper())
+    lock = ".atp-activate-" + hashlib.sha256(key.encode()).hexdigest()[:32] + ".lock"
+    holder = open(link.parent / lock, "a+")
+    fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+child = subprocess.Popen([sys.executable, "-c", command[2]], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+if holder is not None:
+    (base / "activation-blocked.json").write_text(json.dumps({"ssh": os.getpid(), "helper": child.pid}))
+stdout, stderr = child.communicate(json.dumps(request) + "\n")
+if stderr:
+    sys.stderr.write(stderr)
+if operation == "activate" and host == "first" and mode == "disconnect":
+    assert child.returncode == 0
+    sys.stderr.write("fixture disconnected after successful publication\n")
+    sys.exit(23)
+if stdout:
+    report = json.loads(stdout)
+    prefix = str(root)
+    for field in ("directory", "link", "previous_target", "target", "canonical_directory"):
+        value = report.get(field)
+        if isinstance(value, str) and value.startswith(prefix + "/"):
+            report[field] = value[len(prefix):]
+    if operation == "activate" and host == "first" and mode == "receipt-target":
+        report["target"] = "/srv/releases/forged-target"
+    if operation == "activate" and host == "first" and mode == "receipt-bytes":
+        report["bytes"] += 1
+    print(json.dumps(report), flush=True)
+sys.exit(child.returncode)
+`, { mode: 0o700 });
+  const calls = () => readFileSync(join(root, 'calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  const args = (options = {}) => [
+    script, '--checksums', options.checksums ?? checksums,
+    '--checksums-sha256', options.pin ?? pin, '--dest', options.directory ?? directory,
+    '--activate', link, ...(options.expect ?? ['--expect-current', previous]),
+    '--activate-only', '--jobs', options.jobs ?? '1', '--timeout', '10', ...(options.hosts ?? hosts),
+  ];
+  const env = (options = {}) => ({ ...process.env, PATH: root + ':' + process.env.PATH,
+    FLEET_ACTIVATION_ROOT: root, FLEET_ACTIVATION_MODE: options.mode,
+    FLEET_ACTIVATION_MUTATE: options.mutateManifest ? checksums : undefined });
+  const invoke = (options = {}) => {
+    const before = calls().length;
+    const result = spawnSync(process.execPath, args(options), {
+      encoding: 'utf8', timeout: 20000, env: env(options),
+    });
+    assert.equal(result.error, undefined);
+    assert.equal(result.signal, null, result.stderr);
+    const rows = result.stdout.trim().split('\n').filter(Boolean).map(JSON.parse);
+    return { ...result, rows, summary: rows.at(-1), calls: calls().slice(before) };
+  };
+  let replacements = 0;
+  const replaceCurrent = (host, target) => {
+    renameSync(local(host, link), local(host, link) + '.saved-' + replacements++);
+    if (target !== null) symlinkSync(target, local(host, link));
+  };
+  return { root, hosts, directory, previous, link, names, payloads, oldPayloads, content, checksums,
+    oldChecksums, pin, oldPin, local, calls, args, env, invoke, replaceCurrent,
+    target: host => readlinkSync(local(host, link)) };
+}
+
+test('activation CLI publishes only a freshly verified fleet and supports reconciliation and rollback',
+  { skip: process.platform === 'win32', timeout: 90000 }, async () => {
+    const { renameSync } = await import('node:fs');
+    const f = await activationCliFixture();
+    const badPin = f.invoke({ pin: '0'.repeat(64) });
+    assert.equal(badPin.status, 2);
+    assert.deepEqual(badPin.calls, [], 'a wrong release-list pin must fail before any SSH command');
+
+    const missingPath = join(f.local('second', f.directory), f.names[0]);
+    renameSync(missingPath, missingPath + '.saved');
+    const missing = f.invoke();
+    assert.equal(missing.status, 1, missing.stderr + missing.stdout);
+    assert.equal(missing.summary.activation.status, 'blocked');
+    assert.deepEqual(missing.calls.map(call => call.operation), ['verify', 'verify']);
+    for (const host of f.hosts) assert.equal(f.target(host), f.local(host, f.previous));
+    renameSync(missingPath + '.saved', missingPath);
+
+    const damaged = join(f.local('second', f.directory), f.names[1]);
+    writeFileSync(damaged, 'wrong digest');
+    const corrupt = f.invoke();
+    assert.equal(corrupt.status, 1, corrupt.stderr + corrupt.stdout);
+    assert.equal(corrupt.summary.activation.status, 'blocked');
+    assert.ok(corrupt.calls.every(call => call.operation === 'verify'));
+    for (const host of f.hosts) assert.equal(f.target(host), f.local(host, f.previous));
+    writeFileSync(damaged, f.payloads[1]);
+
+    const activated = f.invoke({ mutateManifest: true });
+    assert.equal(activated.status, 0, activated.stderr + activated.stdout);
+    assert.equal(activated.summary.activation.status, 'complete');
+    assert.deepEqual(activated.summary.activation.activated_hosts, f.hosts);
+    assert.deepEqual(activated.calls.map(call => call.operation), ['verify', 'verify', 'activate', 'activate']);
+    assert.ok(activated.calls.every(call => call.checksums_sha256 === f.pin));
+    assert.ok(activated.calls.filter(call => call.operation === 'activate').every(call =>
+      call.expected_target === f.directory && call.expected_bytes === f.payloads.reduce((sum, bytes) => sum + bytes.length, 0)));
+    assert.equal(new Set(activated.calls.map(call => call.nonce)).size, activated.calls.length);
+    assert.notDeepEqual(readFileSync(f.checksums), f.content, 'the fixture changed the controller manifest after preflight');
+    for (const host of f.hosts) {
+      assert.equal(f.target(host), f.local(host, f.directory));
+      assert.deepEqual(readFileSync(join(f.local(host, f.link), f.names[0])), f.payloads[0]);
+    }
+    writeFileSync(f.checksums, f.content);
+
+    const repeated = f.invoke();
+    assert.equal(repeated.status, 0, repeated.stderr + repeated.stdout);
+    assert.deepEqual(repeated.summary.activation.activated_hosts, []);
+    assert.deepEqual(repeated.summary.activation.already_active_hosts, f.hosts);
+    assert.deepEqual(repeated.calls.map(call => call.operation), ['verify', 'verify', 'activate', 'activate']);
+
+    writeFileSync(damaged, 'corrupted after activation');
+    const drift = f.invoke();
+    assert.equal(drift.status, 1, drift.stderr + drift.stdout);
+    assert.equal(drift.summary.activation.status, 'blocked');
+    assert.ok(drift.calls.every(call => call.operation === 'verify'), 'already-active pointers cannot bypass fresh hashes');
+    writeFileSync(damaged, f.payloads[1]);
+
+    const rollback = f.invoke({ checksums: f.oldChecksums, pin: f.oldPin, directory: f.previous,
+      expect: ['--expect-current', f.directory] });
+    assert.equal(rollback.status, 0, rollback.stderr + rollback.stdout);
+    assert.deepEqual(rollback.summary.activation.activated_hosts, f.hosts);
+    for (const host of f.hosts) {
+      assert.equal(f.target(host), f.local(host, f.previous));
+      assert.deepEqual(readFileSync(join(f.local(host, f.link), f.names[0])), f.oldPayloads[0]);
+    }
+  });
+
+test('activation CLI preserves unexpected targets and stops after a failed or uncertain switch',
+  { skip: process.platform === 'win32', timeout: 90000 }, async () => {
+    const f = await activationCliFixture();
+    f.replaceCurrent('first', f.local('first', '/srv/releases/unexpected'));
+    const conflict = f.invoke();
+    assert.equal(conflict.status, 1, conflict.stderr + conflict.stdout);
+    assert.equal(conflict.summary.activation.status, 'partial');
+    assert.deepEqual(conflict.calls.filter(call => call.operation === 'activate').map(call => call.host), ['first']);
+    assert.deepEqual(conflict.summary.activation.unstarted_hosts, ['second']);
+    assert.equal(f.target('first'), f.local('first', '/srv/releases/unexpected'));
+    assert.equal(f.target('second'), f.local('second', f.previous));
+    f.replaceCurrent('first', f.local('first', f.previous));
+
+    const changed = f.invoke({ mode: 'corrupt' });
+    assert.equal(changed.status, 1, changed.stderr + changed.stdout);
+    assert.deepEqual(changed.calls.map(call => call.operation), ['verify', 'verify', 'activate']);
+    for (const host of f.hosts) assert.equal(f.target(host), f.local(host, f.previous));
+    writeFileSync(join(f.local('first', f.directory), f.names[1]), f.payloads[1]);
+
+    const disconnected = f.invoke({ mode: 'disconnect' });
+    assert.equal(disconnected.status, 1, disconnected.stderr + disconnected.stdout);
+    assert.equal(disconnected.summary.activation.status, 'partial');
+    assert.deepEqual(disconnected.summary.activation.uncertain_hosts, ['first']);
+    assert.deepEqual(disconnected.summary.activation.unstarted_hosts, ['second']);
+    assert.deepEqual(disconnected.calls.filter(call => call.operation === 'activate').map(call => call.host), ['first']);
+    assert.equal(f.target('first'), f.local('first', f.directory), 'publication can survive an SSH disconnect');
+    assert.equal(f.target('second'), f.local('second', f.previous));
+
+    const recovered = f.invoke();
+    assert.equal(recovered.status, 0, recovered.stderr + recovered.stdout);
+    assert.deepEqual(recovered.summary.activation.already_active_hosts, ['first']);
+    assert.deepEqual(recovered.summary.activation.activated_hosts, ['second']);
+
+    for (const host of f.hosts) f.replaceCurrent(host, 'releases/previous-build');
+    const relative = f.invoke({ expect: ['--expect-current', 'releases/previous-build'] });
+    assert.equal(relative.status, 0, relative.stderr + relative.stdout);
+    assert.deepEqual(relative.summary.activation.activated_hosts, f.hosts);
+    for (const host of f.hosts) f.replaceCurrent(host, null);
+    const firstDeployment = f.invoke({ expect: ['--expect-absent'] });
+    assert.equal(firstDeployment.status, 0, firstDeployment.stderr + firstDeployment.stdout);
+    assert.deepEqual(firstDeployment.summary.activation.activated_hosts, f.hosts);
+  });
+
+test('activation CLI rejects success receipts that disagree with the verified target or byte count',
+  { skip: process.platform === 'win32', timeout: 60000 }, async () => {
+    for (const mode of ['receipt-target', 'receipt-bytes']) {
+      const f = await activationCliFixture();
+      const result = f.invoke({ mode });
+      assert.equal(result.status, 1, result.stderr + result.stdout);
+      assert.equal(result.summary.activation.status, 'partial');
+      assert.deepEqual(result.summary.activation.activated_hosts, []);
+      assert.deepEqual(result.summary.activation.uncertain_hosts, ['first']);
+      assert.deepEqual(result.summary.activation.unstarted_hosts, ['second']);
+      assert.deepEqual(result.calls.filter(call => call.operation === 'activate').map(call => call.host), ['first']);
+      assert.equal(f.target('first'), f.local('first', f.directory), 'the fixture changed only evidence after publication');
+      assert.equal(f.target('second'), f.local('second', f.previous));
+      const reconciled = f.invoke();
+      assert.equal(reconciled.status, 0, reconciled.stderr + reconciled.stdout);
+      assert.deepEqual(reconciled.summary.activation.already_active_hosts, ['first']);
+      assert.deepEqual(reconciled.summary.activation.activated_hosts, ['second']);
+    }
+  });
+
+test('cancelling activation drains the real SSH helper waiting for its publication lock',
+  { skip: process.platform !== 'linux', timeout: 30000 }, async () => {
+    const { spawn } = await import('node:child_process');
+    const { existsSync } = await import('node:fs');
+    const f = await activationCliFixture();
+    const marker = join(f.root, 'activation-blocked.json');
+    const controller = spawn(process.execPath, f.args(), {
+      stdio: ['ignore', 'pipe', 'pipe'], env: f.env({ mode: 'stall' }),
+    });
+    let stdout = '', stderr = '';
+    controller.stdout.on('data', chunk => { stdout += chunk; });
+    controller.stderr.on('data', chunk => { stderr += chunk; });
+    const completion = new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        controller.kill('SIGKILL');
+        reject(new Error('activation controller did not finish within 20 seconds'));
+      }, 20000);
+      controller.on('error', error => { clearTimeout(deadline); reject(error); });
+      controller.on('close', (code, signal) => { clearTimeout(deadline); resolve({ code, signal }); });
+    });
+    const running = pid => {
+      try { return !/^\d+ \(.*\) Z /.test(readFileSync('/proc/' + pid + '/stat', 'utf8')); }
+      catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+    };
+    try {
+      const deadline = Date.now() + 10000;
+      while (!existsSync(marker)) {
+        assert.ok(Date.now() < deadline, 'activation helper did not reach its lock wait ' + stderr);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const children = JSON.parse(readFileSync(marker, 'utf8'));
+      assert.ok(running(children.ssh) && running(children.helper), 'real remote-helper processes must be live');
+      controller.kill('SIGTERM');
+      const result = await completion;
+      assert.deepEqual(result, { code: 1, signal: null }, stderr + stdout);
+      const summary = JSON.parse(stdout.trim().split('\n').at(-1));
+      assert.equal(summary.activation.status, 'cancelled');
+      assert.deepEqual(summary.activation.unstarted_hosts, ['second']);
+      assert.deepEqual(f.calls().filter(call => call.operation === 'activate').map(call => call.host), ['first']);
+      assert.equal(f.target('second'), f.local('second', f.previous));
+      assert.equal(running(children.ssh), false, 'SSH fixture must retire before controller completion');
+      assert.equal(running(children.helper), false, 'blocked publication helper must retire before controller completion');
+    } finally {
+      controller.kill('SIGKILL');
+      await completion.catch(() => {});
     }
   });
