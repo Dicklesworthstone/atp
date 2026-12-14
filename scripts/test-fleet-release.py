@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -129,7 +130,10 @@ class ReleaseVerification(unittest.TestCase):
         with mock.patch.object(release.os, "open", side_effect=opened):
             with mock.patch.object(release.os, "close", side_effect=closed):
                 report = release.verify(self.request_for(contents))
+                prepared = release.prepare({**self.request_for(contents), "operation": "prepare",
+                                            "file_modes": [0o755, None]})
         self.assertEqual(report["status"], "verified")
+        self.assertEqual(prepared["status"], "verified")
         self.assertLessEqual(peak, 3, "tree depth must not consume one descriptor per ancestor")
         self.assertEqual(descriptors, set())
 
@@ -240,6 +244,217 @@ class ReleaseVerification(unittest.TestCase):
         process = self.invoke(payload=payload.encode())
         self.assertNotEqual(process.returncode, 0)
         self.assertIn(b"duplicate JSON field", process.stderr)
+
+    def test_cli_prepares_and_binds_selected_modes_through_verification_and_activation(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        first.chmod(0o400)
+        second.chmod(0o640)
+        modes = [0o755, None]
+        digest = hashlib.sha256(b"[493,null]").hexdigest()
+        process = self.invoke({**self.request, "operation": "prepare", "file_modes": modes})
+        self.assertEqual(process.returncode, 0, process.stderr.decode())
+        prepared = json.loads(process.stdout)
+        self.assertEqual(prepared["status"], "verified")
+        self.assertEqual(prepared["operation"], "prepare")
+        self.assertEqual(prepared["file_modes_sha256"], digest)
+        self.assertEqual(prepared["modes_changed"], 1)
+        self.assertEqual([row["mode"] for row in prepared["results"]], [0o755, 0o640])
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (first, second)], [0o755, 0o640])
+        self.assertEqual([path.read_bytes() for path in (first, second)], [data for _, data in self.contents])
+        verified = release.verify({**self.request, "file_modes": modes})
+        self.assertEqual((verified["status"], verified["operation"], verified["file_modes_sha256"]),
+                         ("verified", "verify", digest))
+        activated = release.activate(self.activation_request(file_modes=modes))
+        self.assertEqual((activated["status"], activated["operation"], activated["file_modes_sha256"]),
+                         ("activated", "activate", digest))
+        self.assertEqual(os.readlink(self.root / "current"), str(self.directory))
+
+    def test_permission_policy_validation_finishes_before_filesystem_access(self):
+        bad_policies = [None, [], [None, None], [0o644], [0o644, None, None],
+                        ["0644", None], [True, None], [0o666, None], [0o4755, None],
+                        [0o333, None], [-1, None], [0, None], {"mode": 0o644}]
+        for policy in bad_policies:
+            with self.subTest(policy=policy):
+                with mock.patch.object(release.os, "open", side_effect=AssertionError("filesystem touched")):
+                    with self.assertRaises(ValueError):
+                        release.prepare({**self.request, "operation": "prepare", "file_modes": policy})
+                    with self.assertRaises(ValueError):
+                        release.verify({**self.request, "file_modes": policy})
+        with mock.patch.object(release.os, "open", side_effect=AssertionError("filesystem touched")):
+            with self.assertRaisesRegex(ValueError, "requires file_modes"):
+                release.prepare({**self.request, "operation": "prepare"})
+
+    def test_prepare_is_idempotent_and_syncs_only_selected_files_on_every_retry(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        first.chmod(0o400)
+        second.chmod(0o640)
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, None]}
+        original_sync = os.fsync
+        synced = []
+
+        def sync(descriptor):
+            synced.append(os.fstat(descriptor).st_ino)
+            return original_sync(descriptor)
+
+        with mock.patch.object(release.os, "fsync", side_effect=sync):
+            self.assertEqual(release.prepare(request)["modes_changed"], 1)
+            with mock.patch.object(release.os, "fchmod", side_effect=AssertionError("redundant chmod")):
+                self.assertEqual(release.prepare(request)["modes_changed"], 0)
+        self.assertEqual(synced, [first.stat().st_ino] * 2)
+        self.assertEqual(stat.S_IMODE(second.stat().st_mode), 0o640)
+
+    def test_incomplete_content_blocks_all_permission_changes(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        second.write_bytes(b"corrupted release")
+        first.chmod(0o400)
+        second.chmod(0o400)
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, 0o755]}
+        with mock.patch.object(release.os, "fchmod", side_effect=AssertionError("premature chmod")):
+            with self.assertRaisesRegex(ValueError, "incomplete before permission preparation"):
+                release.prepare(request)
+            second.rename(self.root / "missing-second")
+            with self.assertRaisesRegex(ValueError, "incomplete before permission preparation"):
+                release.prepare(request)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o400)
+
+    def test_hardlink_preflight_refuses_the_entire_mutation_before_changing_any_mode(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        for path in (first, second):
+            path.chmod(0o400)
+        alias = self.root / "outside-alias"
+        os.link(second, alias)
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, 0o755]}
+        with mock.patch.object(release.os, "fchmod", side_effect=AssertionError("hardlink preflight was late")):
+            with self.assertRaisesRegex(ValueError, "hardlink aliases"):
+                release.prepare(request)
+            # An alias needs no mutation when its requested mode already agrees.
+            report = release.prepare({**request, "file_modes": [0o400, 0o400]})
+        self.assertEqual(report["modes_changed"], 0)
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (first, second, alias)], [0o400] * 3)
+
+    def test_apply_failure_leaves_no_success_receipt_and_a_retry_completes_remaining_modes(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        for path in (first, second):
+            path.chmod(0o400)
+        second_inode = second.stat().st_ino
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, 0o755]}
+        original_chmod = os.fchmod
+
+        def fail_second(descriptor, mode):
+            if os.fstat(descriptor).st_ino == second_inode:
+                raise OSError("injected chmod failure")
+            original_chmod(descriptor, mode)
+
+        with mock.patch.object(release.os, "fchmod", side_effect=fail_second):
+            with self.assertRaisesRegex(OSError, "injected chmod failure"):
+                release.prepare(request)
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (first, second)], [0o644, 0o400])
+        with self.assertRaisesRegex(ValueError, "release is incomplete"):
+            release.activate(self.activation_request(file_modes=request["file_modes"]))
+        self.assertFalse(os.path.lexists(self.root / "current"))
+        recovered = release.prepare(request)
+        self.assertEqual((recovered["status"], recovered["modes_changed"]), ("verified", 1))
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (first, second)], [0o644, 0o755])
+
+    def test_content_changed_during_chmod_is_rehashed_before_success(self):
+        first = self.directory / self.contents[0][0]
+        first.chmod(0o400)
+        before = first.stat()
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, None]}
+        original_chmod = os.fchmod
+
+        def chmod_and_corrupt(descriptor, mode):
+            original_chmod(descriptor, mode)
+            first.write_bytes(b"x" * before.st_size)
+            os.utime(first, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        with mock.patch.object(release.os, "fchmod", side_effect=chmod_and_corrupt):
+            with self.assertRaisesRegex(ValueError, "SHA-256 does not match"):
+                release.prepare(request)
+        self.assertEqual(first.stat().st_size, before.st_size)
+        self.assertEqual(first.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_unselected_file_mutation_during_preparation_invalidates_the_release(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        first.chmod(0o400)
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, None]}
+        original_chmod = os.fchmod
+
+        def chmod_and_corrupt_unselected(descriptor, mode):
+            original_chmod(descriptor, mode)
+            second.write_bytes(b"changed unselected content")
+
+        with mock.patch.object(release.os, "fchmod", side_effect=chmod_and_corrupt_unselected):
+            with self.assertRaisesRegex(ValueError, "incomplete after permission preparation"):
+                release.prepare(request)
+
+    def test_retained_file_descriptor_does_not_chmod_a_replaced_parent_tree(self):
+        branch = self.directory / "branch"
+        branch.mkdir()
+        (branch / "payload").write_bytes(b"payload")
+        (branch / "payload").chmod(0o400)
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        (replacement / "payload").write_bytes(b"payload")
+        (replacement / "payload").chmod(0o400)
+        original = self.root / "original"
+        request = {**self.request_for([("branch/payload", b"payload")]),
+                   "operation": "prepare", "file_modes": [0o644]}
+        original_chmod = os.fchmod
+
+        def swap_then_chmod(descriptor, mode):
+            branch.rename(original)
+            replacement.rename(branch)
+            original_chmod(descriptor, mode)
+
+        with mock.patch.object(release.os, "fchmod", side_effect=swap_then_chmod):
+            with self.assertRaisesRegex(ValueError, "incomplete after permission preparation"):
+                release.prepare(request)
+        self.assertEqual(stat.S_IMODE((original / "payload").stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE((branch / "payload").stat().st_mode), 0o400)
+
+    def test_prepare_sync_failure_is_not_success_and_retry_syncs_the_already_correct_mode(self):
+        first = self.directory / self.contents[0][0]
+        first.chmod(0o400)
+        request = {**self.request, "operation": "prepare", "file_modes": [0o644, None]}
+        with mock.patch.object(release.os, "fsync", side_effect=OSError("injected mode sync failure")):
+            with self.assertRaisesRegex(OSError, "mode sync failure"):
+                release.prepare(request)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o644)
+        with mock.patch.object(release.os, "fsync", wraps=os.fsync) as sync:
+            recovered = release.prepare(request)
+        self.assertEqual((recovered["status"], recovered["modes_changed"]), ("verified", 0))
+        self.assertEqual(sync.call_count, 1)
+
+    def test_verify_and_activate_only_report_mode_mismatch_without_fixing_it(self):
+        first = self.directory / self.contents[0][0]
+        first.chmod(0o400)
+        request = {**self.request, "file_modes": [0o755, None]}
+        with mock.patch.object(release.os, "fchmod", side_effect=AssertionError("read-only mode changed")):
+            report = release.verify(request)
+            with self.assertRaisesRegex(ValueError, "file mode 0400 does not match requested 0755"):
+                release.activate(self.activation_request(file_modes=request["file_modes"]))
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual([row["status"] for row in report["results"]], ["failed", "verified"])
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o400)
+        self.assertFalse(os.path.lexists(self.root / "current"))
+
+    def test_mode_drift_after_activation_hashing_prevents_the_pointer_switch(self):
+        first, second = [self.directory / name for name, _ in self.contents]
+        first.chmod(0o755)
+        second.chmod(0o644)
+        request = self.activation_request(file_modes=[0o755, 0o644])
+        original_symlink = os.symlink
+
+        def create_then_drift(*args, **kwargs):
+            original_symlink(*args, **kwargs)
+            first.chmod(0o600)
+
+        with mock.patch.object(release.os, "symlink", side_effect=create_then_drift):
+            with self.assertRaisesRegex(ValueError, "release changed before activation"):
+                release.activate(request)
+        self.assertFalse(os.path.lexists(self.root / "current"))
+        self.assertEqual(list(self.root.glob(".atp-activate-*.tmp")), [])
 
     def test_growth_during_read_never_passes_verification_or_byte_limit(self):
         target = self.directory / self.contents[0][0]

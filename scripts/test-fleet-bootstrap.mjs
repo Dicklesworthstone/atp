@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
-import { access, appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, mkdir, mkdtemp, open, readFile, readdir, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -13,6 +13,11 @@ import { bootstrapCommand, parseReport, prepareSnapshot, removeSnapshot,
 
 const posix = { skip: process.platform === 'win32' };
 const sha256 = data => createHash('sha256').update(data).digest('hex');
+
+const fileStates = paths => Promise.all(paths.map(async path => {
+  const info = await stat(path, { bigint: true });
+  return { mode: Number(info.mode & 0o7777n), dev: info.dev, ino: info.ino, ctimeNs: info.ctimeNs };
+}));
 
 async function fixture(run, fakeSsh = true) {
   const directory = await mkdtemp(join(tmpdir(), 'atp-bootstrap-test-'));
@@ -477,8 +482,13 @@ const args = process.argv.slice(2), log = row => fs.appendFileSync(path.join(pro
 if (args[0] === '__receive') {
   const bytes = fs.readFileSync(0);
   fs.mkdirSync(path.dirname(args[1]), {recursive:true});
-  fs.writeFileSync(args[1], bytes);
-  log({type:'receive', file:args[1], bytes:bytes.length});
+  // Model native staged publication and immutable source permissions. The
+  // fixture's host aliases share one filesystem, including parallel seeds.
+  const staged = path.join(path.dirname(args[1]), '.fixture-receive-' + process.pid);
+  fs.writeFileSync(staged, bytes, {flag:'wx', mode:0o400});
+  fs.chmodSync(staged, 0o400);
+  fs.renameSync(staged, args[1]);
+  log({type:'receive', file:args[1], bytes:bytes.length, mode:fs.statSync(args[1]).mode & 0o7777});
 } else if (args[0] === '__bond-descriptor') {
   assert.deepEqual(args.slice(1, 5), ['--rq-auth-key-stdin', '--max-bytes', process.env.TEST_MAX_BYTES, '--']);
   const key = fs.readFileSync(0, 'utf8');
@@ -501,7 +511,8 @@ if (args[0] === '__receive') {
     };
     const invoke = async (args, { mode = 'success', file, digest, maxBytes, sourceRate, timeout = 10000 } = {}) => {
       const before = (await events()).length;
-      const result = spawnSync(process.execPath, [script, '--local-atp', localAtp, '--atp', remoteAtp,
+      const localSender = args.includes('--source') || args.includes('--source-dir') ? ['--local-atp', localAtp] : [];
+      const result = spawnSync(process.execPath, [script, ...localSender, '--atp', remoteAtp,
         '--timeout', '5', ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...args], {
         encoding: 'utf8', timeout,
         env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
@@ -676,7 +687,10 @@ test('the checksums CLI distributes nested files with repeated basenames, reuses
       const sent = await rollout(manifest, 0, [3, 0, 0, 0]);
       assert.deepEqual(sent.sort(), [...destinations].sort());
       assert.deepEqual(await Promise.all(destinations.map(file => readFile(file))), payloads);
+      assert.deepEqual((await fileStates(destinations)).map(row => row.mode), [0o400, 0o400, 0o400],
+        'without a mode policy, native snapshot permissions remain unchanged');
       assert.deepEqual(await rollout(manifest, 0, [0, 3, 0, 0]), []);
+      await chmod(destinations[0], 0o600);
       await writeFile(destinations[0], 'local change');
       assert.deepEqual(await rollout(manifest, 1, [0, 2, 1, 0], [destinations[0]]), []);
       assert.equal(await readFile(destinations[0], 'utf8'), 'local change');
@@ -712,5 +726,138 @@ test('the checksums CLI rejects redirected, non-directory and missing source par
         await assert.rejects(access(join(remote, name)), { code: 'ENOENT' });
       }
       assert.deepEqual(await readFile(join(outside, 'payload')), data);
+    });
+  });
+
+test('the checksums CLI prepares nested file modes, activates an executable release and checks modes read-only',
+  { ...posix, timeout: 60000 }, async () => {
+    await sourceCliFixture(async ({ directory, remote, invoke }) => {
+      const sourceDir = join(directory, 'published release'), checksums = join(directory, 'SHA256SUMS');
+      const names = ['README.txt', 'bin/application', 'private/application', 'share/application'];
+      const payloads = [Buffer.from('release instructions\n'),
+        Buffer.from("#!/bin/sh\nprintf 'application-ready\\n'\n"),
+        Buffer.from('private application settings\n'), Buffer.from('shared application data\n')];
+      const destinations = names.map(name => join(remote, name));
+      for (const [index, name] of names.entries()) {
+        const file = join(sourceDir, name);
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, payloads[index], { mode: 0o600 });
+      }
+      await writeFile(checksums, names.map((name, index) => sha256(payloads[index]) + '  ' + name + '\n').join(''));
+      const release = ['--checksums', checksums, '--dest', remote];
+      const policy = ['--file-mode', '0644', '--path-mode', '0755:bin/application',
+        '--path-mode', '0600:private/application'];
+      const expectedModes = [0o644, 0o755, 0o600, 0o644], current = join(directory, 'current release');
+      const uploaded = await invoke([...release, '--source-dir', sourceDir, '--controller-only', ...policy,
+        '--activate', current, '--expect-absent', 'edge'], { timeout: 25000 });
+      assert.equal(uploaded.status, 0, uploaded.stderr + uploaded.stdout);
+      assert.deepEqual(uploaded.summary.permissions.prepared_hosts, ['edge']);
+      assert.equal(uploaded.summary.permissions.status, 'complete');
+      assert.deepEqual(uploaded.summary.activation.activated_hosts, ['edge']);
+      assert.equal(uploaded.summary.activation.status, 'complete');
+      assert.equal(await readlink(current), remote);
+      assert.deepEqual((await fileStates(destinations)).map(row => row.mode), expectedModes);
+      assert.deepEqual(await Promise.all(destinations.map(file => readFile(file))), payloads);
+      assert.deepEqual(uploaded.events.filter(row => row.type === 'receive').map(row => row.mode),
+        [0o400, 0o400, 0o400, 0o400], 'all uploads retain the immutable snapshot mode until preparation');
+      const executed = spawnSync(destinations[1], [], { encoding: 'utf8', timeout: 2000 });
+      assert.equal(executed.status, 0, executed.stderr);
+      assert.equal(executed.stdout, 'application-ready\n');
+
+      const beforeCheck = await fileStates(destinations);
+      const verified = await invoke([...release, ...policy, '--verify-only', 'edge']);
+      assert.equal(verified.status, 0, verified.stderr + verified.stdout);
+      assert.deepEqual(verified.summary.complete_hosts, ['edge']);
+      const receipt = verified.rows.find(row => row.stage === 'verify').receipt;
+      assert.deepEqual(receipt.results.map(row => row.mode), expectedModes);
+      assert.deepEqual(await fileStates(destinations), beforeCheck, 'verification must not chmod matching files');
+      assert.ok(!verified.events.some(row => ['send', 'receive'].includes(row.type)));
+
+      await chmod(destinations[1], 0o644);
+      const mismatched = await fileStates(destinations), next = join(directory, 'another current release');
+      const refused = await invoke([...release, ...policy, '--verify-only', 'edge']);
+      assert.equal(refused.status, 1, refused.stderr + refused.stdout);
+      assert.deepEqual(refused.summary.failed_files, [destinations[1]]);
+      assert.deepEqual(await fileStates(destinations), mismatched, 'verify-only must report a mode mismatch without repairing it');
+      const blocked = await invoke([...release, ...policy, '--activate-only', '--activate', next, '--expect-absent', 'edge']);
+      assert.equal(blocked.status, 1, blocked.stderr + blocked.stdout);
+      assert.equal(blocked.summary.activation.status, 'blocked');
+      assert.deepEqual(await fileStates(destinations), mismatched, 'activate-only must not repair mismatched modes');
+      await assert.rejects(access(next), { code: 'ENOENT' });
+      assert.equal(await readlink(current), remote);
+
+      await chmod(destinations[1], 0o755);
+      const ready = await fileStates(destinations);
+      const activated = await invoke([...release, ...policy, '--activate-only', '--activate', next, '--expect-absent', 'edge']);
+      assert.equal(activated.status, 0, activated.stderr + activated.stdout);
+      assert.equal(activated.summary.activation.status, 'complete');
+      assert.equal(await readlink(next), remote);
+      assert.deepEqual(await fileStates(destinations), ready, 'activation checks permissions without changing artifact metadata');
+      assert.ok(!activated.events.some(row => ['send', 'receive'].includes(row.type)));
+    });
+  });
+
+test('the checksums CLI changes only selected path modes and preserves permissions without a policy',
+  { ...posix, timeout: 30000 }, async () => {
+    await sourceCliFixture(async ({ directory, remote, invoke }) => {
+      const sourceDir = join(directory, 'source'), checksums = join(directory, 'SHA256SUMS');
+      const names = ['bin/application', 'private/application', 'share/application'];
+      const destinations = names.map(name => join(remote, name)), initialModes = [0o400, 0o600, 0o640];
+      const payloads = names.map(name => Buffer.from('contents for ' + name + '\n'));
+      for (const [index, name] of names.entries()) {
+        for (const root of [sourceDir, remote]) {
+          const file = join(root, name);
+          await mkdir(dirname(file), { recursive: true });
+          await writeFile(file, payloads[index]);
+        }
+        await chmod(destinations[index], initialModes[index]);
+      }
+      await writeFile(checksums, names.map((name, index) => sha256(payloads[index]) + '  ' + name + '\n').join(''));
+      const release = ['--checksums', checksums, '--dest', remote, '--source-dir', sourceDir, '--controller-only'];
+      const before = await fileStates(destinations);
+      const prepared = await invoke([...release, '--path-mode', '0755:bin/application', 'edge'], { timeout: 15000 });
+      assert.equal(prepared.status, 0, prepared.stderr + prepared.stdout);
+      const after = await fileStates(destinations);
+      assert.deepEqual(after.map(row => row.mode), [0o755, 0o600, 0o640]);
+      assert.deepEqual(after.slice(1), before.slice(1), 'same basenames in other directories must remain untouched');
+      assert.ok(!prepared.events.some(row => ['send', 'receive'].includes(row.type)), 'verified bytes need no upload to apply a mode');
+
+      await chmod(destinations[0], 0o700);
+      const unconfigured = await fileStates(destinations);
+      const reused = await invoke([...release, 'edge'], { timeout: 15000 });
+      assert.equal(reused.status, 0, reused.stderr + reused.stdout);
+      assert.deepEqual(await fileStates(destinations), unconfigured, 'omitting mode flags must preserve existing permissions');
+      assert.ok(!reused.events.some(row => ['send', 'receive'].includes(row.type)));
+    });
+  });
+
+test('the checksums CLI never changes modes or activates a release with corrupted content',
+  { ...posix, timeout: 30000 }, async () => {
+    await sourceCliFixture(async ({ directory, remote, invoke }) => {
+      const sourceDir = join(directory, 'source'), checksums = join(directory, 'SHA256SUMS');
+      const names = ['bin/application', 'private/application'], payloads = [Buffer.from('application\n'), Buffer.from('settings\n')];
+      const destinations = names.map(name => join(remote, name)), corrupted = Buffer.from('corrupted deployed settings\n');
+      for (const [index, name] of names.entries()) {
+        for (const root of [sourceDir, remote]) {
+          const file = join(root, name);
+          await mkdir(dirname(file), { recursive: true });
+          await writeFile(file, root === remote && index === 1 ? corrupted : payloads[index]);
+        }
+        await chmod(destinations[index], 0o400);
+      }
+      await writeFile(checksums, names.map((name, index) => sha256(payloads[index]) + '  ' + name + '\n').join(''));
+      const before = await fileStates(destinations), current = join(directory, 'current');
+      const failed = await invoke(['--checksums', checksums, '--dest', remote, '--source-dir', sourceDir,
+        '--controller-only', '--file-mode', '0644', '--path-mode', '0755:bin/application',
+        '--activate', current, '--expect-absent', 'edge'], { timeout: 15000 });
+      assert.equal(failed.status, 1, failed.stderr + failed.stdout);
+      assert.equal(failed.summary.permissions.status, 'blocked');
+      assert.equal(failed.summary.activation.status, 'blocked');
+      assert.deepEqual(failed.summary.failed_files, [destinations[1]]);
+      assert.deepEqual(await fileStates(destinations), before, 'even a valid earlier file must not receive its requested mode');
+      assert.deepEqual(await readFile(destinations[0]), payloads[0]);
+      assert.deepEqual(await readFile(destinations[1]), corrupted, 'conflicting content must not be overwritten');
+      assert.ok(!failed.events.some(row => ['send', 'receive'].includes(row.type)));
+      await assert.rejects(access(current), { code: 'ENOENT' });
     });
   });

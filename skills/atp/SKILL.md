@@ -234,6 +234,18 @@ list with `--checksums-sha256 HEX` from a trusted release record. Use
 files and fail on missing content. Check `complete_hosts` and
 `incomplete_hosts` for the requested targets.
 
+For deployable permissions, add `--file-mode 0644` and repeat
+`--path-mode 0755:bin/app` or `--path-mode 0600:config/private.json` for
+exact listed paths. Omit the default to change only selected paths. Use
+ordinary owner-readable octal modes without world-write or special bits.
+Preparation starts after all file placements succeed, verifies the entire
+release before chmod, and rejects changed files with multiple hard links.
+Check `permissions.status` and `complete_hosts` before consuming a release.
+Repeat the same mode flags with `--verify-only` or `--activate-only` to
+check permissions without repairing them; `--inventory` excludes mode
+flags. After interrupted preparation, ensure remote work is idle and
+rerun distribution to finish the policy before activation.
+
 After interruption, first ensure remote transfers have stopped, then rerun
 the same list with `--resume`. This requires Python 3 on recipients. Fresh
 read-only inspection skips exact matching regular files and admits those hosts

@@ -1222,6 +1222,63 @@ A normal `--inventory` scan treats
 missing files as expected. After ensuring remote writers have stopped,
 repeat the distribution command to reuse completed files.
 
+### Set executable and private file permissions
+
+SHA256SUMS pins file contents. Specify permission bits explicitly when
+deploying executable programs or files that need different access rules.
+Use `--file-mode OCTAL` as a default for every listed file and repeat
+`--path-mode OCTAL:RELATIVE_PATH` for individual overrides.
+
+```bash
+release=(--checksums ./dist/SHA256SUMS --checksums-sha256 "$LIST_SHA256"
+         --dest /srv/app/releases/v42)
+modes=(--file-mode 0644 --path-mode 0755:bin/app
+       --path-mode 0600:config/private.json)
+hosts=(deploy@edge1 deploy@edge2 deploy@edge3)
+
+node skills/atp/scripts/fleet-seed.mjs "${release[@]}" "${modes[@]}" \
+  --source-dir ./dist --activate /srv/app/current \
+  --expect-current /srv/app/releases/v41 "${hosts[@]}"
+
+# Check the same content and permission policy without repairing anything.
+node skills/atp/scripts/fleet-seed.mjs "${release[@]}" "${modes[@]}" \
+  --verify-only "${hosts[@]}"
+```
+
+Override paths must identify an exact listed file, with one optional `./`
+prefix. Omit `--file-mode` to change only individually selected paths.
+Modes accept three octal digits or a leading zero, retain owner-read
+permission, and exclude world-write and special permission bits. The
+policy covers regular files; directory access, ownership and ACLs follow
+the destination's existing setup. Use `--verify-only` to inspect a mode
+policy; the per-artifact `--inventory` scan does not accept mode options.
+
+The controller starts permission preparation only after every file
+placement succeeds on all deployment targets, including locally supplied
+seed hosts. Each host verifies the entire release before changing any
+mode, checks every proposed change first, and refuses to change a file
+with multiple hard links. It applies modes through verified open file
+descriptors, rehashes changed files, syncs selected files, and rechecks
+file and directory identities. The controller's private source snapshot
+stays read-only throughout transfer.
+
+`--verify-only` and `--activate-only` check the requested modes without
+applying them. Activation performs a fresh content and permission check
+on every host before any switch, then verifies again under the host's
+activation lock. Keep the same mode options when verifying or activating
+a prepared release. Each proof and the final summary include
+`file_modes_sha256`, identifying the ordered policy alongside the checksum
+list's digest.
+
+The summary's `permissions` section reports `prepared_hosts`,
+`failed_hosts`, `unstarted_hosts`, and a completion status. Transfer counts
+continue to describe file copies; `complete_hosts` additionally requires
+successful permission preparation. A failure or cancellation produces a
+nonzero exit and blocks activation. Permission changes are per file, so
+an interrupted preparation can leave some requested modes applied. After
+confirming remote work has stopped, rerun the distribution command to
+revalidate content and finish the policy; already-correct modes are reused.
+
 ### Activate or roll back a complete release
 
 Add `--activate /srv/app/current` to switch a symlink after distributing a

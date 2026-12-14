@@ -1275,12 +1275,14 @@ test('release verification binds the exact list and requires a live match on eac
 });
 
 function releaseReceipt(plan, request, outcome = () => ({ status: 'verified', bytes: 80 })) {
-  const results = plan.entries.map(entry => ({ ...entry, ...outcome(entry) }));
+  const results = plan.entries.map((entry, index) => ({ ...entry,
+    ...(plan.fileModes ? { mode: plan.fileModes[index] ?? 0o400 } : {}), ...outcome(entry) }));
   const verified = results.filter(row => row.status === 'verified');
   return JSON.stringify({ event: 'atp_fleet_release_verified', version: 1,
     status: verified.length === results.length ? 'verified' : 'incomplete',
     directory: request.directory, canonical_directory: request.directory,
     checksums_sha256: plan.digest, nonce: request.nonce,
+    ...(plan.fileModes ? { operation: request.operation, file_modes_sha256: plan.fileModesDigest } : {}),
     files: results.length, verified_files: verified.length, missing: results.filter(row => row.status === 'missing').length,
     failed: results.filter(row => row.status === 'failed').length,
     bytes: verified.reduce((sum, row) => sum + row.bytes, 0), results });
@@ -1350,8 +1352,147 @@ function activationReceipt(plan, request, extra = {}) {
   return JSON.stringify({ event: 'atp_fleet_activation', version: 1, status: 'activated',
     directory: request.directory, link: request.link, previous_target: request.expected_current,
     target: request.expected_target ?? request.directory, checksums_sha256: plan.digest, files: plan.entries.length,
-    bytes: request.expected_bytes ?? plan.entries.length * 80, nonce: request.nonce, published: true, durable: true, ...extra });
+    bytes: request.expected_bytes ?? plan.entries.length * 80, nonce: request.nonce, published: true, durable: true,
+    ...(plan.fileModes ? { operation: request.operation, file_modes_sha256: plan.fileModesDigest } : {}), ...extra });
 }
+
+test('file permission policies validate defaults and exact per-path overrides before work', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'atp-mode-policy-'));
+  const checksums = join(root, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  ./bin/app\n' + digest + '  config/private.json\n' + digest + '  assets/app\n');
+  const options = { checksums, dest: '/srv/v2', verifyOnly: true };
+  const plan = await releasePlan({ ...options, fileMode: '644',
+    pathMode: ['0755:./bin/app', '600:config/private.json'] }, ['edge']);
+  assert.deepEqual(plan.fileModes, [0o755, 0o600, 0o644]);
+  assert.equal(plan.fileModesDigest, createHash('sha256').update('[493,384,420]').digest('hex'));
+  const partial = await releasePlan({ ...options, pathMode: '0750:bin/app' }, ['edge']);
+  assert.deepEqual(partial.fileModes, [0o750, null, null]);
+  for (const fileMode of ['0000', '4444', '4755', '0777', '0022', 'u+x', '64', '00644', ' 644', 420, true, null]) {
+    await assert.rejects(releasePlan({ ...options, fileMode }, ['edge']), /mode/);
+  }
+  for (const pathMode of [[], 493, ['0755'], ['0755:missing'], ['0755:BIN/app'],
+    ['0755:bin/app', '0750:./bin/app'], ['0755:../app'], ['0755:/bin/app'], ['0755:bin/app:stream']]) {
+    await assert.rejects(releasePlan({ ...options, pathMode }, ['edge']));
+  }
+  await assert.rejects(releasePlan({ ...options, verifyOnly: false, inventory: true, fileMode: '644' }, ['edge']), /inventory/);
+});
+
+test('mode-aware verification and activation receipts bind the exact policy and operation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'atp-mode-receipt-'));
+  const checksums = join(root, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  bin/app\n' + digest + '  config/private.json\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/v2', pathMode: '0755:bin/app',
+    activate: '/srv/current', expectAbsent: true }, ['edge']);
+  const request = { directory: '/srv/v2', nonce: 'c'.repeat(64), operation: 'verify', file_modes: plan.fileModes };
+  const good = releaseReceipt(plan, request);
+  assert.equal(verifiedReleaseReceipt(good, plan, request.nonce).status, 'verified');
+  for (const mutate of [
+    row => { delete row.operation; }, row => { row.operation = 'prepare'; },
+    row => { delete row.file_modes_sha256; }, row => { row.file_modes_sha256 = digest; },
+    row => { row.results[0].mode = 0o644; }, row => { delete row.results[1].mode; },
+    row => { row.results[1].mode = true; }, row => { row.results[1].mode = -1; },
+    row => { row.results[1].mode = 0o10000; },
+  ]) {
+    const row = JSON.parse(good);
+    mutate(row);
+    assert.throws(() => verifiedReleaseReceipt(JSON.stringify(row), plan, request.nonce));
+  }
+  const prepare = { ...request, operation: 'prepare' };
+  assert.equal(verifiedReleaseReceipt(releaseReceipt(plan, prepare), plan, request.nonce, 'prepare').status, 'verified');
+  assert.throws(() => verifiedReleaseReceipt(good, plan, request.nonce, 'prepare'));
+  const activate = { ...request, operation: 'activate', link: '/srv/current', expected_current: null,
+    expected_target: '/srv/v2', expected_bytes: 160 };
+  assert.equal(verifiedActivationReceipt(activationReceipt(plan, activate), plan, activate).status, 'activated');
+  for (const extra of [{ operation: 'verify' }, { operation: undefined },
+    { file_modes_sha256: digest }, { file_modes_sha256: undefined }]) {
+    assert.throws(() => verifiedActivationReceipt(activationReceipt(plan, activate, extra), plan, activate));
+  }
+});
+
+test('permission preparation covers seeds and recipients before fresh verification and activation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'atp-mode-order-'));
+  const checksums = join(root, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  bin/app\n' + digest + '  config/private.json\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/v2', sourceDir: root, seed: 'origin',
+    fileMode: '0644', pathMode: '0755:bin/app', activate: '/srv/current', expectAbsent: true }, ['east', 'west']);
+  for (const failure of [undefined, 'placement', 'prepare', 'policy', 'verify']) {
+    const stages = [], inspected = new Set(), rows = [];
+    const summary = await distributeRelease(plan, () => assert.fail('already present files must not pull'),
+      row => rows.push(row), undefined, {
+        prepare: async () => ({ bytes: 80 }), cleanup: async () => {},
+        probe: async (config, host) => {
+          inspected.add(host + ':' + config.file);
+          if (failure === 'placement' && host === 'west') throw new Error('unavailable file');
+          return descriptor(config);
+        },
+        send: () => assert.fail('already present files must not upload'),
+        release: async (config, host, request) => {
+          stages.push([host, request.operation]);
+          assert.deepEqual(request.file_modes, [0o755, 0o644]);
+          assert.equal(inspected.size, 6);
+          if (request.operation === 'prepare') {
+            if (failure === 'prepare' && host === 'east') throw new Error('permissions interrupted after possible chmod');
+            if (failure === 'policy' && host === 'east') {
+              return releaseReceipt({ ...config, fileModesDigest: digest }, request);
+            }
+          } else if (request.operation === 'verify') {
+            assert.equal(stages.filter(([, operation]) => operation === 'prepare').length, 3);
+            if (failure === 'verify' && host === 'east') return releaseReceipt(config, request, () => ({ status: 'failed', error: 'mode changed' }));
+          } else {
+            assert.equal(request.operation, 'activate');
+            assert.equal(stages.filter(([, operation]) => operation === 'verify').length, 3);
+            return activationReceipt(config, request);
+          }
+          return releaseReceipt(config, request);
+        },
+      });
+    assert.equal(summary.file_modes_sha256, plan.fileModesDigest);
+    if (!failure) {
+      assert.equal(summary.permissions.status, 'complete');
+      assert.deepEqual(summary.permissions.prepared_hosts, ['origin', 'east', 'west']);
+      assert.deepEqual(summary.complete_hosts, ['origin', 'east', 'west']);
+      assert.equal(summary.activation.status, 'complete');
+      assert.equal(rows.filter(row => row.stage === 'prepare').length, 3);
+    } else {
+      assert.equal(summary.activation.status, 'blocked');
+      assert.equal(stages.some(([, operation]) => operation === 'activate'), false);
+      if (failure === 'placement') {
+        assert.deepEqual(stages, []);
+        assert.equal(summary.permissions.status, 'blocked');
+        assert.deepEqual(summary.complete_hosts, []);
+      } else if (failure === 'prepare' || failure === 'policy') {
+        assert.equal(summary.permissions.status, 'partial');
+        assert.deepEqual(summary.permissions.failed_hosts, ['east']);
+        assert.deepEqual(summary.complete_hosts, ['origin', 'west']);
+        assert.equal(stages.some(([, operation]) => operation === 'verify'), false);
+      } else assert.deepEqual(summary.incomplete_hosts, ['east']);
+    }
+  }
+});
+
+test('cancelling permission preparation drains active work and never activates', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'atp-mode-cancel-'));
+  const checksums = join(root, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  app\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/v2', fileMode: '0644', jobs: '1',
+    activate: '/srv/current', expectAbsent: true }, ['a', 'b', 'c']);
+  const controller = new AbortController(), started = [];
+  const summary = await distributeRelease(plan, () => assert.fail('no pulls'), row => {
+    if (row.stage === 'prepare') controller.abort();
+  }, controller.signal, {
+    probe: async config => descriptor(config),
+    release: async (config, host, request) => {
+      started.push(host);
+      assert.equal(request.operation, 'prepare');
+      return releaseReceipt(config, request);
+    },
+  });
+  assert.deepEqual(started, ['a']);
+  assert.equal(summary.permissions.status, 'cancelled');
+  assert.deepEqual(summary.permissions.prepared_hosts, ['a']);
+  assert.deepEqual(summary.permissions.unstarted_hosts, ['b', 'c']);
+  assert.equal(summary.activation.status, 'cancelled');
+});
 
 test('release activation validates explicit intent and binds every publication receipt', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'atp-activation-args-'));

@@ -1,4 +1,4 @@
-"""Verify and activate a checksum release using a bounded SSH request on stdin."""
+"""Verify, prepare permissions, and activate a checksum release over SSH stdin."""
 
 import base64
 import binascii
@@ -51,12 +51,14 @@ def portable_name_key(name):
 def validate_request(request):
     fields = {"version", "operation", "directory", "checksums_base64",
               "checksums_sha256", "max_bytes", "nonce"}
+    if isinstance(request, dict) and "file_modes" in request:
+        fields.add("file_modes")
     if isinstance(request, dict) and request.get("operation") == "activate":
         fields.update(("link", "expected_current", "expected_target", "expected_bytes"))
     if not isinstance(request, dict) or set(request) != fields:
         raise ValueError("expected one complete release verification request")
     if (type(request["version"]) is not int or request["version"] != 1
-            or request["operation"] not in ("verify", "activate")):
+            or request["operation"] not in ("verify", "prepare", "activate")):
         raise ValueError("unsupported release verification request")
     if not valid_directory(request["directory"]):
         raise ValueError("directory must be an absolute POSIX path without dot components")
@@ -133,7 +135,25 @@ def validate_request(request):
         entries.append({"name": name, "sha256": digest.lower()})
     if not entries:
         raise ValueError("checksum manifest contains no files")
+    if "file_modes" in request:
+        modes = request["file_modes"]
+        if (not isinstance(modes, list) or len(modes) != len(entries)
+                or not any(mode is not None for mode in modes)):
+            raise ValueError("file_modes must select at least one mode in checksum manifest order")
+        for mode in modes:
+            if mode is not None and (type(mode) is not int or not 0 <= mode <= 0o777
+                                     or not mode & 0o400 or mode & 0o002):
+                raise ValueError("file_modes require owner-readable permission bits without special or world-write bits")
+    elif request["operation"] == "prepare":
+        raise ValueError("permission preparation requires file_modes")
     return entries
+
+
+def policy_evidence(request):
+    if "file_modes" not in request:
+        return {}
+    encoded = json.dumps(request["file_modes"], separators=(",", ":")).encode("ascii")
+    return {"operation": request["operation"], "file_modes_sha256": hashlib.sha256(encoded).hexdigest()}
 
 
 def identity(info):
@@ -192,39 +212,55 @@ def entry_parent(directory_fd, name, directories, remember):
             os.close(parent_fd)
 
 
-def verify_entry(directory_fd, entry, max_bytes, directories):
+@contextmanager
+def entry_file(directory_fd, entry, directories, remember):
     descriptor = None
     try:
-        with entry_parent(directory_fd, entry["name"], directories, remember=True) as parent_fd:
+        with entry_parent(directory_fd, entry["name"], directories, remember=remember) as parent_fd:
             descriptor = os.open(entry["name"].rsplit("/", 1)[-1],
                                  os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
                                  | getattr(os, "O_CLOEXEC", 0), dir_fd=parent_fd)
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError("checksum destination is not a regular file")
-        if before.st_size > max_bytes:
-            raise ValueError("file exceeds max_bytes " + str(max_bytes))
-        digest, size = hashlib.sha256(), 0
-        while True:
-            block = os.read(descriptor, min(CHUNK_BYTES, max_bytes - size + 1))
-            if not block:
-                break
-            size += len(block)
-            if size > max_bytes:
-                raise ValueError("file grew beyond max_bytes while verifying")
-            digest.update(block)
-        if size != before.st_size or identity(before) != identity(os.fstat(descriptor)):
-            raise ValueError("file changed while verifying")
-        if digest.hexdigest() != entry["sha256"]:
-            raise ValueError("file SHA-256 does not match the pinned artifact")
-        return {**entry, "status": "verified", "bytes": size}, identity(before)
+        yield descriptor
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def verify_open_file(descriptor, entry, max_bytes, expected_mode=None, report_mode=False):
+    before = os.fstat(descriptor)
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("checksum destination is not a regular file")
+    if before.st_size > max_bytes:
+        raise ValueError("file exceeds max_bytes " + str(max_bytes))
+    digest, size = hashlib.sha256(), 0
+    while True:
+        block = os.read(descriptor, min(CHUNK_BYTES, max_bytes - size + 1))
+        if not block:
+            break
+        size += len(block)
+        if size > max_bytes:
+            raise ValueError("file grew beyond max_bytes while verifying")
+        digest.update(block)
+    if size != before.st_size or identity(before) != identity(os.fstat(descriptor)):
+        raise ValueError("file changed while verifying")
+    if digest.hexdigest() != entry["sha256"]:
+        raise ValueError("file SHA-256 does not match the pinned artifact")
+    mode = stat.S_IMODE(before.st_mode)
+    if expected_mode is not None and mode != expected_mode:
+        raise ValueError("file mode " + format(mode, "04o")
+                         + " does not match requested " + format(expected_mode, "04o"))
+    return ({**entry, "status": "verified", "bytes": size,
+             **({"mode": mode} if report_mode else {})}, identity(before))
+
+
+def verify_entry(directory_fd, entry, max_bytes, directories, expected_mode=None, report_mode=False):
+    try:
+        with entry_file(directory_fd, entry, directories, remember=True) as descriptor:
+            return verify_open_file(descriptor, entry, max_bytes, expected_mode, report_mode)
     except FileNotFoundError:
         return {**entry, "status": "missing"}, None
     except (OSError, ValueError) as error:
         return {**entry, "status": "failed", "error": detail(error)}, None
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
 
 
 def check_observations(directory_fd, entries, observations, results):
@@ -246,10 +282,13 @@ def check_observations(directory_fd, entries, observations, results):
             results[index] = {**entries[index], "status": "failed", "error": detail(error)}
 
 
-def verify_directory(request, entries, directory_fd):
+def verify_directory(request, entries, directory_fd, enforce_modes=True):
     results, files, directories = [], [], {}
-    for entry in entries:
-        result, observed = verify_entry(directory_fd, entry, request["max_bytes"], directories)
+    modes = request.get("file_modes")
+    for index, entry in enumerate(entries):
+        expected_mode = modes[index] if modes is not None and enforce_modes else None
+        result, observed = verify_entry(directory_fd, entry, request["max_bytes"], directories,
+                                        expected_mode, modes is not None)
         results.append(result)
         files.append(observed)
     observations = (files, directories)
@@ -288,15 +327,88 @@ def verification_report(request, entries, results, canonical):
             "files": len(entries), "verified_files": len(verified),
             "missing": sum(row["status"] == "missing" for row in results),
             "failed": sum(row["status"] == "failed" for row in results),
-            "bytes": size, "nonce": request["nonce"], "results": results}
+            "bytes": size, "nonce": request["nonce"], "results": results, **policy_evidence(request)}
 
 
 def verify(request):
     entries = validate_request(request)
     if request["operation"] != "verify":
-        raise ValueError("verification cannot activate a release")
+        raise ValueError("verification requires an explicit verify operation")
     results, canonical = verify_release(request, entries)
     return verification_report(request, entries, results, canonical)
+
+
+def require_complete(results, stage):
+    for row in results:
+        if row["status"] != "verified":
+            raise ValueError("release is incomplete " + stage + " at " + row["name"]
+                             + ": " + row.get("error", row["status"]))
+
+
+def check_mode_candidate(descriptor, observed, mode):
+    current = os.fstat(descriptor)
+    if identity(current) != observed:
+        raise ValueError("file changed before permission preparation")
+    if stat.S_IMODE(current.st_mode) != mode and current.st_nlink != 1:
+        raise ValueError("permission changes require a file without hardlink aliases")
+    return current
+
+
+def prepare(request):
+    entries = validate_request(request)
+    if request["operation"] != "prepare":
+        raise ValueError("permission preparation requires an explicit prepare operation")
+    directory_fd = None
+    try:
+        directory_fd = os.open(request["directory"], directory_flags())
+        canonical = os.path.realpath(request["directory"])
+        check_directory(canonical, directory_fd)
+        results, observations = verify_directory(request, entries, directory_fd, enforce_modes=False)
+        require_complete(results, "before permission preparation")
+        files, directories = observations
+        modes = request["file_modes"]
+
+        # Check every needed change before the first chmod. A hardlink late in
+        # the manifest must not leave earlier files partially prepared. Keep
+        # descriptors bounded by reopening and comparing the recorded inode.
+        for index, mode in enumerate(modes):
+            if mode is not None and mode != results[index]["mode"]:
+                with entry_file(directory_fd, entries[index], directories, remember=False) as descriptor:
+                    check_mode_candidate(descriptor, files[index], mode)
+        check_observations(directory_fd, entries, observations, results)
+        require_complete(results, "before permission preparation")
+        check_directory(request["directory"], directory_fd)
+        check_directory(canonical, directory_fd)
+
+        changed = 0
+        for index, mode in enumerate(modes):
+            if mode is None:
+                continue
+            with entry_file(directory_fd, entries[index], directories, remember=False) as descriptor:
+                current = check_mode_candidate(descriptor, files[index], mode)
+                if stat.S_IMODE(current.st_mode) != mode:
+                    os.fchmod(descriptor, mode)
+                    # chmod changes ctime. Hash the same retained inode again
+                    # before replacing its observation; refreshing metadata
+                    # alone could conceal a concurrent content modification.
+                    result, observed = verify_open_file(descriptor, entries[index], request["max_bytes"],
+                                                        mode, report_mode=True)
+                    if os.fstat(descriptor).st_nlink != 1:
+                        raise ValueError("file gained a hardlink alias during permission preparation")
+                    results[index], files[index] = result, observed
+                    changed += 1
+                # Sync even already-correct selected files. A previous attempt
+                # may have changed the mode and lost its receipt before fsync.
+                os.fsync(descriptor)
+
+        check_observations(directory_fd, entries, observations, results)
+        require_complete(results, "after permission preparation")
+        check_directory(request["directory"], directory_fd)
+        check_directory(canonical, directory_fd)
+        return {**verification_report(request, entries, results, canonical), "modes_changed": changed}
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
 
 
 def current_target(parent_fd, name):
@@ -371,7 +483,8 @@ def activate(request):
                   "directory": request["directory"], "link": request["link"],
                   "previous_target": previous, "target": target,
                   "checksums_sha256": request["checksums_sha256"], "files": len(entries),
-                  "bytes": verified["bytes"], "nonce": request["nonce"], "published": True, "durable": True}
+                  "bytes": verified["bytes"], "nonce": request["nonce"], "published": True, "durable": True,
+                  **policy_evidence(request)}
         if previous != target:
             for _attempt in range(16):
                 candidate = ".atp-activate-" + secrets.token_hex(16) + ".tmp"
@@ -442,7 +555,9 @@ def main():
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError("release request exceeds 16 MiB")
     request = json.loads(payload.decode("utf-8", "strict"), object_pairs_hook=unique_object)
-    report = activate(request) if isinstance(request, dict) and request.get("operation") == "activate" else verify(request)
+    operation = request.get("operation") if isinstance(request, dict) else None
+    action = {"activate": activate, "prepare": prepare}.get(operation, verify)
+    report = action(request)
     print(json.dumps(report, ensure_ascii=False, separators=(",", ":")), flush=True)
 
 

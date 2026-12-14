@@ -6,7 +6,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { bootstrapCommand, parseMaxBytes, parseReport, prepareSnapshot, readChecksums, removeSnapshot,
+import { bootstrapCommand, checksumPath, parseMaxBytes, parseReport, prepareSnapshot, readChecksums, removeSnapshot,
   verifiedBootstrapReceipt } from './fleet-bootstrap.mjs';
 
 // A detached supervisor remains the process-group leader until it has stopped
@@ -662,9 +662,11 @@ export async function distribute(config, pull, emit, signal, probe = runProbe, b
 
 const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--uploads-per-donor N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--max-bytes BYTES] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]
 
---checksums SHA256SUMS --dest /srv/release [--source-dir DIR] HOST... distributes a release in list order. Supply a trusted sha256sum file of basenames instead of --file, --sha256 and --source. The controller inspects each artifact independently and reuses verified copies. Add --inventory for a read-only scan without --source-dir.
+--checksums SHA256SUMS --dest /srv/release [--source-dir DIR] HOST... distributes a release in list order. Supply a trusted sha256sum file of relative POSIX paths instead of --file, --sha256 and --source. The controller inspects each artifact independently and reuses verified copies. Add --inventory for a read-only scan without --source-dir.
 
 --checksums-sha256 HEX verifies the checksum list itself against a trusted digest before contacting any hosts. Use --verify-only with --checksums for a read-only check that fails if any requested file is missing or rejected. The release summary identifies complete and incomplete hosts.
+
+--file-mode OCTAL sets permissions for every listed file after all placements succeed. Repeat --path-mode OCTAL:RELATIVE_PATH for individual overrides; without a default, other files are unchanged. Modes must retain owner-read, exclude world-write and contain only ordinary permission bits. These options require --checksums and exclude --inventory. --verify-only and --activate-only check requested modes without changing them. Activation rechecks both bytes and modes.
 
 --activate /srv/current switches each host's symlink to the verified release after every host passes a fresh whole-release check. Require either --expect-current TARGET (the exact existing symlink text, including relative targets) or --expect-absent. Add --activate-only to verify and switch an already distributed release without transferring files. These options require --checksums and exclude --inventory and --verify-only. Each switch is atomic on its host. Failed or uncertain activation stops new switches and never triggers automatic rollback.
 
@@ -883,6 +885,43 @@ function unsuccessful(result) {
     || result.error || result.cleanup_error);
 }
 
+function parseFileMode(value) {
+  if (typeof value !== 'string' || !/^0?[0-7]{3}$/.test(value)) {
+    throw new Error('file modes require three octal digits, optionally prefixed by 0');
+  }
+  const mode = Number.parseInt(value, 8);
+  if (!(mode & 0o400) || (mode & 0o002)) {
+    throw new Error('file modes must retain owner-read permission and exclude world-write');
+  }
+  return mode;
+}
+
+function releaseModes(options, entries) {
+  if (options.fileMode === undefined && options.pathMode === undefined) return {};
+  if (options.inventory) throw new Error('file mode policies exclude --inventory; use --verify-only to check modes');
+  const defaultMode = options.fileMode === undefined ? null : parseFileMode(options.fileMode);
+  const fileModes = entries.map(() => defaultMode);
+  const positions = new Map(entries.map((entry, index) => [entry.name, index]));
+  const seen = new Set();
+  const overrides = options.pathMode === undefined ? []
+    : typeof options.pathMode === 'string' ? [options.pathMode] : options.pathMode;
+  if (!Array.isArray(overrides)) throw new Error('--path-mode requires OCTAL:RELATIVE_PATH');
+  for (const value of overrides) {
+    if (typeof value !== 'string' || value.indexOf(':') === -1) {
+      throw new Error('--path-mode requires OCTAL:RELATIVE_PATH');
+    }
+    const split = value.indexOf(':'), mode = parseFileMode(value.slice(0, split));
+    const name = checksumPath(value.slice(split + 1));
+    if (!positions.has(name) || seen.has(name)) {
+      throw new Error('--path-mode must name each selected checksum path exactly once');
+    }
+    seen.add(name);
+    fileModes[positions.get(name)] = mode;
+  }
+  if (fileModes.every(mode => mode === null)) throw new Error('file mode policy must select at least one listed file');
+  return { fileModes, fileModesDigest: createHash('sha256').update(JSON.stringify(fileModes)).digest('hex') };
+}
+
 // All rows share one host policy. Validate it once, before touching a
 // remote. Do not expand a potentially large files × hosts matrix in memory.
 export async function releasePlan(options, recipients) {
@@ -913,6 +952,7 @@ export async function releasePlan(options, recipients) {
     throw new Error('--activate-only, --expect-current and --expect-absent require --activate');
   }
   const { entries, digest, bytes } = await readChecksums(checksums);
+  const modes = releaseModes(options, entries);
   if (options.checksumsSha256 !== undefined && (!/^[a-f0-9]{64}$/i.test(options.checksumsSha256)
       || options.checksumsSha256.toLowerCase() !== digest)) {
     throw new Error('checksum list does not match --checksums-sha256');
@@ -933,7 +973,7 @@ export async function releasePlan(options, recipients) {
   config.releaseRoot = dest;
   config.sourceRoot = root;
   return { config, entries, digest, prefix, root, checksumsBase64: bytes.toString('base64'),
-    verifyOnly: options.verifyOnly ?? false, activateOnly: options.activateOnly ?? false, activation };
+    verifyOnly: options.verifyOnly ?? false, activateOnly: options.activateOnly ?? false, activation, ...modes };
 }
 
 function absolutePath(path) {
@@ -957,6 +997,7 @@ function releaseRequest(plan, operation = 'verify', verified) {
   return { version: 1, operation, directory: plan.prefix === '/' ? '/' : plan.prefix.slice(0, -1),
     checksums_base64: plan.checksumsBase64, checksums_sha256: plan.digest,
     max_bytes: plan.config.maxBytes, nonce: randomBytes(32).toString('hex'),
+    ...(plan.fileModes ? { file_modes: plan.fileModes } : {}),
     ...(operation === 'activate' ? { ...plan.activation,
       expected_target: verified.directory, expected_bytes: verified.bytes } : {}) };
 }
@@ -980,12 +1021,18 @@ async function runRelease(plan, recipient, request, signal) {
   }
 }
 
-export function verifiedReleaseReceipt(output, plan, nonce) {
+function matchesModePolicy(report, plan, operation) {
+  return plan.fileModes ? report.file_modes_sha256 === plan.fileModesDigest && report.operation === operation
+    : report.file_modes_sha256 === undefined && report.operation === undefined;
+}
+
+export function verifiedReleaseReceipt(output, plan, nonce, operation = 'verify') {
   const report = parseReport(output);
   const directory = plan.prefix === '/' ? '/' : plan.prefix.slice(0, -1);
   if (!consistentSuccess(report) || report.event !== 'atp_fleet_release_verified'
       || report.version !== 1 || report.nonce !== nonce || report.directory !== directory
       || !absolutePath(report.canonical_directory)
+      || !matchesModePolicy(report, plan, operation)
       || report.checksums_sha256 !== plan.digest || report.files !== plan.entries.length
       || !Array.isArray(report.results) || report.results.length !== plan.entries.length) {
     throw new Error('release verification does not match the requested manifest, directory and inspection');
@@ -998,6 +1045,10 @@ export function verifiedReleaseReceipt(output, plan, nonce) {
     }
     if (row.status === 'verified' && consistentSuccess(row)
         && Number.isSafeInteger(row.bytes) && row.bytes >= 0 && row.bytes <= plan.config.maxBytes) {
+      if (plan.fileModes && (!Number.isInteger(row.mode) || row.mode < 0 || row.mode > 0o7777
+          || (plan.fileModes[index] !== null && row.mode !== plan.fileModes[index]))) {
+        throw new Error('release verification does not prove the requested file permissions');
+      }
       verified++;
       bytes += row.bytes;
     } else if (row.status === 'missing' && !Object.hasOwn(row, 'bytes') && !row.error) missing++;
@@ -1013,23 +1064,24 @@ export function verifiedReleaseReceipt(output, plan, nonce) {
   return report;
 }
 
-export async function verifyRelease(plan, emit, signal, operations = {}) {
+export async function verifyRelease(plan, emit, signal, operations = {}, operation = 'verify') {
   const { config, entries, prefix, digest } = plan;
   const controller = new AbortController();
   const workersSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   const hosts = config.recipients, complete = new Set(), failedFiles = new Set(), active = new Map();
   const verifiedReleases = new Map();
   const summary = { event: 'atp_fleet_release_complete', checksums_sha256: digest, files: entries.length,
-    mode: 'verify', files_started: 0, failed_files: [], committed: 0, already_present: 0,
-    controller_committed: 0, failed: 0, missing: 0, unstarted: 0 };
+    mode: operation, files_started: 0, failed_files: [], committed: 0, already_present: 0,
+    controller_committed: 0, failed: 0, missing: 0, unstarted: 0,
+    ...(plan.fileModes ? { file_modes_sha256: plan.fileModesDigest } : {}) };
   let next = 0;
   try {
     while (next < hosts.length || active.size) {
       while (!workersSignal.aborted && next < hosts.length && active.size < config.jobs) {
-        const recipient = hosts[next++], request = releaseRequest(plan);
+        const recipient = hosts[next++], request = releaseRequest(plan, operation);
         active.set(recipient, Promise.resolve().then(() =>
           (operations.release ?? runRelease)(plan, recipient, request, workersSignal))
-          .then(output => ({ recipient, receipt: verifiedReleaseReceipt(output, plan, request.nonce) }),
+          .then(output => ({ recipient, receipt: verifiedReleaseReceipt(output, plan, request.nonce, operation) }),
             error => ({ recipient, error: String(error?.message || error) }))
           .catch(error => ({ recipient, error: String(error?.message || error) })));
       }
@@ -1053,7 +1105,7 @@ export async function verifyRelease(plan, emit, signal, operations = {}) {
         summary.failed += entries.length;
         for (const entry of entries) failedFiles.add(prefix + entry.name);
       }
-      emit({ event: 'atp_fleet_release_recipient', stage: 'verify', recipient: result.recipient,
+      emit({ event: 'atp_fleet_release_recipient', stage: operation, recipient: result.recipient,
         status: receipt?.status ?? 'failed', ...(receipt ? { receipt } : { error: result.error }) });
     }
   } finally {
@@ -1077,6 +1129,7 @@ export function verifiedActivationReceipt(output, plan, request) {
   const report = parseReport(output);
   if (!report || typeof report !== 'object' || report.event !== 'atp_fleet_activation'
       || report.version !== 1 || report.nonce !== request.nonce || report.directory !== request.directory
+      || !matchesModePolicy(report, plan, 'activate')
       || report.checksums_sha256 !== plan.digest || report.files !== plan.entries.length
       || report.link !== plan.activation.link || !absolutePath(report.target) || report.target === '/'
       || report.target !== request.expected_target || report.bytes !== request.expected_bytes
@@ -1188,6 +1241,31 @@ export async function activateRelease(plan, summary, emit, signal, operations = 
   return summary;
 }
 
+async function prepareReleaseModes(plan, summary, emit, signal, operations) {
+  const hosts = releaseTargets(plan);
+  summary.file_modes_sha256 = plan.fileModesDigest;
+  const permissions = { status: 'blocked', prepared_hosts: [], failed_hosts: [], unstarted_hosts: [...hosts] };
+  summary.permissions = permissions;
+  if (summary.failed_files.length || summary.failed || summary.unstarted || summary.files_unstarted
+      || summary.incomplete_hosts.length || signal?.aborted) {
+    permissions.reason = 'every file placement must succeed before preparing file permissions';
+    if (signal?.aborted) permissions.status = 'cancelled';
+    summary.complete_hosts = [];
+    summary.incomplete_hosts = [...hosts];
+    return;
+  }
+  const prepared = await verifyRelease({ ...plan, config: { ...plan.config, recipients: hosts } },
+    emit, signal, operations, 'prepare');
+  permissions.prepared_hosts = prepared.complete_hosts;
+  permissions.unstarted_hosts = prepared.unstarted_hosts;
+  const unstarted = new Set(prepared.unstarted_hosts);
+  permissions.failed_hosts = prepared.incomplete_hosts.filter(host => !unstarted.has(host));
+  permissions.status = signal?.aborted ? 'cancelled' : prepared.incomplete_hosts.length ? 'partial' : 'complete';
+  summary.complete_hosts = prepared.complete_hosts;
+  summary.incomplete_hosts = prepared.incomplete_hosts;
+  summary.failed_files = [...new Set([...summary.failed_files, ...prepared.failed_files])];
+}
+
 export async function distributeRelease(plan, pull, emit, signal, operations) {
   if (plan.verifyOnly) return verifyRelease(plan, emit, signal, operations);
   if (plan.activateOnly) {
@@ -1246,6 +1324,7 @@ export async function distributeRelease(plan, pull, emit, signal, operations) {
   if (summary.files_unstarted) complete.clear();
   summary.complete_hosts = [...complete];
   summary.incomplete_hosts = targets.filter(host => !complete.has(host));
+  if (plan.fileModes) await prepareReleaseModes(plan, summary, emit, signal, operations);
   return plan.activation ? activateRelease(plan, summary, emit, signal, operations) : summary;
 }
 
@@ -1254,6 +1333,7 @@ async function main() {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
     checksums: { type: 'string' }, dest: { type: 'string' }, 'source-dir': { type: 'string' },
     'checksums-sha256': { type: 'string' }, 'verify-only': { type: 'boolean' },
+    'file-mode': { type: 'string' }, 'path-mode': { type: 'string', multiple: true },
     activate: { type: 'string' }, 'activate-only': { type: 'boolean' },
     'expect-current': { type: 'string' }, 'expect-absent': { type: 'boolean' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
@@ -1277,6 +1357,7 @@ async function main() {
   }
   const options = { ...values, sourceDir: values['source-dir'], donorsPerTransfer: values['donors-per-transfer'],
     checksumsSha256: values['checksums-sha256'], verifyOnly: values['verify-only'],
+    fileMode: values['file-mode'], pathMode: values['path-mode'],
     activateOnly: values['activate-only'], expectCurrent: values['expect-current'], expectAbsent: values['expect-absent'],
     uploadsPerDonor: values['uploads-per-donor'],
     allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
@@ -1285,6 +1366,7 @@ async function main() {
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] };
   if (options.checksums === undefined && (options.sourceDir !== undefined || options.dest !== undefined
       || options.verifyOnly || options.checksumsSha256 !== undefined || options.activate !== undefined
+      || options.fileMode !== undefined || options.pathMode !== undefined
       || options.activateOnly || options.expectCurrent !== undefined || options.expectAbsent)) {
     throw new Error('release directory, verification and activation options require --checksums');
   }
@@ -1300,6 +1382,7 @@ async function main() {
       print(result);
       if (result.failed_files.length || result.files_unstarted || controller.signal.aborted
           || (plan.verifyOnly && result.incomplete_hosts.length)
+          || (result.permissions && result.permissions.status !== 'complete')
           || (result.activation && result.activation.status !== 'complete')) process.exitCode = 1;
     } else {
       const config = fleetOptions(options, positionals);
