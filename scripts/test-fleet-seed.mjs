@@ -1180,6 +1180,9 @@ test('release inventory and delivery rediscover donors independently for each ch
   const scan = await distributeRelease(inventory, () => assert.fail('inventory cannot transfer'),
     row => rows.push(row), undefined, { probe });
   assert.deepEqual([scan.files, scan.missing, scan.already_present, scan.committed], [2, 4, 2, 0]);
+  assert.deepEqual(scan.complete_hosts, []);
+  assert.deepEqual(scan.incomplete_hosts, hosts);
+  assert.deepEqual(scan.failed_files, [], 'missing files are normal in read-only inventory');
   assert.equal(scan.checksums_sha256, createHash('sha256').update(readFileSync(checksums)).digest('hex'));
   assert.deepEqual(rows.filter(r => r.donors).map(r => r.donors), [['red'], ['blue']]);
 
@@ -1197,6 +1200,71 @@ test('release inventory and delivery rediscover donors independently for each ch
   assert.deepEqual(pulls[0], ['/srv/build/first.bin', 'red', 'cold']);
   assert.deepEqual(pulls[2], ['/srv/build/second.bin', 'blue', 'cold']);
   assert.deepEqual(summary.failed_files, []);
+  assert.deepEqual(summary.complete_hosts, hosts);
+  assert.deepEqual(summary.incomplete_hosts, []);
+});
+
+test('release verification binds the exact list and requires a live match on each host for every file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-certify-'));
+  const checksums = join(dir, 'SHA256SUMS'), dest = '/release';
+  const list = digest + '  first\n' + digest + '  second\n';
+  writeFileSync(checksums, list);
+  const checksumsSha256 = createHash('sha256').update(list).digest('hex').toUpperCase();
+  const flags = { dest, checksums, checksumsSha256, verifyOnly: true };
+  const hosts = ['good', 'partial', 'stale', 'ready'];
+  for (const invalid of [{ inventory: true }, { sourceDir: dir }, { discover: true },
+    { seed: 'peer' }, { checksumsSha256: 'x' }, { checksumsSha256: digest }]) {
+    await assert.rejects(releasePlan({ ...flags, ...invalid }, hosts));
+  }
+  const plan = await releasePlan(flags, hosts);
+  const seen = [];
+  const result = await distributeRelease(plan, () => assert.fail('verification cannot pull'),
+    () => {}, undefined, {
+      probe: (cfg, host) => {
+        seen.push([cfg.file, host]);
+        if (host === 'partial' && cfg.file.endsWith('/first')) return missing(cfg);
+        if (host === 'stale' && cfg.file.endsWith('/second')) return descriptor({ ...cfg, sha256: 'c'.repeat(64) });
+        return descriptor(cfg);
+      },
+      send: () => assert.fail('verification cannot upload'),
+    });
+  assert.equal(seen.length, 8);
+  assert.equal(result.mode, 'verify');
+  assert.deepEqual(result.complete_hosts, ['good', 'ready']);
+  assert.deepEqual(result.incomplete_hosts, ['partial', 'stale']);
+  assert.deepEqual(result.failed_files, ['/release/first', '/release/second']);
+  assert.deepEqual([result.failed, result.already_present, result.missing], [1, 6, 1]);
+  writeFileSync(checksums, list.replaceAll('\n', '\r\n'));
+  await assert.rejects(releasePlan(flags, hosts), /--checksums-sha256/);
+});
+
+test('verify-only CLI rejects the wrong list before SSH and returns failure on missing content', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-verify-only-'));
+  const checksums = join(dir, 'SHA256SUMS'), calls = join(dir, 'calls');
+  const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+  const data = digest + '  missing.bin\n';
+  writeFileSync(checksums, data);
+  writeFileSync(calls, '');
+  writeFileSync(join(dir, 'ssh'), `#!/bin/sh
+set -eu
+while [ "$1" != -- ]; do shift; done
+shift
+echo "$1" >> "$CALLS"
+exec /bin/sh -c "$2"
+`, { mode: 0o700 });
+  const check = pin => spawnSync(process.execPath, [script, '--verify-only', '--checksums', checksums,
+    '--checksums-sha256', pin, '--dest', dir, 'edge'], {
+    encoding: 'utf8', timeout: 15000, env: { ...process.env, CALLS: calls, PATH: dir + ':' + process.env.PATH },
+  });
+  assert.equal(check(digest).status, 2);
+  assert.equal(readFileSync(calls, 'utf8'), '');
+  const result = check(createHash('sha256').update(data).digest('hex'));
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.equal(readFileSync(calls, 'utf8'), 'edge\n');
+  const summary = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(summary.incomplete_hosts, ['edge']);
+  assert.equal(summary.missing, 1);
+  assert.deepEqual(summary.failed_files, [join(dir, 'missing.bin')]);
 });
 
 test('a release validates every path and the complete checksum list before any work', async () => {
@@ -1204,10 +1272,14 @@ test('a release validates every path and the complete checksum list before any w
   const checksums = join(dir, 'SHA256SUMS'), dest = '/srv/releases';
   const plan = (extra = {}) => releasePlan({ checksums, dest, ...extra }, ['east']);
   for (const name of ['.', '..', '', '../escape', '/absolute', 'nested/file', 'a\\b', 'nul\x00x',
-    'bad\tname', 'x'.repeat(256), 'café', 'CAFE\u0301']) {
+    'bad\tname', 'x'.repeat(256), 'café', 'CAFE\u0301', 'data:stream', 'aux.log', 'COM¹',
+    'ending.', 'trailing ', '.ASUPERSYNC-atp-delta-v1', '.asupersync-atp-delta-package-1',
+    '.atp-staging-test', '.ATP-rq-staging-1', '.atp-quic-staging-1']) {
     writeFileSync(checksums, digest + '  café\n' + digest + '  ' + name + '\n');
     await assert.rejects(plan(), /checksum/);
   }
+  writeFileSync(checksums, digest + '  STRASSE.bin\n' + digest + '  straße.bin');
+  await assert.rejects(plan(), /duplicate checksum/);
   for (const content of ['', '  ', digest + ' one', 'invalid *name', Buffer.from([255, 254])]) {
     writeFileSync(checksums, content);
     await assert.rejects(plan());
@@ -1239,6 +1311,8 @@ test('a release stops after cleanup failure or cancellation and accounts for rem
       });
     assert.deepEqual(snapshots, [join(dir, 'one')]);
     assert.deepEqual(summary.failed_files, cancel ? [] : ['/one']);
+    assert.deepEqual(summary.complete_hosts, []);
+    assert.deepEqual(summary.incomplete_hosts, ['origin', 'a', 'b']);
     assert.deepEqual([summary.files_started, summary.files_unstarted, summary.already_present, summary.unstarted],
       [1, 2, 3, 6]);
   }

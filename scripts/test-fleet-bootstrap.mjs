@@ -497,6 +497,8 @@ test('the checksums CLI validates the whole release, reuses verified files and i
           return;
         }
         assert.equal(summary.event, 'atp_fleet_release_complete');
+        assert.deepEqual(summary.complete_hosts, failedFiles.length ? [] : ['edge']);
+        assert.deepEqual(summary.incomplete_hosts, failedFiles.length ? ['edge'] : []);
         assert.deepEqual([summary.files, summary.committed, summary.already_present,
           summary.failed, summary.unstarted], [2, ...counts]);
         assert.deepEqual(summary.failed_files, failedFiles);

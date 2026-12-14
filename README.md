@@ -1134,6 +1134,10 @@ hosts=(deploy@edge1 deploy@edge2 deploy@edge3)
 
 node skills/atp/scripts/fleet-seed.mjs "${release[@]}" --inventory "${hosts[@]}"
 node skills/atp/scripts/fleet-seed.mjs "${release[@]}" --source-dir ./dist "${hosts[@]}"
+
+# Obtain LIST_SHA256 independently from the trusted release record.
+node skills/atp/scripts/fleet-seed.mjs "${release[@]}" --verify-only \
+  --checksums-sha256 "$LIST_SHA256" "${hosts[@]}"
 ```
 
 The list replaces `--file` and `--sha256`. Supply `--source-dir` in place
@@ -1146,9 +1150,11 @@ The controller validates the entire UTF-8 list before contacting any host.
 Use one regular checksum file up to 8 MiB with standard unescaped GNU
 text or binary rows. Each filename must be a single basename of at most
 255 UTF-8 bytes. Absolute paths, path components, backslashes, control
-characters and duplicate destinations are rejected. The final
-`checksums_sha256` identifies the list used. Verify its provenance before
-running the command.
+characters, ATP staging and delta names, reserved device names and
+case-folding aliases are rejected. Use `--checksums-sha256 HEX` during
+distribution or verification to require a specific list before contacting
+any host. The digest covers the exact file bytes including line endings.
+The final `checksums_sha256` identifies the list used.
 
 Files run in list order. For each file the controller verifies the local
 snapshot if supplied and schedules up to `--jobs` concurrent recipients.
@@ -1160,8 +1166,13 @@ event identifies the destination file and its digest. The final
 further files. Any failure or unstarted work produces a nonzero exit.
 
 Publication is per file. Use a fresh versioned release directory and wait
-for a successful summary before switching consumers to it. After ensuring
-remote writers have stopped, repeat the command to reuse completed files.
+for a successful summary before switching consumers to it. The summary
+lists `complete_hosts` and `incomplete_hosts` based on the individual
+files verified during that run. To check a deployment again, `--verify-only`
+reads every destination afresh and exits unsuccessfully if even one file
+is missing, inaccessible or different. A normal `--inventory` scan treats
+missing files as expected. After ensuring remote writers have stopped,
+repeat the distribution command to reuse completed files.
 
 ### Prepare a piped upload for later delivery (Unix source builds)
 

@@ -631,6 +631,8 @@ const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/ar
 
 --checksums SHA256SUMS --dest /srv/release [--source-dir DIR] HOST... distributes a release in list order. Supply a trusted sha256sum file of basenames instead of --file, --sha256 and --source. The controller inspects each artifact independently and reuses verified copies. Add --inventory for a read-only scan without --source-dir.
 
+--checksums-sha256 HEX verifies the checksum list itself against a trusted digest before contacting any hosts. Use --verify-only with --checksums for a read-only check that fails if any requested file is missing or rejected. The release summary identifies complete and incomplete hosts.
+
 --source LOCALFILE without --seed inspects the listed hosts and creates only enough verified seeds to start the cascade. With --seed it prepares the named seeds first. Matching seed files are reused and conflicts fail. Requires a local ATP source build and Python 3 on inspected hosts. --local-atp selects the local executable and --atp selects remote ATP. Recipients may be omitted only with explicit seeds and --source.
 
 --controller-only with --source sends directly over SSH-stdio to every missing host, with no peer connections. Do not combine with --seed or peer transfer options.
@@ -849,7 +851,15 @@ export async function releasePlan(options, recipients) {
       || typeof dest !== 'string' || !dest.startsWith('/') || (dest !== '/' && dest.endsWith('/'))) {
     throw new Error('--checksums requires --dest /absolute/directory and excludes --file, --sha256 and --source');
   }
+  if (options.verifyOnly && (options.inventory || options.discover || options.controllerOnly
+      || options.seed !== undefined || options.resume || sourceDir !== undefined)) {
+    throw new Error('--verify-only requires a checksum list and a host list without transfer or inventory modes');
+  }
   const { entries, digest } = await readChecksums(checksums);
+  if (options.checksumsSha256 !== undefined && (!/^[a-f0-9]{64}$/i.test(options.checksumsSha256)
+      || options.checksumsSha256.toLowerCase() !== digest)) {
+    throw new Error('checksum list does not match --checksums-sha256');
+  }
   let root;
   if (sourceDir !== undefined) {
     if (!sourceDir || options.inventory) throw new Error('--source-dir requires a local directory and excludes --inventory');
@@ -858,16 +868,22 @@ export async function releasePlan(options, recipients) {
   }
   const prefix = dest === '/' ? '/' : dest + '/';
   const first = entries[0];
+  const inventory = options.inventory || options.verifyOnly || false;
   const config = fleetOptions({ ...options, file: prefix + first.name, sha256: first.sha256,
-    source: root && join(root, first.name),
-    discover: options.discover || (!options.inventory && !options.controllerOnly && options.seed === undefined),
+    source: root && join(root, first.name), inventory,
+    discover: options.discover || (!inventory && !options.controllerOnly && options.seed === undefined),
     resume: options.resume || options.seed !== undefined }, recipients);
-  return { config, entries, digest, prefix, root };
+  return { config, entries, digest, prefix, root, verifyOnly: options.verifyOnly ?? false };
 }
 
 export async function distributeRelease(plan, pull, emit, signal, operations) {
-  const { config, entries, digest, prefix, root } = plan;
+  const { config, entries, digest, prefix, root, verifyOnly } = plan;
+  // Existing seed aliases without a controller source are inputs, not
+  // destinations. A host must have positive evidence for every artifact.
+  const targets = root ? [...config.seeds, ...config.recipients] : config.recipients;
+  const complete = new Set(targets);
   const summary = { event: 'atp_fleet_release_complete', checksums_sha256: digest, files: entries.length,
+    mode: verifyOnly ? 'verify' : config.inventory ? 'inventory' : 'distribute',
     files_started: 0, failed_files: [], committed: 0, already_present: 0, controller_committed: 0,
     failed: 0, unstarted: 0, ...(config.inventory ? { missing: 0 } : {}) };
   // Finish one artifact before starting another. This preserves the global
@@ -876,11 +892,22 @@ export async function distributeRelease(plan, pull, emit, signal, operations) {
     if (signal?.aborted) break;
     summary.files_started++;
     const file = prefix + name;
-    const report = row => emit({ ...row, file, sha256 });
+    const verified = new Set();
+    const report = row => {
+      if (row.event === 'atp_fleet_recipient' && (row.receipt || row.status === 'already_present')) {
+        verified.add(row.recipient);
+      } else if (row.event === 'atp_fleet_seed' && (row.status === 'committed' || row.status === 'already_present')) {
+        verified.add(row.seed);
+      }
+      emit({ ...row, file, sha256 });
+    };
     const result = await seedFleet({ ...config, sha256, file, source: root && join(root, name) },
       pull, report, signal, operations);
     report(result);
-    if (unsuccessful(result)) summary.failed_files.push(file);
+    for (const host of complete) {
+      if (!verified.has(host)) complete.delete(host);
+    }
+    if (unsuccessful(result) || (verifyOnly && result.missing.length)) summary.failed_files.push(file);
     summary.failed += result.failed + (result.seed_failed ?? 0);
     summary.unstarted += result.unstarted.length + (result.seed_unstarted?.length ?? 0);
     if (config.inventory) {
@@ -896,7 +923,10 @@ export async function distributeRelease(plan, pull, emit, signal, operations) {
     if (result.cleanup_error) break;
   }
   summary.files_unstarted = entries.length - summary.files_started;
-  summary.unstarted += summary.files_unstarted * (config.recipients.length + (root ? config.seeds.length : 0));
+  summary.unstarted += summary.files_unstarted * targets.length;
+  if (summary.files_unstarted) complete.clear();
+  summary.complete_hosts = [...complete];
+  summary.incomplete_hosts = targets.filter(host => !complete.has(host));
   return summary;
 }
 
@@ -904,6 +934,7 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
     checksums: { type: 'string' }, dest: { type: 'string' }, 'source-dir': { type: 'string' },
+    'checksums-sha256': { type: 'string' }, 'verify-only': { type: 'boolean' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     'max-bytes': { type: 'string' },
     'uploads-per-donor': { type: 'string' },
@@ -923,12 +954,14 @@ async function main() {
     return;
   }
   const options = { ...values, sourceDir: values['source-dir'], donorsPerTransfer: values['donors-per-transfer'],
+    checksumsSha256: values['checksums-sha256'], verifyOnly: values['verify-only'],
     uploadsPerDonor: values['uploads-per-donor'],
     allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
     sourceFallbackAfter: values['source-fallback-after'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] };
-  if (options.checksums === undefined && (options.sourceDir !== undefined || options.dest !== undefined)) {
-    throw new Error('--dest and --source-dir require --checksums');
+  if (options.checksums === undefined && (options.sourceDir !== undefined || options.dest !== undefined
+      || options.verifyOnly || options.checksumsSha256 !== undefined)) {
+    throw new Error('--dest, --source-dir, --verify-only and --checksums-sha256 require --checksums');
   }
   const controller = new AbortController();
   const interrupt = () => controller.abort();
@@ -940,7 +973,8 @@ async function main() {
       const plan = await releasePlan(options, positionals);
       const result = await distributeRelease(plan, runPull, print, controller.signal);
       print(result);
-      if (result.failed_files.length || result.files_unstarted || controller.signal.aborted) process.exitCode = 1;
+      if (result.failed_files.length || result.files_unstarted || controller.signal.aborted
+          || (plan.verifyOnly && result.incomplete_hosts.length)) process.exitCode = 1;
     } else {
       const config = fleetOptions(options, positionals);
       const result = await seedFleet(config, runPull, print, controller.signal);

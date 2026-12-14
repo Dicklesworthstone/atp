@@ -24,6 +24,18 @@ export function parseMaxBytes(input = DEFAULT_MAX_BYTES) {
   return limit;
 }
 
+// Mirror the pinned ATP portable component and collision rules. These
+// names would otherwise fail after earlier artifacts were already sent.
+function portableNameKey(name) {
+  const key = name.normalize('NFC').toUpperCase().normalize('NFC');
+  const stem = key.split('.', 1)[0].replace(/ +$/, '');
+  if (/[<>:"|?*]|[ .]$/.test(name)
+      || /^(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])$/.test(stem)
+      || key === '.ASUPERSYNC-ATP-DELTA-V1' || key.startsWith('.ASUPERSYNC-ATP-DELTA-PACKAGE-')
+      || /^\.ATP-(?:RQ-|QUIC-)?STAGING-/.test(key)) return null;
+  return key;
+}
+
 // Unescaped GNU sha256sum text and binary rows only. A list can select
 // regular files under the chosen directories, never another path or host.
 export async function readChecksums(path) {
@@ -66,7 +78,8 @@ export async function readChecksums(path) {
     }
     const name = match[2];
     // Do not let two rows alias on case-insensitive or normalizing volumes.
-    const key = name.normalize('NFC').toLowerCase();
+    const key = portableNameKey(name);
+    if (!key) throw new Error('reserved or unsafe checksum destination at line ' + number);
     if (names.has(key)) throw new Error('duplicate checksum destination at line ' + number);
     names.add(key);
     entries.push({ name, sha256: match[1].toLowerCase() });

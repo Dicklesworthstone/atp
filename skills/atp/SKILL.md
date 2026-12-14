@@ -222,7 +222,11 @@ a read-only scan. Supply `--source-dir ./dist` for local seeding or let
 verified remote copies supply each file. Files run in order with bounded
 concurrency per file. Check `failed_files` and `unstarted` in the final
 `atp_fleet_release_complete` record before activating the release.
-Publication is per file. A repeat run reuses verified copies.
+Publication is per file. A repeat run reuses verified copies. Pin the exact
+list with `--checksums-sha256 HEX` from a trusted release record. Use
+`--verify-only` in place of inventory or transfer options to recheck all
+files and fail on missing content. Check `complete_hosts` and
+`incomplete_hosts` for the requested targets.
 
 After interruption, first ensure remote transfers have stopped, then rerun
 the same list with `--resume`. This requires Python 3 on recipients. Fresh
