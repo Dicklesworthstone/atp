@@ -178,6 +178,12 @@ and omit discovery, seed and peer options. This inspects, uploads and verifies
 directly over outbound SSH with up to `--jobs` concurrent hosts. In both
 modes `controller_committed` is a subset of the total recipient `committed`.
 
+For partially connected fleets, `--source-fallback-after 2` with automatic
+`--source` allows a controller upload after two explicit peer preflight
+rejections or earlier route exhaustion. A verified copy can seed the
+remaining hosts. Omit `--seed` and `--min-donors`. A timeout, interrupted
+publication or ambiguous receipt never authorizes a fallback upload.
+
 To tolerate an unavailable extra donor, combine `--donors-per-transfer 3` with
 `--min-donors 2`. The scheduler reserves at least two donors for every started
 recipient, and promotion still requires a verified native commit and explicit

@@ -1080,6 +1080,21 @@ Both modes count each host once. The final `controller_committed` count is
 the portion of `committed` delivered directly. These uploads bypass the
 bonded donor bandwidth limit.
 
+For a fleet split across networks, add `--source-fallback-after 2` to the
+automatic `--source` command. If a recipient cannot reach its donors, the
+controller can place a verified copy there and use it to reach other hosts
+in that network. The number limits rejected peer attempts per recipient.
+If all candidates are exhausted sooner and no pull is active, the controller
+tries one direct placement and lets other recipients try the new donor.
+Every direct placement rechecks the destination before sending.
+
+Only ATP's explicit preflight failure before receiver startup permits this
+fallback. A timeout, disconnect, conflicting report or failed transfer can
+leave published bytes and never triggers another write. The controller
+reports each rejection in `atp_fleet_preflight_failed` and marks direct
+recovery attempts with `stage: "source_fallback"`. Omit `--min-donors` and
+`--seed` for this mode. Automatic recovery is off by default.
+
 To start from a release file on the controller, add `--source`. The controller also needs the pinned ATP source build; `--local-atp` selects its executable independently of the remote `--atp` path. Seeds need Python 3 for inspection:
 
 ```bash

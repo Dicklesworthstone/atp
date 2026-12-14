@@ -1166,6 +1166,83 @@ test('command line drives receiver-to-donor copies with a quoted executable and 
   for (const host of ['east', 'west']) assert.deepEqual(readFileSync(join(dir, host, leaf)), bytes);
 });
 
+test('a controller repairs an isolated group once and never retries uncertain publication', () => {
+  const flags = { ...localRelease, sourceFallbackAfter: 2 };
+  for (const overrides of [{ seed: 'origin' }, { minDonors: 1 }, { controllerOnly: true },
+    { source: undefined, discover: true }, { sourceFallbackAfter: 0 }, { sourceFallbackAfter: 1.5 }]) {
+    assert.throws(() => fleetOptions({ ...flags, ...overrides }, ['a']));
+  }
+  const root = mkdtempSync(join(tmpdir(), 'atp-fallback-'));
+  const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+  const payload = Buffer.alloc(80, 13);
+  const sha = createHash('sha256').update(payload).digest('hex');
+  for (const host of ['origin', 'copy']) writeFileSync(join(root, host), payload);
+  const sender = join(root, 'sender');
+  writeFileSync(sender, `#!/usr/bin/env python3
+import os, shutil, sys
+assert '--ssh-stdio' in sys.argv
+name = sys.argv[-1].split(':')[0]
+assert name in ('a', 'limited')
+shutil.copyfile(sys.argv[-2], os.path.join(os.environ['FIXTURE'], name))
+print('${bootstrapReceipt()}')
+`, { mode: 0o700 });
+  writeFileSync(join(root, 'ssh'), `#!/usr/bin/env python3
+import hashlib, json, os, shlex, sys
+from pathlib import Path
+root = Path(os.environ['FIXTURE'])
+host, command = sys.argv[-2:]
+args = shlex.split(command)
+target = root / host
+if args[0] == 'python3':
+    key = bytes.fromhex(sys.stdin.readline())
+    if target.exists():
+        row = json.loads('${descriptor({ ...options, sha256: sha })}')
+        row['entries'][0]['sha256_hex'] = hashlib.sha256(target.read_bytes()).hexdigest()
+    else:
+        row = json.loads('${missing({ ...options, sha256: sha })}')
+    row['auth_key_id'] = 'rq-auth-sha256:' + hashlib.sha256(key).hexdigest()[:16]
+    print(json.dumps(row))
+else:
+    assert args[1] == 'bond-pull'
+    donor = args[args.index('--donors') + 1]
+    if donor == 'a' and host == 'b':
+        target.write_bytes((root / donor).read_bytes())
+        row = json.loads('${receipt('a')}')
+        row['verified_file_sha256'] = '${sha}'
+        print(json.dumps(row))
+    else:
+        row = dict(event='atp_bond_pull_preflight_failed', phase='reference_preflight',
+                   receiver_started=False, source=args[-2], expected_file_sha256='${sha}',
+                   donor_hosts=[donor], failed_donor_hosts=[donor])
+        if host == 'late': row['receiver_started'] = True
+        if host == 'conflict': target.write_bytes(b'unrelated')
+        print(json.dumps(row))
+        sys.exit(255 if host == 'disconnect' else 1)
+`, { mode: 0o700 });
+  function run(limit, hosts) {
+    const res = spawnSync(process.execPath, [script, '--source', join(root, 'origin'), '--file', options.file,
+      '--sha256', sha, '--jobs', '2', '--local-atp', sender, '--source-fallback-after', limit, ...hosts],
+    { encoding: 'utf8', timeout: 30000, env: { ...process.env, PATH: root + ':' + process.env.PATH, FIXTURE: root } });
+    assert.ifError(res.error);
+    return { status: res.status, rows: res.stdout.trim().split('\n').map(JSON.parse) };
+  }
+  const group = run('2', ['origin', 'a', 'b']);
+  assert.equal(group.status, 0, JSON.stringify(group.rows));
+  assert.equal(group.rows.at(-1).controller_committed, 1);
+  assert.equal(group.rows.at(-1).committed, 2);
+  assert.ok(group.rows.some(r => r.stage === 'source_fallback' && r.recipient === 'a'));
+  assert.ok(group.rows.some(r => r.recipient === 'b' && r.donor === 'a' && r.receipt));
+  assert.deepEqual(readFileSync(join(root, 'b')), payload);
+  const bounded = run('1', ['origin', 'copy', 'limited', 'late', 'disconnect', 'conflict']);
+  assert.equal(bounded.status, 1);
+  assert.equal(bounded.rows.at(-1).failed, 3);
+  assert.equal(bounded.rows.at(-1).controller_committed, 1);
+  assert.deepEqual(bounded.rows.filter(r => r.stage === 'source_fallback').map(r => r.recipient).sort(),
+    ['conflict', 'limited']);
+  assert.deepEqual(readFileSync(join(root, 'limited')), payload);
+  assert.equal(readFileSync(join(root, 'conflict'), 'utf8'), 'unrelated');
+});
+
 test('retry only an exact pre-transfer rejection and exclude the failing route', () => {
   const dir = mkdtempSync(join(tmpdir(), 'atp-fleet-failover-'));
   const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
@@ -1183,6 +1260,9 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
     "  if (mode === 'started') fail.receiver_started = true;",
     "  if (mode === 'wrong-pin') fail.expected_file_sha256 = '0'.repeat(64);",
     "  if (mode === 'wrong-host') fail.failed_donor_hosts = ['unrelated'];",
+    "  if (mode === 'out-of-order') fail.failed_donor_hosts = [donors[1]];",
+    "  if (mode === 'too-many') fail.failed_donor_hosts = donors;",
+    "  if (mode === 'extra') fail.committed_paths = [source];",
     "  if (mode === 'wrong-path') fail.source += '.other';",
     "  if (mode === 'committed') fail.committed = true;",
     "  if (mode === 'receiver') fail.receiver = { committed: true };",
@@ -1200,7 +1280,7 @@ test('retry only an exact pre-transfer rejection and exclude the failing route',
   ].join('\n');
   writeFileSync(join(dir, 'ssh'), fixture, {mode: 0o700});
   for (const mode of ['retry', 'exhausted', 'started', 'wrong-pin', 'wrong-host', 'wrong-path', 'mixed', 'disconnect', 'duplicate-status',
-    'committed', 'receiver', 'receipt', 'verified']) {
+    'committed', 'receiver', 'receipt', 'verified', 'extra', 'out-of-order', 'too-many']) {
     const attempts = join(dir, mode);
     const result = spawnSync(process.execPath, [script, '--seed', 'bad', '--seed', 'second',
       '--donors-per-transfer', '2', '--file', options.file, '--sha256', digest, 'recipient'], {

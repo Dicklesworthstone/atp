@@ -162,7 +162,8 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
     minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp,
-    inventory = false, discover = false, controllerOnly = false, uploadsPerDonor = '1', allowUdp = [] }, recipients) {
+    inventory = false, discover = false, controllerOnly = false, sourceFallbackAfter,
+    uploadsPerDonor = '1', allowUdp = [] }, recipients) {
   if (typeof inventory !== 'boolean' || typeof discover !== 'boolean' || (inventory && discover)) {
     throw new Error('choose either --inventory or --discover');
   }
@@ -173,6 +174,9 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     throw new Error('--controller-only requires --source and a host list without discovery, seeds or peer options');
   }
   if (seed === undefined && source !== undefined && !inventory && !controllerOnly) discover = true;
+  if (sourceFallbackAfter !== undefined && (!discover || !source || minDonors !== undefined)) {
+    throw new Error('--source-fallback-after requires automatic --source without --seed, --min-donors or --controller-only');
+  }
   const scan = inventory || discover || controllerOnly;
   if (scan && (seed !== undefined || (inventory && source !== undefined) || resume || !recipients.length)) {
     throw new Error('list distinct hosts without --seed or --resume. --inventory cannot use --source');
@@ -236,6 +240,8 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
     donorsPerTransfer: width, udpReceivers,
     minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
     bwlimit: cap, uploadsPerDonor: parallel,
+    sourceFallbackAfter: sourceFallbackAfter === undefined ? undefined
+      : limit(sourceFallbackAfter, 1024, '--source-fallback-after'),
     maxBytes: parseMaxBytes(maxBytes),
     timeout: limit(timeout, 2147483, '--timeout'), atp, resume, source, inventory, discover, controllerOnly,
     localAtp: localAtp ?? 'atp', recipients };
@@ -502,18 +508,19 @@ export async function distribute(config, pull, emit, signal, probe = runProbe, b
   // Only an explicitly supplied, verified snapshot can create new initial
   // holders. Inspect candidates again immediately before writing. A host
   // belongs to the recipient list even when the controller supplies its copy.
+  function recordUpload(recipient, result, stage = 'bootstrap') {
+    if (result.status === 'failed') failed++;
+    else {
+      if (result.status === 'committed') { committed++; fromController++; }
+      else alreadyPresent++;
+      if (!config.controllerOnly) available.push(recipient);
+    }
+    emit({ event: 'atp_fleet_recipient', stage, recipient, ...result });
+  }
   if (bootstrap) {
     const deficit = config.controllerOnly ? recipients.length : Math.max(0, minimum - available.length);
     if (deficit && deficit <= recipients.length) {
-      next = await bootstrap(recipients, deficit, (recipient, result) => {
-        if (result.status === 'failed') failed++;
-        else {
-          if (result.status === 'committed') { committed++; fromController++; }
-          else alreadyPresent++;
-          if (!config.controllerOnly) available.push(recipient);
-        }
-        emit({ event: 'atp_fleet_recipient', stage: 'bootstrap', recipient, ...result });
-      });
+      next = await bootstrap(recipients, deficit, recordUpload);
     }
   }
 
@@ -523,18 +530,21 @@ export async function distribute(config, pull, emit, signal, probe = runProbe, b
     else failed++;
   }
 
+  const fallback = bootstrap && config.sourceFallbackAfter;
+  const eligibleRetry = task => (!fallback || task.attempts < fallback)
+    && available.filter(host => !task.excluded.has(host)).length >= minimum;
   while (next < recipients.length || retries.length || active.size) {
     while (!signal?.aborted && active.size < config.jobs && available.length >= minimum) {
       const waiting = recipients.length - next + retries.length;
       if (!waiting) break;
       const slots = Math.min(config.jobs - active.size, waiting, Math.floor(capacity(available) / minimum));
       // One recipient's failed route can still work from a different host.
-      const index = retries.findIndex(task => available.filter(host => !task.excluded.has(host)).length >= minimum);
+      const index = retries.findIndex(eligibleRetry);
       let task;
       if (index >= 0) {
         [task] = retries.splice(index, 1);
       } else if (next < recipients.length) {
-        task = { recipient: recipients[next++], excluded: new Set() };
+        task = { recipient: recipients[next++], excluded: new Set(), attempts: 0 };
       } else {
         break;
       }
@@ -565,11 +575,25 @@ export async function distribute(config, pull, emit, signal, probe = runProbe, b
             rejected: error instanceof PreflightFailure ? error.hosts : undefined }));
       active.set(recipient, job);
     }
-    if (!active.size) break;
+    if (!active.size) {
+      if (!fallback || !retries.length || signal?.aborted) break;
+      // No live peer work can unlock another route. Only a proven
+      // pre-receiver rejection can enter this queue. Start one new seed
+      // for an isolated group, then try it before another local upload.
+      // Recipients at the explicit attempt limit can go directly in parallel.
+      const batch = retries.filter(task => task.attempts >= fallback).slice(0, config.jobs);
+      if (!batch.length) batch.push(retries[0]);
+      const attempted = await bootstrap(batch.map(task => task.recipient), batch.length,
+        (host, result) => recordUpload(host, result, 'source_fallback'));
+      for (const task of batch.slice(0, attempted)) retries.splice(retries.indexOf(task), 1);
+      if (!attempted) break;
+      continue;
+    }
     const { task, rejected, ...result } = await Promise.race(active.values());
     active.delete(result.recipient);
     if (rejected) {
       for (const host of rejected) task.excluded.add(host);
+      task.attempts++;
       task.lastFailure = result;
       retries.push(task);
       emit({ event: 'atp_fleet_preflight_failed', ...result, failed_donor_hosts: rejected });
@@ -607,6 +631,8 @@ const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/ar
 
 --controller-only with --source sends directly over SSH-stdio to every missing host, with no peer connections. Do not combine with --seed or peer transfer options.
 
+--source-fallback-after N with automatic --source permits a direct upload after N peer preflight rejections or exhaustion of eligible donors. Requires proof that no receiver started. Never retries an ambiguous result. Omit --min-donors.
+
 --allow-udp RECIPIENT=IPv4 permits native per-donor UDP probes on a specific receiver interface with SSH fallback. Repeat for multiple recipients. Direct UDP is unencrypted. All other recipients use only SSH.
 
 --uploads-per-donor N lets each donor serve up to N distinct recipients concurrently (default 1, maximum 128). The donor bandwidth cap is split evenly across these slots. --jobs still limits total concurrent recipients.
@@ -632,15 +658,16 @@ function rejectedPreflightDonors(error, config, donor, signal) {
   try { report = parseReport(error.stdout); } catch { return; }
   const hosts = Array.isArray(donor) ? donor : [donor];
   if (report?.event !== 'atp_bond_pull_preflight_failed' || report.phase !== 'reference_preflight'
-      || report.receiver != null || report.receipt != null
-      || (Object.hasOwn(report, 'committed') && report.committed !== false)
-      || ['sha_ok', 'merkle_ok', 'verified_file_sha256'].some(field => Object.hasOwn(report, field))
+      || Object.keys(report).some(key => !['event', 'phase', 'receiver_started', 'source',
+        'donor_hosts', 'failed_donor_hosts', 'expected_file_sha256'].includes(key))
       || report.receiver_started !== false || report.source !== config.file
       || report.expected_file_sha256 !== config.sha256 || !Array.isArray(report.donor_hosts)
       || report.donor_hosts.length !== hosts.length || !hosts.every((h, i) => report.donor_hosts[i] === h)
       || !Array.isArray(report.failed_donor_hosts) || !report.failed_donor_hosts.length
-      || !report.failed_donor_hosts.every(h => hosts.includes(h))
-      || new Set(report.failed_donor_hosts).size !== report.failed_donor_hosts.length) return;
+      // POSIX shell selection is explicit. The native CLI walks the requested
+      // prefix until too few donors remain to reach the enrollment threshold.
+      || report.failed_donor_hosts.length !== hosts.length - (config.minDonors ?? hosts.length) + 1
+      || !report.failed_donor_hosts.every((h, i) => h === hosts[i])) return;
   return report.failed_donor_hosts;
 }
 
@@ -813,6 +840,7 @@ async function main() {
     'uploads-per-donor': { type: 'string' },
     'allow-udp': { type: 'string', multiple: true },
     'controller-only': { type: 'boolean' },
+    'source-fallback-after': { type: 'string' },
     resume: { type: 'boolean' }, inventory: { type: 'boolean' }, discover: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
@@ -828,6 +856,7 @@ async function main() {
   const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
     uploadsPerDonor: values['uploads-per-donor'],
     allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
+    sourceFallbackAfter: values['source-fallback-after'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
   const controller = new AbortController();
   const interrupt = () => controller.abort();
