@@ -1083,6 +1083,19 @@ Both modes count each host once. The final `controller_committed` count is
 the portion of `committed` delivered directly. These uploads bypass the
 bonded donor bandwidth limit.
 
+Use `--source-bwlimit BYTES_PER_SEC` to cap the controller's combined ATP
+data-byte rate across initial seed uploads, direct recovery and
+`--controller-only` delivery. For example, `--source-bwlimit 10485760
+--jobs 4` shares a 10 MiB/s budget among at most four source uploads.
+Automatic discovery without recovery reserves shares only for the initial
+copies it may need. Explicit seeds reserve at most the smaller of the seed
+count and `--jobs`. Shares are fixed, so idle slots may leave some of the
+budget unused. SSH and TCP framing are additional wire traffic.
+The limit requires `--source` or `--source-dir` and enough bytes per second
+to give each source slot at least one byte. The existing `--bwlimit` controls
+peer donors independently. Without `--source-bwlimit`, controller uploads
+keep their existing unlimited rate.
+
 For a fleet split across networks, add `--source-fallback-after 2` to the
 automatic `--source` command. If a recipient cannot reach its donors, the
 controller can place a verified copy there and use it to reach other hosts

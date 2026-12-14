@@ -247,6 +247,29 @@ test('bootstrap argv keeps local and remote executables distinct and transfers i
   assert.equal(large.args[large.args.indexOf('--max-bytes') + 1], '8589934592');
 });
 
+test('bootstrap pacing shares the controller budget independently of donor limits', () => {
+  const snapshot = { file: '/private/payload/release.bin' };
+  const config = { atp: 'atp', directory: '/srv/releases', sourceBwlimit: 1001, sourceUploadSlots: 3,
+    bwlimit: 9000000, uploadsPerDonor: 2 };
+  const commands = ['first', 'second', 'third'].map(host => bootstrapCommand(config, snapshot, host));
+  const rates = commands.map(({ args }) => {
+    assert.equal(args.filter(arg => arg === '--bwlimit').length, 1);
+    assert.ok(args.indexOf('--bwlimit') < args.indexOf('--'));
+    return Number(args[args.indexOf('--bwlimit') + 1]);
+  });
+  assert.deepEqual(rates, [333, 333, 333]);
+  assert.ok(rates.reduce((sum, rate) => sum + rate, 0) <= config.sourceBwlimit);
+  const one = bootstrapCommand({ ...config, sourceUploadSlots: 1 }, snapshot, 'only');
+  assert.equal(one.args[one.args.indexOf('--bwlimit') + 1], '1001');
+  const unlimited = bootstrapCommand({ ...config, sourceBwlimit: undefined }, snapshot, 'only');
+  assert.ok(!unlimited.args.includes('--bwlimit'), 'donor pacing alone cannot cap an initial source upload');
+  for (const invalid of [{ sourceBwlimit: 0 }, { sourceBwlimit: 2 }, { sourceBwlimit: 1.5 },
+    { sourceBwlimit: 2 ** 53 }, { sourceBwlimit: '1001' }, { sourceUploadSlots: undefined },
+    { sourceUploadSlots: 0 }, { sourceUploadSlots: 1.5 }]) {
+    assert.throws(() => bootstrapCommand({ ...config, ...invalid }, snapshot, 'first'), /source bandwidth/);
+  }
+});
+
 function receipt(bytes = 17) {
   return { event: 'atp_send', transport: 'tcp', path: 'ssh-stdio', committed: true,
     sha_ok: true, merkle_ok: true, files: 1, bytes_sent: bytes, symbols_sent: 0,
@@ -340,11 +363,13 @@ assert.ok(args.includes('--ssh-stdio') && args.includes('--no-delta'));
 assert.equal(arg('--transport'), 'tcp');
 assert.equal(arg('--remote-shell'), 'posix');
 assert.equal(arg('--max-bytes'), process.env.TEST_MAX_BYTES);
+const sourceRate = args.includes('--bwlimit') ? arg('--bwlimit') : undefined;
+assert.equal(sourceRate, process.env.TEST_SOURCE_RATE);
 const snapshot = args.at(-2), target = args.at(-1), split = target.indexOf(':');
 const host = target.slice(0, split), destination = path.join(target.slice(split + 1), path.basename(snapshot));
 assert.equal(fs.statSync(snapshot).mode & 0o777, 0o400);
 const bytes = fs.readFileSync(snapshot);
-fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify({type:'send', snapshot, destination, bytes:bytes.length}) + '\n');
+fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify({type:'send', snapshot, destination, bytes:bytes.length, sourceRate}) + '\n');
 const quote = word => "'" + word.replaceAll("'", "'\\''") + "'";
 const command = [arg('--remote-atp'), '__receive', destination].map(quote).join(' ');
 const sent = cp.spawnSync('ssh', ['-o', 'StrictHostKeyChecking=accept-new', '--', host, command], {input:bytes, encoding:'utf8'});
@@ -386,14 +411,14 @@ if (args[0] === '__receive') {
       try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
       catch (error) { if (error.code === 'ENOENT') return []; throw error; }
     };
-    const invoke = async (args, { mode = 'success', file, digest, maxBytes, timeout = 10000 } = {}) => {
+    const invoke = async (args, { mode = 'success', file, digest, maxBytes, sourceRate, timeout = 10000 } = {}) => {
       const before = (await events()).length;
       const result = spawnSync(process.execPath, [script, '--local-atp', localAtp, '--atp', remoteAtp,
         '--timeout', '5', ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...args], {
         encoding: 'utf8', timeout,
         env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
           TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode, TEST_TARGET: file, TEST_PIN: digest,
-          TEST_MAX_BYTES: String(maxBytes ?? 4294967296) },
+          TEST_MAX_BYTES: String(maxBytes ?? 4294967296), TEST_SOURCE_RATE: sourceRate },
       });
       assert.equal(result.error, undefined);
       assert.equal(result.signal, null, result.stderr);
@@ -404,6 +429,30 @@ if (args[0] === '__receive') {
     await check({ directory, remote, source, data, events, invoke });
   });
 }
+
+test('source pacing reaches explicit, automatic and controller-only uploads',
+  { ...posix, timeout: 60000 }, async () => {
+    await sourceCliFixture(async ({ remote, source, data, invoke }) => {
+      const cases = [
+        { name: 'explicit', options: ['--seed', 'seed'], hosts: [], jobs: '4', rate: '1001' },
+        { name: 'automatic', options: [], hosts: ['edge'], jobs: '4', rate: '1001' },
+        { name: 'direct', options: ['--controller-only'], hosts: ['edge'], jobs: '4', rate: '1001' },
+        { name: 'parallel-seeds', options: ['--seed', 'first', '--seed', 'second', '--seed', 'third'],
+          hosts: [], jobs: '2', rate: '500' },
+      ];
+      for (const item of cases) {
+        const file = join(remote, item.name + '.bin');
+        const result = await invoke(['--source', source, '--file', file, '--sha256', sha256(data),
+          '--source-bwlimit', '1001', '--jobs', item.jobs, ...item.options, ...item.hosts],
+        { sourceRate: item.rate, timeout: 15000 });
+        assert.equal(result.status, 0, result.stderr + result.stdout);
+        const sends = result.events.filter(row => row.type === 'send');
+        assert.ok(sends.length > 0, item.name + ' must exercise the local ATP sender');
+        assert.ok(sends.every(row => row.sourceRate === item.rate), item.name);
+        assert.deepEqual(await readFile(file), data);
+      }
+    });
+  });
 
 test('the source CLI bootstraps and reconciles real files without overwriting conflicts or trusting a failed sender',
   { ...posix, timeout: 30000 }, async () => {

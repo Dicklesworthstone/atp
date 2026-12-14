@@ -114,6 +114,32 @@ test('artifact byte limits preserve the default and bind commands, inspections, 
   assert.match(rows[0].error, /--max-bytes 79/);
 });
 
+test('source bandwidth reserves a fixed share for every permitted concurrent controller upload', async () => {
+  const local = { ...options, source: '/tmp/release', sourceBwlimit: '1001', jobs: '4' };
+  const config = (extra, hosts = ['a', 'b', 'c']) => fleetOptions({ ...local, ...extra }, hosts);
+  assert.deepEqual([config({}).sourceBwlimit, config({}).sourceUploadSlots], [1001, 1]);
+  assert.equal(config({ seed: ['x', 'y'] }).sourceUploadSlots, 2);
+  assert.equal(config({ seed: ['x', 'y', 'z'], jobs: '2' }).sourceUploadSlots, 2);
+  assert.equal(config({ seed: undefined }).sourceUploadSlots, 1);
+  assert.equal(config({ seed: undefined, donorsPerTransfer: '3', minDonors: '2' }).sourceUploadSlots, 2);
+  assert.equal(config({ seed: undefined, sourceFallbackAfter: '2' }).sourceUploadSlots, 3);
+  assert.equal(config({ seed: undefined, controllerOnly: true }).sourceUploadSlots, 3);
+  assert.equal(config({ seed: undefined, controllerOnly: true, jobs: '2' }).sourceUploadSlots, 2);
+  assert.equal(config({ bwlimit: '37' }).bwlimit, 37);
+  for (const sourceBwlimit of ['0', '-1', '0.5', '9007199254740992', '1e3', ' ', false, null]) {
+    assert.throws(() => config({ sourceBwlimit }), /--source-bwlimit/);
+  }
+  assert.throws(() => config({ source: undefined }), /--source-bwlimit/);
+  assert.throws(() => config({ seed: ['x', 'y'], sourceBwlimit: '1' }), /source upload slot/);
+  const dir = mkdtempSync(join(tmpdir(), 'atp-release-cap-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  artifact\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/release', sourceDir: dir,
+    sourceBwlimit: '501', controllerOnly: true, jobs: '2' }, ['a', 'b', 'c']);
+  assert.equal(plan.config.sourceUploadSlots, 2);
+  assert.equal(plan.config.sourceBwlimit, 501);
+});
+
 test('bonded blocks fit the pinned codec across size boundaries and shrink after verification', async () => {
   const ceiling = 256 * 56_403 * 1400;
   const config = fleetOptions({ ...options, maxBytes: Number.MAX_SAFE_INTEGER }, ['first', 'second']);

@@ -164,7 +164,7 @@ function execSsh(command, args, { signal, timeout, maxBuffer = 1 << 20, input = 
 // verified completion report travels back through the controller.
 export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer = '1',
     minDonors, bwlimit, maxBytes, timeout = '3600', atp = 'atp', resume = false, source, localAtp,
-    inventory = false, discover = false, controllerOnly = false, sourceFallbackAfter,
+    inventory = false, discover = false, controllerOnly = false, sourceFallbackAfter, sourceBwlimit,
     uploadsPerDonor = '1', allowUdp = [] }, recipients) {
   if (typeof inventory !== 'boolean' || typeof discover !== 'boolean' || (inventory && discover)) {
     throw new Error('choose either --inventory or --discover');
@@ -212,6 +212,9 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
       || localAtp.startsWith('-') || /[\x00-\x1f\x7f]/.test(localAtp))) {
     throw new Error('--local-atp requires --source and must name the local ATP executable');
   }
+  if (sourceBwlimit !== undefined && source === undefined) {
+    throw new Error('--source-bwlimit requires --source or --source-dir');
+  }
   if (typeof resume !== 'boolean') throw new Error('--resume must be a boolean');
   // An SSH host alias is not a grant to bind a public or wildcard listener.
   // Only the exact recipient listed here may probe UDP on the named interface.
@@ -233,14 +236,24 @@ export function fleetOptions({ seed, file, sha256, jobs = '4', donorsPerTransfer
   }
   const width = limit(donorsPerTransfer, 1024, '--donors-per-transfer');
   const parallel = limit(uploadsPerDonor, 128, '--uploads-per-donor');
+  const concurrency = limit(jobs, 128, '--jobs');
+  const minimum = minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors');
+  const sourceCandidates = controllerOnly || sourceFallbackAfter !== undefined ? recipients.length
+    : discover ? (minimum ?? 1) : seeds.length;
+  const sourceUploadSlots = Math.max(1, Math.min(concurrency, sourceCandidates));
+  const sourceCap = sourceBwlimit === undefined ? undefined
+    : limit(sourceBwlimit, Number.MAX_SAFE_INTEGER, '--source-bwlimit');
+  if (sourceCap !== undefined && sourceCap < sourceUploadSlots) {
+    throw new Error('--source-bwlimit must allow at least one byte per second per source upload slot');
+  }
   const cap = bwlimit === undefined ? undefined : limit(bwlimit, Number.MAX_SAFE_INTEGER, '--bwlimit');
   if (cap !== undefined && cap < parallel) {
     throw new Error('--bwlimit must allow at least one byte per second per donor upload slot');
   }
   return { seed: seeds[0], seeds: [...seeds], file, directory: file.slice(0, file.lastIndexOf('/')) || '/',
-    sha256: sha256.toLowerCase(), jobs: limit(jobs, 128, '--jobs'),
+    sha256: sha256.toLowerCase(), jobs: concurrency,
     donorsPerTransfer: width, udpReceivers,
-    minDonors: minDonors === undefined ? undefined : limit(minDonors, width, '--min-donors'),
+    minDonors: minimum, sourceBwlimit: sourceCap, sourceUploadSlots,
     bwlimit: cap, uploadsPerDonor: parallel,
     sourceFallbackAfter: sourceFallbackAfter === undefined ? undefined
       : limit(sourceFallbackAfter, 1024, '--source-fallback-after'),
@@ -636,6 +649,8 @@ const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/ar
 --source LOCALFILE without --seed inspects the listed hosts and creates only enough verified seeds to start the cascade. With --seed it prepares the named seeds first. Matching seed files are reused and conflicts fail. Requires a local ATP source build and Python 3 on inspected hosts. --local-atp selects the local executable and --atp selects remote ATP. Recipients may be omitted only with explicit seeds and --source.
 
 --controller-only with --source sends directly over SSH-stdio to every missing host, with no peer connections. Do not combine with --seed or peer transfer options.
+
+--source-bwlimit BYTES_PER_SEC sets a shared ATP data-byte budget for initial controller uploads, isolated-host recovery and --controller-only delivery. Fixed shares cover every possible concurrent source upload. Requires --source or --source-dir. The donor --bwlimit is independent.
 
 --source-fallback-after N with automatic --source permits a direct upload after N peer preflight rejections or exhaustion of eligible donors. Requires proof that no receiver started. Never retries an ambiguous result. Omit --min-donors.
 
@@ -1056,6 +1071,7 @@ async function main() {
     'allow-udp': { type: 'string', multiple: true },
     'controller-only': { type: 'boolean' },
     'source-fallback-after': { type: 'string' },
+    'source-bwlimit': { type: 'string' },
     resume: { type: 'boolean' }, inventory: { type: 'boolean' }, discover: { type: 'boolean' },
     source: { type: 'string' }, 'local-atp': { type: 'string' },
     jobs: { type: 'string' }, timeout: { type: 'string' }, atp: { type: 'string' },
@@ -1073,6 +1089,7 @@ async function main() {
     uploadsPerDonor: values['uploads-per-donor'],
     allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
     sourceFallbackAfter: values['source-fallback-after'],
+    sourceBwlimit: values['source-bwlimit'],
     minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] };
   if (options.checksums === undefined && (options.sourceDir !== undefined || options.dest !== undefined
       || options.verifyOnly || options.checksumsSha256 !== undefined)) {

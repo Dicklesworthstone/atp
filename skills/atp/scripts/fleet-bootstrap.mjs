@@ -219,10 +219,21 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
 }
 
 export function bootstrapCommand(config, snapshot, host) {
-  return { command: config.localAtp ?? 'atp', args: ['send', '--ssh-stdio', '--transport', 'tcp',
+  const args = ['send', '--ssh-stdio', '--transport', 'tcp',
     '--no-delta', '--remote-shell', 'posix', '--remote-atp', config.atp,
-    '--max-bytes', String(parseMaxBytes(config.maxBytes)),
-    '--', snapshot.file, host + ':' + config.directory] };
+    '--max-bytes', String(parseMaxBytes(config.maxBytes))];
+  if (config.sourceBwlimit !== undefined) {
+    const slots = config.sourceUploadSlots;
+    if (!Number.isSafeInteger(slots) || slots < 1 || !Number.isSafeInteger(config.sourceBwlimit)
+        || config.sourceBwlimit < slots) {
+      throw new Error('source bandwidth must allow at least one byte per second per source upload slot');
+    }
+    // Every local sender uses a fixed share of the same controller budget.
+    // A retired upload cannot leave another sender above the aggregate cap.
+    args.push('--bwlimit', String(Math.floor(config.sourceBwlimit / slots)));
+  }
+  args.push('--', snapshot.file, host + ':' + config.directory);
+  return { command: config.localAtp ?? 'atp', args };
 }
 
 export function parseReport(output) {
