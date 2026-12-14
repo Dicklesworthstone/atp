@@ -2,13 +2,15 @@
 # Exercise ATP with a fresh payload and verify both endpoint reports.
 set -eu
 usage() {
-  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--rq-authenticated-control] [--rq-resync] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH|@installed] [--remote-python python|python3]] [path-to-atp-binary]'
-  echo '  --rq-resync  Verify authenticated RQ full, changed-chunk and unchanged transfers (RQ only)'
+  echo 'usage: smoke.sh [--transport rq|tcp|quic|all] [--rq-authenticated-control] [--rq-resync] [--quic-resync] [--peer SSH_HOST --address IP [--port PORT] [--remote-atp PATH|@installed] [--remote-python python|python3]] [path-to-atp-binary]'
+  echo '  --rq-resync    Verify authenticated RQ full, changed-chunk and unchanged transfers (rq or all)'
+  echo '  --quic-resync  Verify encrypted QUIC full, changed-chunk and unchanged transfers (quic or all)'
 }
 bad_usage() { usage >&2; exit 2; }
 transport=rq
 rq_authenticated_control=0
 rq_resync=0
+quic_resync=0
 peer=''
 address=''
 port=0
@@ -23,6 +25,7 @@ while [[ $# -gt 0 ]]; do
       shift 2 ;;
     --rq-authenticated-control) rq_authenticated_control=1; shift ;;
     --rq-resync) rq_resync=1; rq_authenticated_control=1; shift ;;
+    --quic-resync) quic_resync=1; shift ;;
     --peer|--address|--port|--remote-atp|--remote-python)
       [[ -n ${2:-} ]] || bad_usage
       peer_options+=("$1" "$2")
@@ -40,8 +43,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 (( $# <= 1 )) || bad_usage
-if (( rq_resync )) && [[ $transport != rq ]]; then
-  echo 'FAIL: --rq-resync requires --transport rq' >&2
+if (( rq_resync )) && [[ $transport != rq && $transport != all ]]; then
+  echo 'FAIL: --rq-resync requires --transport rq or all' >&2
+  exit 2
+fi
+if (( quic_resync )) && [[ $transport != quic && $transport != all ]]; then
+  echo 'FAIL: --quic-resync requires --transport quic or all' >&2
   exit 2
 fi
 if (( rq_authenticated_control )) && [[ $transport != rq && $transport != all ]]; then
@@ -81,8 +88,12 @@ if [[ $transport == all ]]; then
   for tier in tcp rq quic; do
     echo "Testing $tier"
     tier_options=()
-    if [[ $tier == rq ]] && (( rq_authenticated_control )); then
+    if [[ $tier == rq ]] && (( rq_resync )); then
+      tier_options+=(--rq-resync)
+    elif [[ $tier == rq ]] && (( rq_authenticated_control )); then
       tier_options+=(--rq-authenticated-control)
+    elif [[ $tier == quic ]] && (( quic_resync )); then
+      tier_options+=(--quic-resync)
     fi
     if ! bash "$0" --transport "$tier" ${tier_options[@]+"${tier_options[@]}"} ${peer_options[@]+"${peer_options[@]}"} -- "$ATP"; then
       echo "FAIL: $tier $location" >&2
@@ -148,10 +159,12 @@ fi
 recv_args=(--transport "$transport" --once)
 send_args=(--transport "$transport")
 transfers=1
-case $transport in
-  rq)
-    bounded_command 'rq-keygen' "$WORK/key" "$ATP" rq-keygen || fail 'rq-keygen'
-    python3 - "$WORK/key" <<'KEY' || fail 'invalid rq-keygen output'
+resync=$((rq_resync || quic_resync))
+stdin_key=$((rq_authenticated_control || quic_resync))
+# The pinned QUIC chunk protocol uses a shared proof key in addition to TLS.
+if [[ $transport == rq ]] || (( quic_resync )); then
+  bounded_command 'rq-keygen' "$WORK/key" "$ATP" rq-keygen || fail 'rq-keygen'
+  python3 - "$WORK/key" <<'KEY' || fail 'invalid rq-keygen output'
 from pathlib import Path
 import re
 import sys
@@ -162,16 +175,17 @@ if not re.fullmatch(rb"[A-Fa-f0-9]{64}(?:\r?\n)?", key):
     sys.exit(1)
 path.write_bytes(key[:64] + b"\n")
 KEY
-    if (( rq_authenticated_control )); then
-      recv_args+=(--rq-authenticated-control --rq-auth-key-stdin --rq-round0-loss-pct 1)
-      send_args+=(--rq-authenticated-control --rq-auth-key-stdin)
-    fi
-    if (( rq_resync )); then
-      transfers=3
-      recv_args+=(--rq-delta-chunks --max-bytes 3145728)
-      send_args+=(--rq-delta-chunks)
-      # Keep the same logical filename. Only the middle fixed chunk changes.
-      python3 - "$WORK" <<'EDIT'
+fi
+if (( stdin_key )); then
+  recv_args+=(--rq-auth-key-stdin)
+  send_args+=(--rq-auth-key-stdin)
+fi
+if (( resync )); then
+  transfers=3
+  recv_args+=("--$transport-delta-chunks" --max-bytes 3145728)
+  send_args+=("--$transport-delta-chunks")
+  # Keep the same logical filename. Only the middle fixed chunk changes.
+  python3 - "$WORK" <<'EDIT'
 from pathlib import Path
 import sys
 
@@ -181,6 +195,12 @@ data[len(data) // 2] ^= 1
 (root / "edited").mkdir()
 (root / "edited" / "payload.bin").write_bytes(data)
 EDIT
+fi
+case $transport in
+  rq)
+    if (( rq_authenticated_control )); then
+      recv_args+=(--rq-authenticated-control --rq-round0-loss-pct 1)
+      send_args+=(--rq-authenticated-control)
     fi
     # The zero-loss default can carry RQ payloads on the reliable stream.
     if [[ -n $peer ]] || (( rq_authenticated_control )); then send_args+=(--rq-round0-loss-pct 1); fi
@@ -196,6 +216,7 @@ EDIT
     fi ;;
   quic)
     command -v openssl >/dev/null || fail 'QUIC smoke requires openssl'
+    if (( quic_resync )); then send_args+=(--compress off); fi
     # Give only this sender an ephemeral trust anchor for the localhost leaf.
     cat > "$WORK/tls.cnf" <<'CERT'
 [req]
@@ -231,10 +252,9 @@ esac
 # Always called in a background subshell. Exec keeps the ATP PID under the
 # deadline and limits legacy environment credentials to ATP itself.
 local_atp() {
-  if [[ $transport == rq ]]; then
-    if (( rq_authenticated_control )); then
-      exec "$ATP" "$@" < "$WORK/key"
-    fi
+  if (( stdin_key )); then
+    exec "$ATP" "$@" < "$WORK/key"
+  elif [[ $transport == rq ]]; then
     IFS= read -r ATP_RQ_AUTH_KEY_HEX < "$WORK/key"
     export ATP_RQ_AUTH_KEY_HEX
   fi
@@ -242,14 +262,15 @@ local_atp() {
 }
 
 : > "$WORK/recv.err"
-if [[ -n $peer ]]; then
+if [[ -n $peer ]] || (( resync )); then
   send_args+=(--max-bytes 3145728)
-  # Strict RQ control uses the authenticated delta handshake even for a full
-  # transfer. Its fresh destination cannot select matching-file reuse.
-  if (( ! rq_authenticated_control )); then send_args+=(--no-delta); fi
+fi
+if [[ -n $peer ]]; then
+  # Authenticated RQ control and QUIC resync both require delta negotiation.
+  if (( ! stdin_key )); then send_args+=(--no-delta); fi
   # Send configuration and helper over SSH stdin. The transfer itself goes
   # directly to the requested address. Only the receiver gets the leaf key.
-  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" "$rq_authenticated_control" "$rq_resync" > "$WORK/request" <<'CONFIG'
+  python3 - "$WORK" "$transport" "$endpoint:$port" "$TIMEOUT" "$remote_atp" "$rq_authenticated_control" "$resync" > "$WORK/request" <<'CONFIG'
 import hashlib
 from pathlib import Path
 import sys
@@ -258,12 +279,13 @@ work, transport, listen, timeout, binary, strict_rq, resync = sys.argv[1:]
 root = Path(work)
 digest = hashlib.sha256((root / "in" / "payload.bin").read_bytes()).hexdigest()
 config = dict(transport=transport, listen=listen, timeout=int(timeout), binary=binary, sha256=digest)
-if transport == "rq":
+if transport == "rq" or resync == "1":
     config["rq_key"] = (root / "key").read_text(encoding="ascii").strip()
+if resync == "1":
+    digest = hashlib.sha256((root / "edited" / "payload.bin").read_bytes()).hexdigest()
+    config["edited_sha256"] = digest
+if transport == "rq":
     config["rq_authenticated_control"] = strict_rq == "1"
-    if resync == "1":
-        digest = hashlib.sha256((root / "edited" / "payload.bin").read_bytes()).hexdigest()
-        config["edited_sha256"] = digest
 elif transport == "quic":
     config["cert"] = (root / "server.pem").read_text()
     config["key"] = (root / "server.key").read_text()
@@ -322,7 +344,7 @@ for ((phase=1; phase<=transfers; phase++)); do
   fi
 done
 
-if [[ -n $peer ]] && (( rq_resync )); then
+if [[ -n $peer ]] && (( resync )); then
   python3 - "$WORK" <<'SPLIT' || fail 'peer resync receipts'
 from pathlib import Path
 import sys
@@ -352,8 +374,10 @@ for name, field in (("send.1.json", "symbols_sent"), ("recv.1.json", "symbols_ac
     print(f"{field}={count}")
 SYMBOLS
 fi
-if (( rq_resync )); then
-  python3 - "$WORK" <<'RESYNC' || fail 'authenticated RQ resync evidence'
+if (( resync )); then
+  label=RQ
+  if (( quic_resync )); then label=QUIC; fi
+  python3 - "$WORK" "$label" <<'RESYNC' || fail "authenticated $label resync evidence"
 import json
 from pathlib import Path
 import sys
@@ -365,6 +389,9 @@ for role, counter, symbols in (("send", "bytes_sent", "symbols_sent"),
     full, edit, retry = [json.loads((root / f"{role}.{i}.json").read_bytes()) for i in range(1, 4)]
     if any(report.get("files") != 1 for report in (full, edit, retry)):
         sys.exit(f"{role}: expected one file in each transfer")
+    for report in (full, edit, retry):
+        if any(report.get(field) is not None for field in ("receipt_error", "cleanup_error", "post_receive_error")):
+            sys.exit(f"{role}: endpoint reported a post-transfer error")
     if full.get(counter) != size:
         sys.exit(f"{role}: expected a full baseline")
     changed = edit.get(counter)
@@ -374,7 +401,7 @@ for role, counter, symbols in (("send", "bytes_sent", "symbols_sent"),
     # stream. A fallback to another full UDP spray is a failed resync.
     if retry.get(counter) != 0 or edit.get(symbols) != 0 or retry.get(symbols) != 0:
         sys.exit(f"{role}: expected zero retry payload and no UDP symbols after baseline")
-print(f"OK: authenticated RQ resync verified (baseline={size}, changed={changed}, unchanged=0 payload bytes)")
+print(f"OK: authenticated {sys.argv[2]} resync verified (baseline={size}, changed={changed}, unchanged=0 payload bytes)")
 RESYNC
 fi
 if [[ -z $peer ]]; then

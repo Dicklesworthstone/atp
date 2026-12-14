@@ -26,6 +26,22 @@ if [[ ${2:-} == --help ]]; then
   exit 0
 fi
 if [[ $1 == recv || $1 == send ]]; then
+  if [[ $tier == quic && ${TEST_QUIC_RESYNC:-0} == 1 ]]; then
+    [[ $args == *' --quic-delta-chunks '* && $args != *' --no-delta '* ]]
+    [[ $args == *' --rq-auth-key-stdin '* && $args == *' --max-bytes 3145728 '* ]]
+    [[ $args != *' --rq-delta-chunks '* && $args != *' --rq-round0-loss-pct '* ]]
+    [[ -z ${ATP_RQ_AUTH_KEY_HEX+x} && $args != *"$(printf '%064d' 1)"* ]]
+    IFS= read -r key
+    [[ $key == "$(printf '%064d' 1)" ]]
+    if [[ $1 == send ]]; then
+      [[ $args == *' --compress off '* ]]
+    else
+      [[ $args != *' --compress '* ]]
+    fi
+  else
+    [[ $args != *' --quic-delta-chunks '* ]]
+    if [[ $tier != rq ]]; then [[ $args != *' --rq-auth-key-stdin '* ]]; fi
+  fi
   if [[ $tier == rq && ${TEST_STRICT_RQ:-0} == 1 ]]; then
     [[ $args == *' --rq-authenticated-control '* && $args != *' --no-delta '* ]]
     [[ $args == *' --rq-auth-key-stdin '* && $args == *' --rq-round0-loss-pct 1 '* ]]
@@ -56,6 +72,8 @@ phase_info() {
   if [[ -e "$1/done2" ]]; then phase=3; fi
   port=$((6542 + phase))
   symbols=1
+  # QUIC can deliver the baseline over an encrypted reliable stream.
+  if [[ $tier == quic ]]; then symbols=0; fi
   bytes=3145728
   if (( phase == 2 )); then symbols=0; bytes=1048564; fi
   if (( phase == 3 )); then symbols=0; bytes=0; fi
@@ -85,7 +103,9 @@ case "$1" in
     accepted=$symbols
     if [[ $TEST_MODE == peer-no-udp || $TEST_MODE == no-udp ]]; then accepted=0; fi
     if [[ $TEST_MODE == *resync-mismatch && $phase == 2 ]]; then bytes=42; fi
-    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test%s","symbols_accepted":%s,"committed":true,"files":1,"bytes_received":%s}\n' "$tier" "$phase" "$accepted" "$bytes" ;;
+    extra=''
+    if [[ $TEST_MODE == *resync-proof-error && $phase == 3 ]]; then extra=',"receipt_error":"proof failed"'; fi
+    printf '{"event":"atp_receive","transport":"%s","transfer_id":"test%s","symbols_accepted":%s,"committed":true,"files":1,"bytes_received":%s%s}\n' "$tier" "$phase" "$accepted" "$bytes" "$extra" ;;
   send)
     dest=$(cat "$TEST_DIR/destination")
     phase_info "$dest"
@@ -95,7 +115,7 @@ case "$1" in
     esac
     if [[ $TEST_MODE == peer* ]]; then
       [[ $args == *' --max-bytes 3145728 '* ]]
-      if [[ $tier != rq || ${TEST_STRICT_RQ:-0} != 1 ]]; then
+      if [[ $tier == tcp || ( $tier == rq && ${TEST_STRICT_RQ:-0} != 1 ) || ( $tier == quic && ${TEST_QUIC_RESYNC:-0} != 1 ) ]]; then
         [[ $args == *' --no-delta '* ]]
       fi
       case $tier in
@@ -154,11 +174,17 @@ for tier in tcp quic; do
   fi
   grep -Fq -- '--rq-authenticated-control requires --transport rq or all' "$work/out"
 done
-for tier in tcp quic all; do
+for tier in tcp quic; do
   if "$smoke" --transport "$tier" --rq-resync /must-not-run >"$work/out" 2>&1; then
     echo 'RQ resync smoke accepted another transport' >&2; exit 1
   fi
   grep -Fq -- '--rq-resync requires --transport rq' "$work/out"
+done
+for tier in tcp rq; do
+  if "$smoke" --transport "$tier" --quic-resync /must-not-run >"$work/out" 2>&1; then
+    echo 'QUIC resync smoke accepted another transport' >&2; exit 1
+  fi
+  grep -Fq -- '--quic-resync requires --transport quic or all' "$work/out"
 done
 TEST_MODE=resync TEST_STRICT_RQ=1 "$smoke" --rq-resync "$mock" >"$work/out" 2>&1
 grep -Fq 'OK: authenticated RQ resync verified (baseline=3145728, changed=1048564, unchanged=0 payload bytes)' "$work/out"
@@ -174,6 +200,21 @@ for mode in fallback nochange repeat udp mismatch stale; do
 done
 echo 'Authenticated RQ baseline, changed-chunk and unchanged receipt checks passed'
 if command -v openssl >/dev/null; then
+  quic_opts=(--transport quic --quic-resync)
+  quic_success='OK: authenticated QUIC resync verified (baseline=3145728, changed=1048564, unchanged=0 payload bytes)'
+  TEST_MODE=resync TEST_QUIC_RESYNC=1 "$smoke" "${quic_opts[@]}" "$mock" >"$work/out" 2>&1
+  grep -Fq "$quic_success" "$work/out"
+  for mode in fallback nochange repeat udp proof-error; do
+    if TEST_MODE=resync-$mode TEST_QUIC_RESYNC=1 "$smoke" "${quic_opts[@]}" "$mock" >"$work/out" 2>&1; then
+      echo "QUIC loopback resync unexpectedly passed $mode" >&2; exit 1
+    fi
+    grep -Fq 'FAIL: authenticated QUIC resync evidence' "$work/out"
+  done
+  TEST_MODE=resync TEST_STRICT_RQ=1 TEST_QUIC_RESYNC=1 "$smoke" --transport all --rq-resync --quic-resync "$mock" >"$work/out" 2>&1
+  grep -Fq "$quic_success" "$work/out"
+  grep -Fq 'authenticated RQ resync verified' "$work/out"
+  grep -Fq 'loopback tcp transfer committed' "$work/out"
+  echo 'Authenticated QUIC baseline, changed-chunk and unchanged receipt checks passed'
   if TEST_MODE=bad_merkle "$smoke" --transport all "$mock" >"$work/out" 2>&1; then
     echo 'matrix accepted a failed RQ transfer' >&2; exit 1
   fi
@@ -202,6 +243,21 @@ SSH
 chmod +x "$work/bin/ssh"
 export PATH="$work/bin:$PATH"
 peer_args=(--peer smoke-host --address 127.0.0.1 --remote-atp "$mock")
+if command -v openssl >/dev/null; then
+  ATP_RQ_AUTH_KEY_HEX=unrelated TEST_MODE=peer-resync TEST_QUIC_RESYNC=1 "$smoke" "${peer_args[@]}" --transport all --quic-resync "$mock" >"$work/out" 2>&1
+  grep -Fq 'quic transfer to smoke-host (127.0.0.1:6545), SHA-256' "$work/out"
+  grep -Fq 'rq transfer to smoke-host (127.0.0.1:6543), SHA-256' "$work/out"
+  grep -Fq "$quic_success" "$work/out"
+  if grep -Fq "$(printf '%064d' 1)" "$work/out"; then echo 'leaked QUIC key' >&2; exit 1; fi
+  if TEST_MODE=peer-resync-stale TEST_QUIC_RESYNC=1 "$smoke" "${peer_args[@]}" "${quic_opts[@]}" "$mock" >"$work/out" 2>&1; then
+    echo 'QUIC peer resync accepted stale bytes after the edit' >&2; exit 1
+  fi
+  grep -Fq 'committed payload SHA-256 differs' "$work/out"
+  if TEST_MODE=peer-resync-mismatch TEST_QUIC_RESYNC=1 "$smoke" "${peer_args[@]}" "${quic_opts[@]}" "$mock" >"$work/out" 2>&1; then
+    echo 'QUIC peer resync accepted incorrect remote byte totals' >&2; exit 1
+  fi
+  grep -Fq 'totals differ' "$work/out"
+fi
 ATP_RQ_AUTH_KEY_HEX=unrelated TEST_MODE=peer-resync TEST_STRICT_RQ=1 "$smoke" "${peer_args[@]}" --rq-resync "$mock" >"$work/out" 2>&1
 grep -Fq 'rq transfer to smoke-host (127.0.0.1:6545), SHA-256' "$work/out"
 grep -Fq 'OK: authenticated RQ resync verified (baseline=3145728, changed=1048564, unchanged=0 payload bytes)' "$work/out"

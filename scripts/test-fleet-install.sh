@@ -821,11 +821,24 @@ if "--help" in sys.argv:
     print("--allow-plaintext")
     sys.exit(0)
 tier = sys.argv[sys.argv.index("--transport") + 1]
+resync = tier in os.environ.get("ATP_EXPECT_RESYNC", "").split(",")
+assert ("--rq-delta-chunks" in sys.argv) == (tier == "rq" and resync)
+assert ("--quic-delta-chunks" in sys.argv) == (tier == "quic" and resync)
 if tier == "rq":
     assert "--rq-authenticated-control" in sys.argv and "--rq-auth-key-stdin" in sys.argv
     assert sys.stdin.readline().strip() == "a" * 64
 elif tier == "tcp":
     assert "--allow-plaintext" in sys.argv
+elif tier == "quic":
+    assert "--rq-authenticated-control" not in sys.argv
+    assert ("--rq-auth-key-stdin" in sys.argv) == resync
+    if resync:
+        assert "--no-delta" not in sys.argv and sys.stdin.readline().strip() == "a" * 64
+        if cmd == "send":
+            assert sys.argv[sys.argv.index("--compress") + 1] == "off"
+            assert "--ca" in sys.argv and "--server-name" in sys.argv
+        else:
+            assert "--server-cert" in sys.argv and "--server-key" in sys.argv
 receipt = dict(transport=tier, transfer_id="fixture", files=1, committed=True)
 size = 3145728
 if cmd == "recv":
@@ -844,8 +857,12 @@ if cmd == "recv":
             assert len(data) == size
             path = Path(sys.argv[2]) / "payload.bin"
             if path.exists():
-                assert "--rq-delta-chunks" in sys.argv
-                size = 0 if data == path.read_bytes() else 1048576
+                assert resync
+                if data == path.read_bytes():
+                    size = 0
+                elif not os.environ.get("ATP_FULL_FALLBACK"):
+                    # Distinct sizes expose a receipt attributed to the wrong tier.
+                    size = 1048576 if tier == "rq" else 524288
             path.write_bytes(data if host != "corrupt" else data[:-1] + bytes([data[-1] ^ 1]))
             (Path.home() / (tier + ".digest")).write_text(hashlib.sha256(data).hexdigest())
             conn.sendall(str(size).encode())
@@ -877,23 +894,42 @@ assert "tcp.sha256=" + (case / "fast/tcp.digest").read_text() in good[2]
 assert re.search(r"tcp.ms=[0-9]+$", good[2])
 assert_stopped(case)
 
-for mode in (["rq", "--rq-resync"], ["all", "--rq-authenticated-control"]):
-    if mode[0] == "all" and not shutil.which("openssl"):
+for mode in (["rq", "--rq-resync"], ["quic", "--quic-resync"],
+             ["all", "--rq-authenticated-control"], ["all", "--rq-resync", "--quic-resync"]):
+    if mode[0] in ("all", "quic") and not shutil.which("openssl"):
         continue
-    case, env = environment("verify-" + mode[0])
+    case, env = environment("verify-" + "-".join(mode))
+    expected = [t for t in ("rq", "quic") if "--" + t + "-resync" in mode]
     run = subprocess.run([shell, str(fleet), "--verify-transfer", *mode,
                           "--local-atp", local_atp, "--peer-address", "fast=2001:db8::2", "fast"],
-                         env=dict(env, ATP_SCHED_BINARY=local_atp),
+                         env=dict(env, ATP_SCHED_BINARY=local_atp, ATP_EXPECT_RESYNC=",".join(expected)),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
     assert run.returncode == 0, (run.stdout, run.stderr)
     result, = rows(run.stdout)
     assert result[:2] == ["fast", "OK"]
-    for tier in (["rq"] if mode[0] == "rq" else ["tcp", "rq", "quic"]):
+    for tier in (["tcp", "rq", "quic"] if mode[0] == "all" else [mode[0]]):
         assert tier + ".sha256=" + (case / "fast" / (tier + ".digest")).read_text() in result[2]
-    if mode[0] == "rq":
-        assert "rq.changed_bytes=1048576 rq.unchanged_bytes=0" in result[2]
+        assert re.search(r" " + tier + r"\.ms=[0-9]+(?: |$)", result[2])
+        if tier in expected:
+            changed = 1048576 if tier == "rq" else 524288
+            assert f"{tier}.changed_bytes={changed} {tier}.unchanged_bytes=0" in result[2]
+        else:
+            assert tier + ".changed_bytes=" not in result[2]
+    assert len((case / "ssh.calls").read_text().splitlines()) == (5 if mode[0] == "all" else 3)
     assert_stopped(case)
-print("Post-install transfer checks passed for route selection, integrity failure, RQ resync and mixed transports.")
+
+if shutil.which("openssl"):
+    case, env = environment("verify-quic-fallback")
+    run = subprocess.run([shell, str(fleet), "--verify-transfer", "quic", "--quic-resync",
+                          "--local-atp", local_atp, "--peer-address", "fast=2001:db8::2", "fast"],
+                         env=dict(env, ATP_SCHED_BINARY=local_atp, ATP_EXPECT_RESYNC="quic", ATP_FULL_FALLBACK="1"),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+    assert run.returncode == 1, (run.stdout, run.stderr)
+    result, = rows(run.stdout)
+    assert result[:2] == ["fast", "FAILED"] and "installed atp 0.3.8, quic transfer verification failed" in result[2]
+    assert (case / "fast/quic.digest").exists() and "verified=" not in result[2]
+    assert_stopped(case)
+print("Post-install checks passed for route selection, integrity failure, resync and mixed transports.")
 
 # Failure to read a completed worker's spool is a per-host failure; it must
 # neither abort active workers nor prevent the next queued host from starting.
@@ -959,12 +995,15 @@ for flags in (["--peer-address", "fast=192.0.2.1"],
               ["--verify-transfer", "tcp", "--peer-address", "fast=not-an-ip"],
               ["--verify-transfer", "tcp", "--peer-address", "slow=192.0.2.1"],
               ["--verify-transfer", "tcp", "--peer-address", "fast=192.0.2.1", "--rq-resync"],
+              ["--verify-transfer", "tcp", "--peer-address", "fast=192.0.2.1", "--quic-resync"],
+              ["--verify-transfer", "rq", "--peer-address", "fast=192.0.2.1", "--quic-resync"],
+              ["--verify-transfer", "quic", "--peer-address", "fast=192.0.2.1", "--rq-resync"],
               ["--verify-transfer", "all", "--peer-address", "fast=192.0.2.1",
                "--peer-address", "fast=192.0.2.2", "slow"]):
     run = subprocess.run([shell, str(fleet), "--local-atp", local_atp, *flags, "fast"], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
     assert run.returncode == 2, (flags, run.stdout, run.stderr)
-for flags in (["--jobs"], ["--jobs", "0"], ["--jobs", "65"], ["--jobs", "01"],
+for flags in (["--quic-resync"], ["--rq-resync"], ["--jobs"], ["--jobs", "0"], ["--jobs", "65"], ["--jobs", "01"],
               ["--jobs", "1;echo bad"], ["--timeout"], ["--timeout", "0"],
               ["--timeout", "86401"], ["--timeout", "01"], ["--timeout", "-1"],
               ["--jobs", "2", "duplicate", "duplicate"]):

@@ -514,8 +514,11 @@ leaves the installed binary in place. The host deadline includes verification.
 
 Choose `quic` for encryption. On trusted networks, `tcp`, `rq` and `all` are
 also available and send unencrypted data. With matching source builds, use
-`--verify-transfer rq --rq-resync` to check a one-byte edit and a repeat
-transfer. The result also includes changed and unchanged payload counts.
+`--verify-transfer quic --quic-resync` to check an encrypted one-byte edit
+and a repeat transfer. Use `--verify-transfer rq --rq-resync` for authenticated
+RQ or `--verify-transfer all --rq-resync --quic-resync` to check both and run
+a TCP copy. The host result includes changed and unchanged payload counts
+for each requested resync. A full-copy fallback fails that host.
 
 For features available in the current source pin, deploy matching source builds
 to all selected peers:
@@ -674,6 +677,23 @@ over stdin.
 skills/atp/scripts/smoke.sh --rq-resync "$HOME/.local/bin/atp"
 skills/atp/scripts/smoke.sh --rq-resync --peer user@receiver --address 192.0.2.10
 ```
+
+For encrypted incremental transfers, run the same three phases over QUIC.
+The helper creates a temporary TLS certificate and passes a separate
+proof key to both ATP processes over stdin. It turns off compression to
+exercise fixed-chunk reuse. The baseline can use a reliable QUIC stream.
+The edit must transfer fewer bytes than a full copy and the unchanged
+retry must transfer zero file bytes. Each endpoint must report the same
+result and the destination must match the expected file in every phase.
+
+```bash
+skills/atp/scripts/smoke.sh --transport quic --quic-resync
+skills/atp/scripts/smoke.sh --transport quic --quic-resync \
+  --peer user@receiver --address 192.0.2.10 --remote-atp @installed
+```
+
+On a trusted network, `--transport all --rq-resync --quic-resync` runs both
+resync checks and one TCP transfer. Each transport gets its own deadline.
 
 Use a trusted network for RQ because authentication leaves the payload
 unencrypted. Peer checks require a known SSH host key and disable agent

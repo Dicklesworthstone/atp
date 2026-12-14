@@ -36,10 +36,13 @@ def receive(config):
     if not re.fullmatch("[0-9a-fA-F]{64}", config["sha256"]):
         raise ValueError("expected the sender's SHA-256 digest")
     digests = [config["sha256"].lower()]
-    if "edited_sha256" in config:
+    resync = "edited_sha256" in config
+    if resync:
         edited = config["edited_sha256"]
-        if not strict_rq or not isinstance(edited, str) or not re.fullmatch("[0-9a-fA-F]{64}", edited):
-            raise ValueError("resync requires authenticated RQ and an edited SHA-256 digest")
+        if not (strict_rq or transport == "quic"):
+            raise ValueError("resync requires authenticated RQ or QUIC")
+        if not isinstance(edited, str) or not re.fullmatch("[0-9a-fA-F]{64}", edited):
+            raise ValueError("resync requires an edited SHA-256 digest")
         if edited.lower() == digests[0]:
             raise ValueError("resync must change the payload")
         digests.extend([edited.lower(), edited.lower()])
@@ -55,8 +58,22 @@ def receive(config):
         out.mkdir()
         args = [binary, "recv", str(out), "--transport", transport, "--listen", config["listen"],
                 "--once", "--max-bytes", str(PAYLOAD_SIZE)]
-        args.append("--rq-authenticated-control" if strict_rq else "--no-delta")
+        if strict_rq:
+            args.append("--rq-authenticated-control")
+        elif not resync:
+            args.append("--no-delta")
+        if resync:
+            args.append(f"--{transport}-delta-chunks")
         receiver_input = {"stdin": subprocess.DEVNULL}
+        if transport == "rq" or resync:
+            proof_key = config.get("rq_key")
+            if not isinstance(proof_key, str) or not re.fullmatch("[0-9a-fA-F]{64}", proof_key):
+                raise ValueError("expected a 32-byte shared authentication key")
+            if strict_rq or resync:
+                args.append("--rq-auth-key-stdin")
+                receiver_input = {"input": (proof_key + "\n").encode("ascii")}
+            else:
+                env["ATP_RQ_AUTH_KEY_HEX"] = proof_key
         if transport == "tcp":
             # Older release binaries accept public binds without this option.
             help_text = subprocess.run(
@@ -66,15 +83,6 @@ def receive(config):
             if b"--allow-plaintext" in help_text.split():
                 args.append("--allow-plaintext")
         elif transport == "rq":
-            if not re.fullmatch("[0-9a-fA-F]{64}", config["rq_key"]):
-                raise ValueError("expected a 32-byte RQ authentication key")
-            if strict_rq:
-                args.append("--rq-auth-key-stdin")
-                receiver_input = {"input": (config["rq_key"] + "\n").encode("ascii")}
-            else:
-                env["ATP_RQ_AUTH_KEY_HEX"] = config["rq_key"]
-            if len(digests) > 1:
-                args.append("--rq-delta-chunks")
             args.extend(["--rq-round0-loss-pct", "1"])
         else:
             cert, key = root / "server.pem", root / "server.key"
@@ -95,7 +103,7 @@ def receive(config):
                 raise ValueError("committed payload is missing, incomplete, or not a regular file")
             if hashlib.sha256(payload.read_bytes()).hexdigest() != digest:
                 raise ValueError("committed payload SHA-256 differs from source")
-            if len(digests) > 1:
+            if resync:
                 records = receipt.splitlines()
                 if len(records) != 1 or not records[0].strip():
                     raise ValueError("expected one compact resync receipt per receiver")

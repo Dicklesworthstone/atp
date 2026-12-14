@@ -7,7 +7,8 @@ usage() {
   echo 'usage: fleet-install.sh --list | [--jobs N] [--timeout SECONDS] [--version vX.Y.Z] [--offline DIR | --from-source] [--with-zstd] [--with-local-sync] [--source-rev SHA] [verification options] (--all | HOST...)' >&2
   echo '  --jobs 1..64 (default 1); --timeout 1..86400 (default 300, or 3600 for source builds)' >&2
   echo '  --verify-transfer quic|tcp|rq|all --peer-address HOST=IP (once per selected host)' >&2
-  echo '  [--local-atp PATH] [--remote-python python|python3] [--rq-authenticated-control] [--rq-resync]' >&2
+  echo '  [--local-atp PATH] [--remote-python python|python3] [--rq-authenticated-control]' >&2
+  echo '  --rq-resync and --quic-resync check edits and unchanged retries on the named tier or all.' >&2
   echo '  Verification sends real traffic to each IP. TCP and RQ payloads are unencrypted.' >&2
   echo '  Rollouts require Python 3.6+ on a Unix/macOS controller; remote Windows hosts are supported.' >&2
   exit 2
@@ -47,6 +48,7 @@ local_atp=""
 remote_python=""
 strict_rq=0
 rq_resync=0
+quic_resync=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --verify-transfer)
@@ -65,6 +67,7 @@ while [ "$#" -gt 0 ]; do
       shift 2 ;;
     --rq-authenticated-control) strict_rq=1; shift ;;
     --rq-resync) rq_resync=1; shift ;;
+    --quic-resync) quic_resync=1; shift ;;
     --jobs)
       [[ "${2:-}" =~ ^[1-9][0-9]?$ ]] && [ "$2" -le 64 ] || usage
       jobs=$2
@@ -133,8 +136,8 @@ repo_root=$(cd "$script_dir/../../.." && pwd -P) || exit 1
 # Resolve every route before downloading installers or changing a host. SSH
 # aliases (especially bastion routes) do not identify a reachable ATP bind IP.
 if [[ -n $verify_transfer ]]; then
-  [[ $strict_rq == 0 || $verify_transfer == rq || $verify_transfer == all ]] || usage
-  [[ $rq_resync == 0 || $verify_transfer == rq ]] || usage
+  [[ $verify_transfer == all || $verify_transfer == rq || ( $strict_rq == 0 && $rq_resync == 0 ) ]] || usage
+  [[ $verify_transfer == all || $verify_transfer == quic || $quic_resync == 0 ]] || usage
   [[ ${#peer_addresses[@]} -eq ${#HOSTS[@]} ]] || usage
   peer_ips=$(python3 - "${HOSTS[@]}" -- "${peer_addresses[@]}" <<'ROUTES'
 import ipaddress
@@ -179,7 +182,7 @@ ROUTES
     }
   done
   SSH_OPTS+=(-o StrictHostKeyChecking=yes -o ForwardAgent=no)
-elif (( ${#peer_addresses[@]} || strict_rq || rq_resync )) || [[ -n $local_atp || -n $remote_python ]]; then
+elif (( ${#peer_addresses[@]} || strict_rq || rq_resync || quic_resync )) || [[ -n $local_atp || -n $remote_python ]]; then
   usage
 fi
 
@@ -483,7 +486,9 @@ PY
 # driver writes stdout, so peer diagnostics cannot masquerade as proof rows.
 verify_host() {
   local host=$1 ip=$2 platform=$3 log=$4 interpreter=$remote_python
-  local line tier summary="" endpoint=$ip
+  local line tier label prefix summary="" endpoint=$ip
+  local transfer_re='^([1-9][0-9]{0,4})\), SHA-256 ([0-9a-f]{64}), ([0-9]+) ms from send start through verification$'
+  local resync_re='^\(baseline=3145728, changed=([1-9][0-9]{0,6}), unchanged=0 payload bytes\)$'
   local tiers=("$verify_transfer") args=(--transport "$verify_transfer" --peer "$host" --address "$ip")
   if [[ -z $interpreter ]]; then
     if [[ $platform == windows ]]; then interpreter=python; else interpreter=python3; fi
@@ -491,6 +496,7 @@ verify_host() {
   args+=(--remote-python "$interpreter" --remote-atp @installed)
   if (( strict_rq )); then args+=(--rq-authenticated-control); fi
   if (( rq_resync )); then args+=(--rq-resync); fi
+  if (( quic_resync )); then args+=(--quic-resync); fi
   if ! "$BASH" "$script_dir/smoke.sh" "${args[@]}" -- "$local_atp" >"$log" 2>"$log.err"; then
     # Do not forward arbitrary endpoint logs (or credentials) into fleet TSV.
     grep -m 1 '^FAIL:' "$log.err" | cut -c 1-256
@@ -499,15 +505,26 @@ verify_host() {
   if [[ $ip == *:* ]]; then endpoint="[$ip]"; fi
   if [[ $verify_transfer == all ]]; then tiers=(tcp rq quic); fi
   for tier in "${tiers[@]}"; do
-    line=$(grep -F -- "OK: 3 MiB $tier transfer to $host ($endpoint:" "$log") || return 1
-    [[ $line =~ ,\ SHA-256\ ([0-9a-f]{64}),\ ([0-9]+)\ ms\ from\ send\ start\ through\ verification$ ]] || return 1
-    summary+=" $tier.sha256=${BASH_REMATCH[1]} $tier.ms=${BASH_REMATCH[2]}"
+    prefix="OK: 3 MiB $tier transfer to $host ($endpoint:"
+    line=$(grep -F -- "$prefix" "$log") || return 1
+    [[ $line == "$prefix"* ]] || return 1
+    [[ ${line#"$prefix"} =~ $transfer_re ]] || return 1
+    (( BASH_REMATCH[1] <= 65535 )) || return 1
+    summary+=" $tier.sha256=${BASH_REMATCH[2]} $tier.ms=${BASH_REMATCH[3]}"
+
+    # A full copy can pass the hash check even if the receiver silently
+    # ignored delta negotiation. Require a distinct receipt for each edit.
+    case $tier in
+      rq) (( rq_resync )) || continue; label=RQ ;;
+      quic) (( quic_resync )) || continue; label=QUIC ;;
+      *) continue ;;
+    esac
+    prefix="OK: authenticated $label resync verified "
+    line=$(grep "^$prefix" "$log") || return 1
+    [[ ${line#"$prefix"} =~ $resync_re ]] || return 1
+    (( BASH_REMATCH[1] < 3145728 )) || return 1
+    summary+=" $tier.changed_bytes=${BASH_REMATCH[1]} $tier.unchanged_bytes=0"
   done
-  if (( rq_resync )); then
-    line=$(grep '^OK: authenticated RQ resync verified ' "$log") || return 1
-    [[ $line =~ baseline=3145728,\ changed=([1-9][0-9]*),\ unchanged=0\ payload\ bytes ]] || return 1
-    summary+=" rq.changed_bytes=${BASH_REMATCH[1]} rq.unchanged_bytes=0"
-  fi
   printf 'verified=%s address=%s%s' "$verify_transfer" "$ip" "$summary"
 }
 
@@ -616,7 +633,7 @@ worker="$rollout_stage/worker.sh"
 {
   printf '#!/usr/bin/env bash\nset -uo pipefail\n'
   declare -p SSH_OPTS version installer_ref bundle source_mode source_features \
-    source_revision source_stage repo_root script_dir verify_transfer local_atp remote_python strict_rq rq_resync
+    source_revision source_stage repo_root script_dir verify_transfer local_atp remote_python strict_rq rq_resync quic_resync
   declare -f install_source_unix install_source_windows install_windows \
     offline_installer_dir offline_unix offline_windows verify_host run_host
   printf '\nrun_host "$1" "$2" "$3"\n'

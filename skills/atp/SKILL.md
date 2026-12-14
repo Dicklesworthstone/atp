@@ -22,6 +22,7 @@ dependencies:
 | Send to a machine you've sent to before | `~/.config/atp/peers/<host>.md` — reuse the saved command verbatim; do NOT rediscover transport/certs/data-host |
 | Verify atp works in this environment | `scripts/smoke.sh` for authenticated RQ, or `scripts/smoke.sh --transport all` for TCP, RQ, and QUIC |
 | Verify authenticated RQ delta reuse with matching source builds | `scripts/smoke.sh --rq-resync` checks full, edited and unchanged transfers. Add `--peer HOST --address IP` for a trusted network with a known SSH host key. |
+| Verify encrypted QUIC delta reuse with matching source builds | `scripts/smoke.sh --transport quic --quic-resync` checks full, edited and unchanged transfers. Add `--peer HOST --address IP` for a known SSH host. Requires OpenSSL on the controller. |
 | Send/receive a file or tree | Canonical Invocations below — pick the row from Choose a Transport first |
 | Judge whether a transfer succeeded | exit code 0, or pipe the report into `scripts/check-report.sh` |
 | Check what was published locally after an interrupted receive or SSH pull | `scripts/check-report.sh --local-commit receiver.json` checks the receiver’s recorded publication and identifies later errors. |
@@ -122,8 +123,11 @@ transfer smoke test afterward or request it during installation. Use
 `--verify-transfer quic --peer-address HOST=IP` with a reachable IP for each
 selected host, known host keys, a matching local ATP sender and OpenSSL.
 The helper checks the installed binary and reports the SHA-256 and elapsed
-milliseconds for each verified transport. On a trusted network with matching
-source builds, use `--verify-transfer rq --rq-resync` to check delta reuse.
+milliseconds for each verified transport. For matching source builds,
+`--verify-transfer quic --quic-resync` verifies encrypted chunk reuse and a
+zero-payload retry. On a trusted network, use `--verify-transfer rq --rq-resync`
+or `--verify-transfer all --rq-resync --quic-resync`. Check the per-tier
+changed and unchanged byte counts alongside the digest.
 Verification failures leave the installed binary in place and fail that host.
 
 ## Distribute a pinned artifact across a fleet
