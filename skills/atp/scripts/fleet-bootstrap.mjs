@@ -85,7 +85,7 @@ export async function readChecksums(path) {
     entries.push({ name, sha256: match[1].toLowerCase() });
   }
   if (!entries.length) throw new Error('--checksums contains no files');
-  return { entries, digest: createHash('sha256').update(bytes).digest('hex') };
+  return { entries, digest: createHash('sha256').update(bytes).digest('hex'), bytes };
 }
 
 async function findSsh(signal) {

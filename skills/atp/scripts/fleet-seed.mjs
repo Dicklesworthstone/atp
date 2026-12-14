@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { isIPv4 } from 'node:net';
-import { realpath, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -858,7 +858,7 @@ export async function releasePlan(options, recipients) {
       || options.seed !== undefined || options.resume || sourceDir !== undefined)) {
     throw new Error('--verify-only requires a checksum list and a host list without transfer or inventory modes');
   }
-  const { entries, digest } = await readChecksums(checksums);
+  const { entries, digest, bytes } = await readChecksums(checksums);
   if (options.checksumsSha256 !== undefined && (!/^[a-f0-9]{64}$/i.test(options.checksumsSha256)
       || options.checksumsSha256.toLowerCase() !== digest)) {
     throw new Error('checksum list does not match --checksums-sha256');
@@ -876,10 +876,122 @@ export async function releasePlan(options, recipients) {
     source: root && join(root, first.name), inventory,
     discover: options.discover || (!inventory && !options.controllerOnly && options.seed === undefined),
     resume: options.resume || options.seed !== undefined }, recipients);
-  return { config, entries, digest, prefix, root, verifyOnly: options.verifyOnly ?? false };
+  return { config, entries, digest, prefix, root, checksumsBase64: bytes.toString('base64'),
+    verifyOnly: options.verifyOnly ?? false };
+}
+
+function releaseRequest(plan, operation = 'verify') {
+  return { version: 1, operation, directory: plan.prefix === '/' ? '/' : plan.prefix.slice(0, -1),
+    checksums_base64: plan.checksumsBase64, checksums_sha256: plan.digest,
+    max_bytes: plan.config.maxBytes, nonce: randomBytes(32).toString('hex') };
+}
+
+async function runRelease(plan, recipient, request, signal) {
+  const helper = await readFile(new URL('./fleet-release.py', import.meta.url), 'utf8');
+  try {
+    const { stdout } = await execSsh('ssh', [
+      '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none', '-o', 'ConnectTimeout=15', '--', recipient,
+      ['python3', '-c', helper].map(shellQuote).join(' '),
+    ], { signal, timeout: plan.config.timeout * 1000,
+      maxBuffer: 1024 + 1536 * plan.entries.length, input: JSON.stringify(request) + '\n' });
+    return stdout;
+  } catch (error) {
+    const detail = String(error.stderr || '').trim().slice(-2048);
+    throw new Error('SSH release ' + request.operation + ' failed ('
+      + (error.signal || error.code || error.message) + ')' + (detail ? ': ' + detail : ''));
+  }
+}
+
+export function verifiedReleaseReceipt(output, plan, nonce) {
+  const report = parseReport(output);
+  const directory = plan.prefix === '/' ? '/' : plan.prefix.slice(0, -1);
+  if (!consistentSuccess(report) || report.event !== 'atp_fleet_release_verified'
+      || report.version !== 1 || report.nonce !== nonce || report.directory !== directory
+      || report.checksums_sha256 !== plan.digest || report.files !== plan.entries.length
+      || !Array.isArray(report.results) || report.results.length !== plan.entries.length) {
+    throw new Error('release verification does not match the requested manifest, directory and inspection');
+  }
+  let verified = 0, missing = 0, failed = 0, bytes = 0;
+  for (const [index, row] of report.results.entries()) {
+    const entry = plan.entries[index];
+    if (!row || row.name !== entry.name || row.sha256 !== entry.sha256) {
+      throw new Error('release verification did not account for each artifact in manifest order');
+    }
+    if (row.status === 'verified' && consistentSuccess(row)
+        && Number.isSafeInteger(row.bytes) && row.bytes >= 0 && row.bytes <= plan.config.maxBytes) {
+      verified++;
+      bytes += row.bytes;
+    } else if (row.status === 'missing' && !Object.hasOwn(row, 'bytes') && !row.error) missing++;
+    else if (row.status === 'failed' && !Object.hasOwn(row, 'bytes')
+        && typeof row.error === 'string' && row.error.length > 0 && row.error.length <= 2048) failed++;
+    else throw new Error('release verification contains invalid or contradictory artifact evidence');
+  }
+  if (!Number.isSafeInteger(bytes) || report.bytes !== bytes || report.verified_files !== verified
+      || report.missing !== missing || report.failed !== failed
+      || report.status !== (verified === plan.entries.length ? 'verified' : 'incomplete')) {
+    throw new Error('release verification totals disagree with the individual artifacts');
+  }
+  return report;
+}
+
+export async function verifyRelease(plan, emit, signal, operations = {}) {
+  const { config, entries, prefix, digest } = plan;
+  const controller = new AbortController();
+  const workersSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const hosts = config.recipients, complete = new Set(), failedFiles = new Set(), active = new Map();
+  const summary = { event: 'atp_fleet_release_complete', checksums_sha256: digest, files: entries.length,
+    mode: 'verify', files_started: 0, failed_files: [], committed: 0, already_present: 0,
+    controller_committed: 0, failed: 0, missing: 0, unstarted: 0 };
+  let next = 0;
+  try {
+    while (next < hosts.length || active.size) {
+      while (!workersSignal.aborted && next < hosts.length && active.size < config.jobs) {
+        const recipient = hosts[next++], request = releaseRequest(plan);
+        active.set(recipient, Promise.resolve().then(() =>
+          (operations.release ?? runRelease)(plan, recipient, request, workersSignal))
+          .then(output => ({ recipient, receipt: verifiedReleaseReceipt(output, plan, request.nonce) }),
+            error => ({ recipient, error: String(error?.message || error) }))
+          .catch(error => ({ recipient, error: String(error?.message || error) })));
+      }
+      if (!active.size) break;
+      const result = await Promise.race(active.values());
+      active.delete(result.recipient);
+      const receipt = result.receipt;
+      if (receipt) {
+        summary.already_present += receipt.verified_files;
+        summary.missing += receipt.missing;
+        summary.failed += receipt.failed;
+        if (receipt.status === 'verified') complete.add(result.recipient);
+        for (const row of receipt.results) {
+          if (row.status !== 'verified') failedFiles.add(prefix + row.name);
+        }
+      } else {
+        summary.failed += entries.length;
+        for (const entry of entries) failedFiles.add(prefix + entry.name);
+      }
+      emit({ event: 'atp_fleet_release_recipient', stage: 'verify', recipient: result.recipient,
+        status: receipt?.status ?? 'failed', ...(receipt ? { receipt } : { error: result.error }) });
+    }
+  } finally {
+    // Reporting failure must not abandon an SSH worker or leave its promises
+    // unobserved. Cancellation drains the owned local process groups.
+    controller.abort();
+    await Promise.allSettled(active.values());
+  }
+  summary.files_started = next ? entries.length : 0;
+  summary.files_unstarted = entries.length - summary.files_started;
+  summary.unstarted_hosts = hosts.slice(next);
+  summary.unstarted = summary.unstarted_hosts.length * entries.length;
+  summary.failed_files = entries.map(entry => prefix + entry.name).filter(file => failedFiles.has(file));
+  summary.complete_hosts = hosts.filter(host => complete.has(host));
+  summary.incomplete_hosts = hosts.filter(host => !complete.has(host));
+  return summary;
 }
 
 export async function distributeRelease(plan, pull, emit, signal, operations) {
+  if (plan.verifyOnly) return verifyRelease(plan, emit, signal, operations);
   const { config, entries, digest, prefix, root, verifyOnly } = plan;
   // Existing seed aliases without a controller source are inputs, not
   // destinations. A host must have positive evidence for every artifact.

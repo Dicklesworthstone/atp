@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { distribute, distributeRelease, fleetOptions, inspectedArtifact, pullCommand, releasePlan,
-  seedFleet, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
+  seedFleet, verifiedReceipt, verifiedReleaseReceipt, verifyRelease } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
@@ -1218,17 +1218,26 @@ test('release verification binds the exact list and requires a live match on eac
   }
   const plan = await releasePlan(flags, hosts);
   const seen = [];
+  const nonces = new Set();
   const result = await distributeRelease(plan, () => assert.fail('verification cannot pull'),
     () => {}, undefined, {
-      probe: (cfg, host) => {
-        seen.push([cfg.file, host]);
-        if (host === 'partial' && cfg.file.endsWith('/first')) return missing(cfg);
-        if (host === 'stale' && cfg.file.endsWith('/second')) return descriptor({ ...cfg, sha256: 'c'.repeat(64) });
-        return descriptor(cfg);
+      release: (cfg, host, request) => {
+        seen.push(host);
+        assert.equal(Buffer.from(request.checksums_base64, 'base64').toString(), list);
+        assert.equal(request.operation, 'verify');
+        assert.match(request.nonce, /^[0-9a-f]{64}$/);
+        nonces.add(request.nonce);
+        return releaseReceipt(cfg, request, entry => {
+          if (host === 'partial' && entry.name === 'first') return { status: 'missing' };
+          if (host === 'stale' && entry.name === 'second') return { status: 'failed', error: 'SHA-256 mismatch' };
+          return { status: 'verified', bytes: 80 };
+        });
       },
+      probe: () => assert.fail('whole-release verification must not start per-artifact probes'),
       send: () => assert.fail('verification cannot upload'),
     });
-  assert.equal(seen.length, 8);
+  assert.equal(seen.length, 4);
+  assert.equal(nonces.size, 4);
   assert.equal(result.mode, 'verify');
   assert.deepEqual(result.complete_hosts, ['good', 'ready']);
   assert.deepEqual(result.incomplete_hosts, ['partial', 'stale']);
@@ -1236,6 +1245,76 @@ test('release verification binds the exact list and requires a live match on eac
   assert.deepEqual([result.failed, result.already_present, result.missing], [1, 6, 1]);
   writeFileSync(checksums, list.replaceAll('\n', '\r\n'));
   await assert.rejects(releasePlan(flags, hosts), /--checksums-sha256/);
+});
+
+function releaseReceipt(plan, request, outcome = () => ({ status: 'verified', bytes: 80 })) {
+  const results = plan.entries.map(entry => ({ ...entry, ...outcome(entry) }));
+  const verified = results.filter(row => row.status === 'verified');
+  return JSON.stringify({ event: 'atp_fleet_release_verified', version: 1,
+    status: verified.length === results.length ? 'verified' : 'incomplete',
+    directory: request.directory, checksums_sha256: plan.digest, nonce: request.nonce,
+    files: results.length, verified_files: verified.length, missing: results.filter(row => row.status === 'missing').length,
+    failed: results.filter(row => row.status === 'failed').length,
+    bytes: verified.reduce((sum, row) => sum + row.bytes, 0), results });
+}
+
+test('whole-release receipts reject stale, partial and contradictory success evidence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-release-receipt-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  first\n' + digest + '  second\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/release', verifyOnly: true }, ['edge']);
+  const request = { directory: '/srv/release', nonce: 'b'.repeat(64) };
+  const good = releaseReceipt(plan, request);
+  assert.equal(verifiedReleaseReceipt(good, plan, request.nonce).verified_files, 2);
+  for (const change of [
+    row => { row.nonce = 'c'.repeat(64); }, row => { row.directory = '/other'; },
+    row => { row.checksums_sha256 = digest; }, row => { row.verified_files = 1; },
+    row => { row.results.reverse(); }, row => { row.results.pop(); },
+    row => { row.results[1] = row.results[0]; }, row => { row.bytes++; },
+    row => { row.results[0].sha256 = 'f'.repeat(64); }, row => { row.missing = 1; },
+    row => { row.results[0].bytes = -1; }, row => { row.results[0].error = 'corrupt'; },
+    row => { row.committed = false; }, row => { row.results[0].committed = false; },
+    row => { row.status = 'incomplete'; }, row => { row.results[0].bytes = plan.config.maxBytes + 1; },
+  ]) {
+    const row = JSON.parse(good);
+    change(row);
+    assert.throws(() => verifiedReleaseReceipt(JSON.stringify(row), plan, request.nonce));
+  }
+  assert.throws(() => verifiedReleaseReceipt(good + '\n' + good, plan, request.nonce));
+  assert.throws(() => verifiedReleaseReceipt(good.replace('"version":1', '"version":1,"version":1'), plan, request.nonce));
+});
+
+test('whole-release verification bounds host concurrency and drains cancellation or reporting failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-release-drain-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  first\n' + digest + '  second\n');
+  const plan = await releasePlan({ checksums, dest: '/srv/release', verifyOnly: true, jobs: '2' }, ['a', 'b', 'c', 'd']);
+  const controller = new AbortController(), started = [], ended = [];
+  const result = await verifyRelease(plan, () => controller.abort(), controller.signal, {
+    release: async (cfg, host, request, signal) => {
+      started.push(host);
+      if (host === 'a') return releaseReceipt(cfg, request);
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      ended.push(host);
+      throw new Error('cancelled');
+    },
+  });
+  assert.deepEqual(started, ['a', 'b']);
+  assert.deepEqual(ended, ['b']);
+  assert.deepEqual(result.complete_hosts, ['a']);
+  assert.deepEqual(result.incomplete_hosts, ['b', 'c', 'd']);
+  assert.deepEqual(result.unstarted_hosts, ['c', 'd']);
+  assert.equal(result.unstarted, 4);
+  let drained = false;
+  await assert.rejects(verifyRelease(plan, () => { throw new Error('report failed'); }, undefined, {
+    release: async (cfg, host, request, signal) => {
+      if (host === 'a') return releaseReceipt(cfg, request);
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      drained = true;
+      throw new Error('cancelled');
+    },
+  }), /report failed/);
+  assert.equal(drained, true);
 });
 
 test('verify-only CLI rejects the wrong list before SSH and returns failure on missing content', () => {

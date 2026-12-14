@@ -1179,7 +1179,18 @@ for a successful summary before switching consumers to it. The summary
 lists `complete_hosts` and `incomplete_hosts` based on the individual
 files verified during that run. To check a deployment again, `--verify-only`
 reads every destination afresh and exits unsuccessfully if even one file
-is missing, inaccessible or different. A normal `--inventory` scan treats
+is missing, inaccessible or different. Verification uses one SSH call and
+one Python 3 process per host for the whole list, with up to `--jobs` hosts
+running concurrently. It streams each file through SHA-256, checks that
+files and the directory remain unchanged during inspection, and binds the
+response to a fresh request. It needs Python 3 on the hosts and does not
+require an ATP executable. The `--timeout` applies to each host's whole
+inspection and `--max-bytes` still applies to each individual file.
+The per-host `atp_fleet_release_recipient` record includes the outcome of
+every listed artifact. The summary retains file/host counts and adds
+`unstarted_hosts` for inspections cancelled before they began. Files
+outside the list are left alone and do not affect verification.
+A normal `--inventory` scan treats
 missing files as expected. After ensuring remote writers have stopped,
 repeat the distribution command to reuse completed files.
 
