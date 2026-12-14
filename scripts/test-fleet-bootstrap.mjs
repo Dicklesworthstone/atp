@@ -81,6 +81,25 @@ test('bad pins, symlinks and nonregular inputs never leave a usable snapshot', p
   });
 });
 
+test('bootstrap rejects a split SSH wrapper path and checks bonded capacity before copying', posix, async () => {
+  await fixture(async ({ directory, source, data }) => {
+    const unsafe = join(directory, 'staging:other');
+    await mkdir(unsafe);
+    process.env.TMPDIR = unsafe;
+    await assert.rejects(prepareSnapshot(source, 'artifact', sha256(data)), /TMPDIR/);
+    assert.deepEqual(await readdir(unsafe), []);
+    process.env.TMPDIR = directory;
+    const large = join(directory, 'large.bin');
+    const input = await open(large, 'wx');
+    await input.truncate(20214835201);
+    await input.close();
+    const before = await readdir(directory);
+    await assert.rejects(prepareSnapshot(large, 'artifact', sha256(data), undefined, 25000000000, 20214835200),
+      /bonded file limit.*controller-only/);
+    assert.deepEqual(await readdir(directory), before);
+  });
+});
+
 test('snapshot byte limits reject oversized sources before staging and admit exact or empty files', posix, async () => {
   await fixture(async ({ directory, source, data }) => {
     const sparse = join(directory, 'over-4-GiB');

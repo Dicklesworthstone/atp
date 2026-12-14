@@ -1039,6 +1039,9 @@ For bonded pulls, the pinned codec can address 256 blocks per regular file.
 The controller sizes these blocks from the verified file length or, until a
 length is available, the configured byte limit. With 1,400-byte symbols the
 bonded file ceiling is 20,214,835,200 bytes, even with a higher `--max-bytes`.
+For a larger local file use `--source` with `--controller-only` and an
+explicit byte limit. A rollout configured for bonded distribution rejects
+an oversized local file before staging it or contacting hosts.
 Larger blocks can increase memory and repair traffic. Use the exact release
 size as the limit when starting from uninspected seeds. Each newly committed
 copy must report the exact requested path and agree with the known byte count
@@ -1105,6 +1108,12 @@ node skills/atp/scripts/fleet-seed.mjs \
 ```
 
 Before connecting, the helper streams the source into a private local snapshot and verifies the release digest. The snapshot uses the requested remote filename, so the original local name may differ. Allow temporary disk space for one artifact copy. All seed uploads read that same verified snapshot, even if the original source changes afterward. Each selected seed is inspected first: matching files are reused, missing files receive an outbound SSH-stdio upload, and conflicts or unavailable inspections fail without uploading. A successful upload must then pass a fresh descriptor check of the exact remote path, digest, and byte count before the seed can donate. The initial upload needs no ATP listener or inbound SSH access to the controller, and retains strict known-host checking and disabled agent forwarding. Repeat `--seed` to prepare more initial copies; uploads are bounded by `--jobs`. Omit recipients to prepare only the selected seeds.
+
+The private staging directory also contains the wrapper that enforces SSH
+host-key policy. If the system temporary filesystem is mounted `noexec`,
+set `TMPDIR` to a private directory on an executable filesystem before
+running the command. Its path must not contain a colon. Failure to prepare
+or execute the wrapper stops the upload.
 
 With explicit seeds the controller emits an `atp_fleet_seed` result per attempted seed and adds `seed_committed`, `seed_already_present`, `seed_failed`, and a `seed_unstarted` list to the summary. Failed seeds do not enter the donor pool. Successful seeds can still complete the remaining rollout. Any failed or unstarted seed makes the command exit unsuccessfully. An upload that disconnects after publication is not retried automatically. After ensuring remote work is idle, rerun the command to inspect and reuse any completed seed copy.
 

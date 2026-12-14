@@ -112,7 +112,7 @@ export async function removeSnapshot(state) {
   snapshots.set(state, null);
 }
 
-export async function prepareSnapshot(source, targetBasename, expectedSha, signal, maxBytes) {
+export async function prepareSnapshot(source, targetBasename, expectedSha, signal, maxBytes, bondedLimit) {
   signal?.throwIfAborted();
   maxBytes = parseMaxBytes(maxBytes);
   if (process.platform === 'win32' || !Number.isInteger(constants.O_NOFOLLOW)) {
@@ -128,7 +128,19 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
   if (typeof expectedSha !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedSha)) {
     throw new Error('bootstrap requires a pinned SHA-256');
   }
+  // PATH lookup skips non-executable candidates. A split or unusable shim
+  // directory would let ATP reach a different ssh with weaker options.
+  const staging = resolve(tmpdir());
+  if (staging.includes(delimiter)) {
+    throw new Error('choose an executable TMPDIR without the PATH delimiter ' + delimiter);
+  }
   const ssh = await findSsh(signal);
+  const checkGeometry = bytes => {
+    if (bondedLimit !== undefined && bytes > bondedLimit) {
+      throw new Error('source exceeds the bonded file limit of ' + bondedLimit
+        + ' bytes. Use --controller-only with a recipient list for direct uploads');
+    }
+  };
   let input, state;
   try {
     signal?.throwIfAborted();
@@ -141,13 +153,29 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
       throw new Error('local --source is ' + info.size + ' bytes which exceeds --max-bytes ' + maxBytes);
     }
     signal?.throwIfAborted();
-    const directory = await mkdtemp(join(tmpdir(), 'atp-fleet-bootstrap-'));
+    checkGeometry(info.size);
+    const directory = await mkdtemp(join(staging, 'atp-fleet-bootstrap-'));
     state = { directory, file: join(directory, 'payload', targetBasename), bytes: 0,
       sshPath: join(directory, 'bin') };
     snapshots.set(state, directory);
     await chmod(directory, 0o700);
     await mkdir(join(directory, 'payload'), { mode: 0o700 });
     await mkdir(state.sshPath, { mode: 0o700 });
+    // ATP supplies accept-new before its raw SSH options. OpenSSH keeps the
+    // first value, so enforce fleet policy before ATP's arguments.
+    const strict = ['-T', '-x', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none', '-o', 'ControlPersist=no', '-o', 'ConnectTimeout=15',
+      '-o', 'ForwardX11=no', '-o', 'PermitLocalCommand=no', '-o', 'RequestTTY=no',
+      '-o', 'RemoteCommand=none'];
+    const wrapper = join(state.sshPath, 'ssh');
+    await writeFile(wrapper, '#!/bin/sh\nexec '
+      + [ssh, ...strict].map(shellQuote).join(' ') + ' "$@"\n', { flag: 'wx', mode: 0o700 });
+    try {
+      await access(wrapper, constants.X_OK);
+    } catch (cause) {
+      throw new Error('fleet SSH wrapper cannot run. Choose a private executable TMPDIR', { cause });
+    }
     signal?.throwIfAborted();
     const hash = createHash('sha256');
     const digest = new Transform({
@@ -159,6 +187,7 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
           callback(new Error('local --source exceeds --max-bytes ' + maxBytes + ' while preparing the snapshot'));
           return;
         }
+        try { checkGeometry(bytes); } catch (error) { callback(error); return; }
         state.bytes = bytes;
         hash.update(chunk);
         callback(null, chunk);
@@ -172,16 +201,6 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
       throw new Error('local --source SHA-256 does not match the pinned artifact');
     }
     await chmod(state.file, 0o400);
-    // ATP currently supplies accept-new before its raw SSH options. OpenSSH
-    // keeps the first value, so enforce fleet policy before ATP's arguments.
-    // Resolve the original executable before installing this private PATH shim.
-    const strict = ['-T', '-x', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-      '-o', 'ForwardAgent=no', '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no',
-      '-o', 'ControlPath=none', '-o', 'ControlPersist=no', '-o', 'ConnectTimeout=15',
-      '-o', 'ForwardX11=no', '-o', 'PermitLocalCommand=no', '-o', 'RequestTTY=no',
-      '-o', 'RemoteCommand=none'];
-    await writeFile(join(state.sshPath, 'ssh'), '#!/bin/sh\nexec '
-      + [ssh, ...strict].map(shellQuote).join(' ') + ' "$@"\n', { flag: 'wx', mode: 0o700 });
     signal?.throwIfAborted();
     return Object.freeze(state);
   } catch (error) {
@@ -191,8 +210,9 @@ export async function prepareSnapshot(source, targetBasename, expectedSha, signa
     }
     try { await removeSnapshot(state); } catch (failure) { cleanup.push(failure); }
     if (cleanup.length) {
-      throw new AggregateError([error, ...cleanup], error.message
-        + '; local snapshot cleanup failed: ' + cleanup.map(failure => failure.message).join('; '));
+      const details = cleanup.map(failure => failure.message).join('; ');
+      throw Object.assign(new AggregateError([error, ...cleanup], error.message
+        + '; local snapshot cleanup failed: ' + details), { cleanup_error: details });
     }
     throw error;
   }

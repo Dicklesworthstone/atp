@@ -1299,6 +1299,19 @@ test('a release stops after cleanup failure or cancellation and accounts for rem
   writeFileSync(checksums, digest + '  one\n' + digest + '  two\n' + digest + '  three\n');
   const plan = await releasePlan({ checksums, dest: '/', sourceDir: dir, seed: 'origin' }, ['a', 'b']);
   assert.equal(plan.config.resume, true);
+  let preparations = 0;
+  const failed = await distributeRelease(plan, () => assert.fail('no pulls'), () => {}, undefined, {
+    prepare: async (...args) => {
+      preparations++;
+      assert.equal(args[5], 20214835200);
+      throw Object.assign(new Error('failed to prepare snapshot'), { cleanup_error: 'cleanup denied' });
+    },
+    probe: () => assert.fail('no SSH after failed local validation'),
+  });
+  assert.equal(preparations, 1);
+  assert.deepEqual(failed.failed_files, ['/one']);
+  assert.deepEqual([failed.files_unstarted, failed.unstarted], [2, 9]);
+  assert.deepEqual(failed.complete_hosts, []);
   for (const cancel of [true, false]) {
     const controller = new AbortController(), snapshots = [];
     const summary = await distributeRelease(plan, () => assert.fail('all files present'),

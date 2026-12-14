@@ -200,6 +200,7 @@ size and enforces the limit while copying, before any host is contacted.
 The helper sizes bonded blocks automatically. Set the limit to the known
 artifact size when using uninspected seeds to keep the initial blocks small.
 The pinned bonded format supports up to 20,214,835,200 bytes per regular file.
+For a larger local source, use `--controller-only` and raise `--max-bytes`.
 Promotion requires a receipt for the exact destination and matching byte count.
 
 Add `--source ./local-release.tar` to prepare the selected seeds automatically.
@@ -209,7 +210,8 @@ is hashed against the supplied release digest before SSH and uses the remote
 filename; reserve temporary space for one full artifact copy. Matching seed
 files are reused, only missing seed paths receive an outbound SSH-stdio upload,
 and a fresh remote descriptor must verify the exact file after uploading.
-Strict host-key checking remains enabled. Seed preparation is bounded by
+The strict SSH wrapper requires an executable `TMPDIR` with no colon in
+its path. Seed preparation is bounded by
 `--jobs`, requires no inbound SSH access to the controller, and can run alone
 by omitting recipients. `--bwlimit` applies to later bonded transfers, not
 these initial uploads. Seed outcomes are reported separately; a failed or

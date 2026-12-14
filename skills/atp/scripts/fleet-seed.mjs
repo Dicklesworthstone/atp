@@ -747,14 +747,17 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
   let snapshot;
   try {
     const prepare = operations.prepare ?? prepareSnapshot;
+    const directPlacements = config.discover ? (config.minDonors ?? 1) : 0;
+    const usesBonding = !config.controllerOnly && config.recipients.length > directPlacements;
     snapshot = await prepare(config.source, config.file.slice(config.file.lastIndexOf('/') + 1),
-      config.sha256, signal, config.maxBytes);
+      config.sha256, signal, config.maxBytes, usesBonding ? maxBondedBytes : undefined);
   } catch (error) {
     const message = 'Local artifact preparation failed: ' + String(error?.message || error);
     emit({ event: 'atp_fleet_prepare_failed', error: message });
     return { event: 'atp_fleet_complete', sha256: config.sha256, committed: 0,
       already_present: 0, failed: 0, unstarted: [...config.recipients],
-      ...stats, seed_unstarted: [...seeds], error: message };
+      ...stats, seed_unstarted: [...seeds], error: message,
+      ...(error?.cleanup_error ? { cleanup_error: error.cleanup_error } : {}) };
   }
 
   const ready = [], active = new Map();
