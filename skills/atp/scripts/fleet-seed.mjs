@@ -2,9 +2,11 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { isIPv4 } from 'node:net';
+import { realpath, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { bootstrapCommand, parseMaxBytes, parseReport, prepareSnapshot, removeSnapshot,
+import { bootstrapCommand, parseMaxBytes, parseReport, prepareSnapshot, readChecksums, removeSnapshot,
   verifiedBootstrapReceipt } from './fleet-bootstrap.mjs';
 
 // A detached supervisor remains the process-group leader until it has stopped
@@ -627,6 +629,8 @@ export async function distribute(config, pull, emit, signal, probe = runProbe, b
 
 const help = `Usage: fleet-seed.mjs --seed HOST [--seed HOST ...] --file /srv/artifact --sha256 HEX [--source LOCALFILE] [--local-atp PATH] [--resume] [--jobs N] [--uploads-per-donor N] [--donors-per-transfer N] [--min-donors N] [--bwlimit BYTES_PER_SEC] [--max-bytes BYTES] [--timeout SECONDS] [--atp PATH] [RECIPIENT...]
 
+--checksums SHA256SUMS --dest /srv/release [--source-dir DIR] HOST... distributes a release in list order. Supply a trusted sha256sum file of basenames instead of --file, --sha256 and --source. The controller inspects each artifact independently and reuses verified copies. Add --inventory for a read-only scan without --source-dir.
+
 --source LOCALFILE without --seed inspects the listed hosts and creates only enough verified seeds to start the cascade. With --seed it prepares the named seeds first. Matching seed files are reused and conflicts fail. Requires a local ATP source build and Python 3 on inspected hosts. --local-atp selects the local executable and --atp selects remote ATP. Recipients may be omitted only with explicit seeds and --source.
 
 --controller-only with --source sends directly over SSH-stdio to every missing host, with no peer connections. Do not combine with --seed or peer transfer options.
@@ -832,9 +836,74 @@ export async function seedFleet(config, pull, emit, signal, operations = {}) {
   return { ...result, ...stats, ...(cleanupError ? { cleanup_error: cleanupError } : {}) };
 }
 
+function unsuccessful(result) {
+  return Boolean(result.failed || result.unstarted.length || result.seed_failed || result.seed_unstarted?.length
+    || result.error || result.cleanup_error);
+}
+
+// All rows share one host policy. Validate it once, before touching a
+// remote. Do not expand a potentially large files × hosts matrix in memory.
+export async function releasePlan(options, recipients) {
+  const { checksums, dest, sourceDir } = options;
+  if (options.file !== undefined || options.sha256 !== undefined || options.source !== undefined
+      || typeof dest !== 'string' || !dest.startsWith('/') || (dest !== '/' && dest.endsWith('/'))) {
+    throw new Error('--checksums requires --dest /absolute/directory and excludes --file, --sha256 and --source');
+  }
+  const { entries, digest } = await readChecksums(checksums);
+  let root;
+  if (sourceDir !== undefined) {
+    if (!sourceDir || options.inventory) throw new Error('--source-dir requires a local directory and excludes --inventory');
+    root = await realpath(sourceDir);
+    if (!(await stat(root)).isDirectory()) throw new Error('--source-dir must name a directory');
+  }
+  const prefix = dest === '/' ? '/' : dest + '/';
+  const first = entries[0];
+  const config = fleetOptions({ ...options, file: prefix + first.name, sha256: first.sha256,
+    source: root && join(root, first.name),
+    discover: options.discover || (!options.inventory && !options.controllerOnly && options.seed === undefined),
+    resume: options.resume || options.seed !== undefined }, recipients);
+  return { config, entries, digest, prefix, root };
+}
+
+export async function distributeRelease(plan, pull, emit, signal, operations) {
+  const { config, entries, digest, prefix, root } = plan;
+  const summary = { event: 'atp_fleet_release_complete', checksums_sha256: digest, files: entries.length,
+    files_started: 0, failed_files: [], committed: 0, already_present: 0, controller_committed: 0,
+    failed: 0, unstarted: 0, ...(config.inventory ? { missing: 0 } : {}) };
+  // Finish one artifact before starting another. This preserves the global
+  // job and per-donor limits and needs space for just one local snapshot.
+  for (const { name, sha256 } of entries) {
+    if (signal?.aborted) break;
+    summary.files_started++;
+    const file = prefix + name;
+    const report = row => emit({ ...row, file, sha256 });
+    const result = await seedFleet({ ...config, sha256, file, source: root && join(root, name) },
+      pull, report, signal, operations);
+    report(result);
+    if (unsuccessful(result)) summary.failed_files.push(file);
+    summary.failed += result.failed + (result.seed_failed ?? 0);
+    summary.unstarted += result.unstarted.length + (result.seed_unstarted?.length ?? 0);
+    if (config.inventory) {
+      summary.already_present += result.donors.length;
+      summary.missing += result.missing.length;
+    } else {
+      summary.committed += result.committed + (result.seed_committed ?? 0);
+      summary.already_present += result.already_present + (result.seed_already_present ?? 0);
+      summary.controller_committed += (result.controller_committed ?? 0) + (result.seed_committed ?? 0);
+    }
+    // A failed cleanup may leave a full snapshot behind. Do not accumulate
+    // more private copies when the controller cannot retire the first one.
+    if (result.cleanup_error) break;
+  }
+  summary.files_unstarted = entries.length - summary.files_started;
+  summary.unstarted += summary.files_unstarted * (config.recipients.length + (root ? config.seeds.length : 0));
+  return summary;
+}
+
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     seed: { type: 'string', multiple: true }, file: { type: 'string' }, sha256: { type: 'string' },
+    checksums: { type: 'string' }, dest: { type: 'string' }, 'source-dir': { type: 'string' },
     'donors-per-transfer': { type: 'string' }, 'min-donors': { type: 'string' }, bwlimit: { type: 'string' },
     'max-bytes': { type: 'string' },
     'uploads-per-donor': { type: 'string' },
@@ -853,21 +922,31 @@ async function main() {
       + 'Both require Python 3 and ATP on the hosts. Omit --seed and --resume. Inventory also excludes --source.');
     return;
   }
-  const config = fleetOptions({ ...values, donorsPerTransfer: values['donors-per-transfer'],
+  const options = { ...values, sourceDir: values['source-dir'], donorsPerTransfer: values['donors-per-transfer'],
     uploadsPerDonor: values['uploads-per-donor'],
     allowUdp: values['allow-udp'], controllerOnly: values['controller-only'],
     sourceFallbackAfter: values['source-fallback-after'],
-    minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] }, positionals);
+    minDonors: values['min-donors'], localAtp: values['local-atp'], maxBytes: values['max-bytes'] };
+  if (options.checksums === undefined && (options.sourceDir !== undefined || options.dest !== undefined)) {
+    throw new Error('--dest and --source-dir require --checksums');
+  }
   const controller = new AbortController();
   const interrupt = () => controller.abort();
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
   try {
     const print = row => console.log(JSON.stringify(row));
-    const result = await seedFleet(config, runPull, print, controller.signal);
-    print(result);
-    if (result.failed || result.unstarted.length || result.seed_failed || result.seed_unstarted?.length
-        || result.error || result.cleanup_error || controller.signal.aborted) process.exitCode = 1;
+    if (options.checksums !== undefined) {
+      const plan = await releasePlan(options, positionals);
+      const result = await distributeRelease(plan, runPull, print, controller.signal);
+      print(result);
+      if (result.failed_files.length || result.files_unstarted || controller.signal.aborted) process.exitCode = 1;
+    } else {
+      const config = fleetOptions(options, positionals);
+      const result = await seedFleet(config, runPull, print, controller.signal);
+      print(result);
+      if (unsuccessful(result) || controller.signal.aborted) process.exitCode = 1;
+    }
   } finally {
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);

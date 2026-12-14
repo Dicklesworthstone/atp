@@ -282,17 +282,16 @@ test('the shared JSON parser rejects contradictory duplicate fields, including e
   assert.deepEqual(parseReport(JSON.stringify(value)), value);
 });
 
-test('the source CLI bootstraps and reconciles real files without overwriting conflicts or trusting a failed sender',
-  { ...posix, timeout: 30000 }, async () => {
-    await fixture(async ({ directory, search, source, data, originalPath }) => {
-      const localAtp = join(directory, "local ATP's sender"), remoteAtp = join(directory, "remote ATP's receiver");
-      const remote = join(directory, 'remote release directory'), staging = join(directory, 'private snapshots');
-      const calls = join(directory, 'events.ndjson');
-      const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
-      await mkdir(remote);
-      await mkdir(staging, { mode: 0o700 });
-      const executable = async (path, code) => writeFile(path, '#!' + process.execPath + '\n' + code, { mode: 0o700 });
-      await executable(join(search, 'ssh'), String.raw`
+async function sourceCliFixture(check) {
+  await fixture(async ({ directory, search, source, data, originalPath }) => {
+    const localAtp = join(directory, "local ATP's sender"), remoteAtp = join(directory, "remote ATP's receiver");
+    const remote = join(directory, 'remote release directory'), staging = join(directory, 'private snapshots');
+    const calls = join(directory, 'events.ndjson');
+    const script = fileURLToPath(new URL('../skills/atp/scripts/fleet-seed.mjs', import.meta.url));
+    await mkdir(remote);
+    await mkdir(staging, { mode: 0o700 });
+    const executable = async (path, code) => writeFile(path, '#!' + process.execPath + '\n' + code, { mode: 0o700 });
+    await executable(join(search, 'ssh'), String.raw`
 const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process'), assert = require('node:assert/strict');
 const args = process.argv.slice(2), end = args.indexOf('--'), options = [];
 assert.ok(end >= 0);
@@ -314,7 +313,7 @@ const result = cp.spawnSync('/bin/sh', ['-c', command], {stdio:'inherit', env:pr
 if (result.error) throw result.error;
 process.exit(result.status ?? 91);
 `);
-      await executable(localAtp, String.raw`
+    await executable(localAtp, String.raw`
 const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process'), assert = require('node:assert/strict');
 const args = process.argv.slice(2), arg = name => args[args.indexOf(name) + 1];
 assert.equal(args[0], 'send');
@@ -340,7 +339,7 @@ if (process.env.TEST_MODE === 'late-failure') {
   process.exit(23);
 }
 `);
-      await executable(remoteAtp, String.raw`
+    await executable(remoteAtp, String.raw`
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto'), assert = require('node:assert/strict');
 const args = process.argv.slice(2), log = row => fs.appendFileSync(path.join(process.env.TEST_ROOT, 'events.ndjson'), JSON.stringify(row) + '\n');
 if (args[0] === '__receive') {
@@ -364,27 +363,36 @@ if (args[0] === '__receive') {
   process.exit(94);
 }
 `);
-      const events = async () => {
-        try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
-        catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-      };
-      const run = async (file, { digest = sha256(data), mode = 'success', recipients = [], maxBytes,
-        seedArgs = ['--seed', 'seed'] } = {}) => {
-        const before = (await events()).length;
-        const result = spawnSync(process.execPath, [script, '--source', source, ...seedArgs,
-          '--file', file, '--sha256', digest, '--local-atp', localAtp, '--atp', remoteAtp,
-          '--timeout', '5', ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...recipients], {
-          encoding: 'utf8', timeout: 10000,
-          env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
-            TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode, TEST_TARGET: file, TEST_PIN: digest,
-            TEST_MAX_BYTES: String(maxBytes ?? 4294967296) },
-        });
-        assert.equal(result.signal, null, result.stderr);
-        assert.equal(result.error, undefined);
-        const rows = result.stdout.trim().split('\n').map(JSON.parse);
-        assert.deepEqual(await readdir(staging), [], 'every attempt must clean its private snapshot');
-        return { ...result, rows, summary: rows.at(-1), events: (await events()).slice(before) };
-      };
+    const events = async () => {
+      try { return (await readFile(calls, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
+      catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    };
+    const invoke = async (args, { mode = 'success', file, digest, maxBytes, timeout = 10000 } = {}) => {
+      const before = (await events()).length;
+      const result = spawnSync(process.execPath, [script, '--local-atp', localAtp, '--atp', remoteAtp,
+        '--timeout', '5', ...(maxBytes === undefined ? [] : ['--max-bytes', String(maxBytes)]), ...args], {
+        encoding: 'utf8', timeout,
+        env: { ...process.env, PATH: search + delimiter + (originalPath ?? '/usr/bin:/bin'),
+          TMPDIR: staging, TEST_ROOT: directory, TEST_MODE: mode, TEST_TARGET: file, TEST_PIN: digest,
+          TEST_MAX_BYTES: String(maxBytes ?? 4294967296) },
+      });
+      assert.equal(result.error, undefined);
+      assert.equal(result.signal, null, result.stderr);
+      const rows = result.stdout.trim().split('\n').filter(Boolean).map(JSON.parse);
+      assert.deepEqual(await readdir(staging), [], 'every attempt must clean its private snapshot');
+      return { ...result, rows, summary: rows.at(-1), events: (await events()).slice(before) };
+    };
+    await check({ directory, remote, source, data, events, invoke });
+  });
+}
+
+test('the source CLI bootstraps and reconciles real files without overwriting conflicts or trusting a failed sender',
+  { ...posix, timeout: 30000 }, async () => {
+    await sourceCliFixture(async ({ remote, source, data, events, invoke }) => {
+      const run = (file, { digest = sha256(data), mode, recipients = [], maxBytes,
+        seedArgs = ['--seed', 'seed'] } = {}) => invoke(
+        ['--source', source, ...seedArgs, '--file', file, '--sha256', digest, ...recipients],
+        { mode, file, digest, maxBytes });
       const target = join(remote, "deployed release's file.bin");
       const initial = await run(target, { maxBytes: 8589934592 });
       assert.equal(initial.status, 0, initial.stderr + initial.stdout);
@@ -463,5 +471,52 @@ if (args[0] === '__receive') {
       assert.ok(!recovered.events.some(row => ['send', 'receive'].includes(row.type)));
       assert.ok((await events()).filter(row => row.type === 'ssh').every(row => row.first === 'StrictHostKeyChecking=yes'));
       assert.deepEqual(await readFile(source), data);
+    });
+  });
+
+test('the checksums CLI validates the whole release, reuses verified files and isolates conflicts',
+  { ...posix, timeout: 30000 }, async () => {
+    await sourceCliFixture(async ({ directory, remote, data, invoke }) => {
+      const sourceDir = join(directory, "publisher's release");
+      const checksums = join(sourceDir, 'SHA256SUMS');
+      const names = ["operator's guide.txt", 'build image.bin'];
+      const payloads = [data, Buffer.from([0, 255, 42, 0, 128])];
+      const destinations = names.map(name => join(remote, name));
+      await mkdir(sourceDir);
+      for (const [i, name] of names.entries()) await writeFile(join(sourceDir, name), payloads[i]);
+      const textLine = sha256(payloads[0]) + '  ' + names[0] + '\n';
+      const binaryLine = sha256(payloads[1]) + ' *' + names[1] + '\n';
+      const rollout = async (manifest, status, counts, failedFiles = []) => {
+        await writeFile(checksums, manifest);
+        const result = await invoke(['--checksums', checksums, '--dest', remote,
+          '--source-dir', sourceDir, '--controller-only', 'edge'], { timeout: 15000 });
+        assert.equal(result.status, status, result.stderr + result.stdout);
+        const { events: activity, summary, rows } = result;
+        if (status === 2) {
+          assert.deepEqual(activity, [], 'reject the entire manifest before contacting any host');
+          return;
+        }
+        assert.equal(summary.event, 'atp_fleet_release_complete');
+        assert.deepEqual([summary.files, summary.committed, summary.already_present,
+          summary.failed, summary.unstarted], [2, ...counts]);
+        assert.deepEqual(summary.failed_files, failedFiles);
+        assert.deepEqual(new Set(rows.slice(0, -1).map(row => row.file)), new Set(destinations));
+        assert.deepEqual(activity.filter(row => row.type === 'descriptor').map(row => row.file).sort(),
+          [...destinations].sort(), 'each file must be verified even after an earlier conflict');
+        assert.ok(activity.filter(row => row.type === 'ssh').every(row => row.host === 'edge'));
+        return activity.filter(row => row.type === 'send').map(row => row.destination);
+      };
+      await rollout(textLine + sha256(payloads[1]) + ' *../escape.bin\n', 2);
+      await rollout(textLine + textLine, 2);
+      await assert.rejects(access(destinations[0]), { code: 'ENOENT' });
+      const manifest = textLine + binaryLine;
+      const sent = await rollout(manifest, 0, [2, 0, 0, 0]);
+      assert.deepEqual(sent.sort(), [...destinations].sort());
+      assert.deepEqual(await Promise.all(destinations.map(file => readFile(file))), payloads);
+      assert.deepEqual(await rollout(manifest, 0, [0, 2, 0, 0]), []);
+      await writeFile(destinations[0], 'local change');
+      assert.deepEqual(await rollout(manifest, 1, [0, 1, 1, 0], [destinations[0]]), []);
+      assert.equal(await readFile(destinations[0], 'utf8'), 'local change');
+      assert.deepEqual(await readFile(destinations[1]), payloads[1]);
     });
   });

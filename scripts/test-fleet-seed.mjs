@@ -6,7 +6,8 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { distribute, fleetOptions, inspectedArtifact, pullCommand, seedFleet, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
+import { distribute, distributeRelease, fleetOptions, inspectedArtifact, pullCommand, releasePlan,
+  seedFleet, verifiedReceipt } from '../skills/atp/scripts/fleet-seed.mjs';
 
 const digest = 'a'.repeat(64);
 const options = { seed: 'seed', file: '/srv/releases/archive', sha256: digest };
@@ -1164,6 +1165,83 @@ test('command line drives receiver-to-donor copies with a quoted executable and 
   assert.equal(results.at(-1).committed, 2);
   assert.deepEqual(results.slice(0, -1).map(r => r.donors), [['source'], ['source']]);
   for (const host of ['east', 'west']) assert.deepEqual(readFileSync(join(dir, host, leaf)), bytes);
+});
+
+test('release inventory and delivery rediscover donors independently for each checksum', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-list-'));
+  const checksums = join(dir, 'SHA256SUMS'), dest = '/srv/build';
+  const second = 'b'.repeat(64);
+  writeFileSync(checksums, digest + '  first.bin\r\n' + second.toUpperCase() + ' *second.bin');
+  const hosts = ['cold', 'red', 'blue'];
+  const probe = (cfg, host) => host === (cfg.sha256 === digest ? 'red' : 'blue')
+    ? descriptor(cfg) : missing(cfg);
+  const inventory = await releasePlan({ checksums, dest, inventory: true }, hosts);
+  const rows = [];
+  const scan = await distributeRelease(inventory, () => assert.fail('inventory cannot transfer'),
+    row => rows.push(row), undefined, { probe });
+  assert.deepEqual([scan.files, scan.missing, scan.already_present, scan.committed], [2, 4, 2, 0]);
+  assert.equal(scan.checksums_sha256, createHash('sha256').update(readFileSync(checksums)).digest('hex'));
+  assert.deepEqual(rows.filter(r => r.donors).map(r => r.donors), [['red'], ['blue']]);
+
+  const plan = await releasePlan({ checksums, dest, jobs: '1' }, hosts);
+  const pulls = [];
+  const summary = await distributeRelease(plan, (cfg, donor, recipient) => {
+    pulls.push([cfg.file, donor, recipient]);
+    const report = JSON.parse(receipt(donor));
+    report.receiver.committed_paths = [cfg.file];
+    report.verified_file_sha256 = cfg.sha256;
+    return JSON.stringify(report);
+  }, () => {}, undefined, { probe });
+  assert.deepEqual([summary.files_started, summary.failed, summary.committed, summary.already_present],
+    [2, 0, 4, 2]);
+  assert.deepEqual(pulls[0], ['/srv/build/first.bin', 'red', 'cold']);
+  assert.deepEqual(pulls[2], ['/srv/build/second.bin', 'blue', 'cold']);
+  assert.deepEqual(summary.failed_files, []);
+});
+
+test('a release validates every path and the complete checksum list before any work', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-checksums-'));
+  const checksums = join(dir, 'SHA256SUMS'), dest = '/srv/releases';
+  const plan = (extra = {}) => releasePlan({ checksums, dest, ...extra }, ['east']);
+  for (const name of ['.', '..', '', '../escape', '/absolute', 'nested/file', 'a\\b', 'nul\x00x',
+    'bad\tname', 'x'.repeat(256), 'café', 'CAFE\u0301']) {
+    writeFileSync(checksums, digest + '  café\n' + digest + '  ' + name + '\n');
+    await assert.rejects(plan(), /checksum/);
+  }
+  for (const content of ['', '  ', digest + ' one', 'invalid *name', Buffer.from([255, 254])]) {
+    writeFileSync(checksums, content);
+    await assert.rejects(plan());
+  }
+  writeFileSync(checksums, digest + '  item');
+  symlinkSync(checksums, join(dir, 'link'));
+  for (const extra of [{ dest: '' }, { dest: '/parent/../dir' }, { checksums: join(dir, 'link') },
+    { file: '/srv/other' }, { sha256: digest }, { source: '/tmp/local' }, { sourceDir: checksums },
+    { inventory: true, sourceDir: dir }, { sourceDir: dir, seed: 'east' }]) {
+    await assert.rejects(plan(extra));
+  }
+});
+
+test('a release stops after cleanup failure or cancellation and accounts for remaining placements', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atp-release-stop-'));
+  const checksums = join(dir, 'SHA256SUMS');
+  writeFileSync(checksums, digest + '  one\n' + digest + '  two\n' + digest + '  three\n');
+  const plan = await releasePlan({ checksums, dest: '/', sourceDir: dir, seed: 'origin' }, ['a', 'b']);
+  assert.equal(plan.config.resume, true);
+  for (const cancel of [true, false]) {
+    const controller = new AbortController(), snapshots = [];
+    const summary = await distributeRelease(plan, () => assert.fail('all files present'),
+      row => {
+        if (cancel && row.event === 'atp_fleet_complete') controller.abort();
+      }, controller.signal, {
+        prepare: source => { snapshots.push(source); return { bytes: 80 }; },
+        probe: cfg => descriptor(cfg),
+        cleanup: async () => { if (!cancel) throw new Error('cleanup failed'); },
+      });
+    assert.deepEqual(snapshots, [join(dir, 'one')]);
+    assert.deepEqual(summary.failed_files, cancel ? [] : ['/one']);
+    assert.deepEqual([summary.files_started, summary.files_unstarted, summary.already_present, summary.unstarted],
+      [1, 2, 3, 6]);
+  }
 });
 
 test('a controller repairs an isolated group once and never retries uncertain publication', () => {

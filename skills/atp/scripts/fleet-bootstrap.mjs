@@ -24,6 +24,57 @@ export function parseMaxBytes(input = DEFAULT_MAX_BYTES) {
   return limit;
 }
 
+// Unescaped GNU sha256sum text and binary rows only. A list can select
+// regular files under the chosen directories, never another path or host.
+export async function readChecksums(path) {
+  if (!path || !Number.isInteger(constants.O_NOFOLLOW)) {
+    throw new Error('--checksums requires a regular checksum file on a POSIX controller');
+  }
+  const input = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let bytes;
+  try {
+    const info = await input.stat();
+    if (!info.isFile() || info.size > 8 * 1024 * 1024) {
+      throw new Error('--checksums requires a regular file of at most 8 MiB');
+    }
+    // Bound the read even if the file grows after fstat. A truncated list
+    // would silently shrink the set of artifacts the operator asked for.
+    const buffer = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await input.read(buffer, offset, buffer.length - offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const after = await input.stat();
+    if (offset !== info.size || after.size !== info.size || after.ctimeMs !== info.ctimeMs) {
+      throw new Error('--checksums changed during inspection');
+    }
+    bytes = buffer.subarray(0, offset);
+  } finally {
+    await input.close();
+  }
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  const names = new Set(), entries = [];
+  let number = 0;
+  for (const line of text.split(/\r?\n/)) {
+    number++;
+    if (!line) continue;
+    const match = /^([a-fA-F0-9]{64}) [ *]([^/\\\x00-\x1f\x7f]+)$/u.exec(line);
+    if (!match || match[2] === '.' || match[2] === '..' || Buffer.byteLength(match[2]) > 255) {
+      throw new Error('invalid checksum or unsafe basename at line ' + number);
+    }
+    const name = match[2];
+    // Do not let two rows alias on case-insensitive or normalizing volumes.
+    const key = name.normalize('NFC').toLowerCase();
+    if (names.has(key)) throw new Error('duplicate checksum destination at line ' + number);
+    names.add(key);
+    entries.push({ name, sha256: match[1].toLowerCase() });
+  }
+  if (!entries.length) throw new Error('--checksums contains no files');
+  return { entries, digest: createHash('sha256').update(bytes).digest('hex') };
+}
+
 async function findSsh(signal) {
   for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(delimiter)) {
     signal?.throwIfAborted();

@@ -1120,6 +1120,49 @@ Before transferring, the controller inspects recipients with up to `--jobs` conc
 
 Keep the artifact immutable on donor hosts and give the rollout exclusive access to destination paths until it finishes. Inspection and publication are separate operations, so another writer changing a path between them can invalidate the observation. `--resume` reuses complete files; it does not continue partial byte ranges. `--timeout SECONDS` bounds each inspection or pull separately. Cancellation stops new scheduling; both cancellation and per-command timeout drain the affected local SSH process groups, including ordinary proxy descendants. Other recipients can continue after a timeout. A remote transfer may outlive its SSH connection; inspect it and ensure the destination is idle before rerunning with `--resume`.
 
+### Distribute a multi-file release from SHA256SUMS
+
+Use a trusted checksum list to deliver several artifacts into the same
+absolute release directory. Each file gets its own fresh inventory, so
+different machines can supply different parts of a release.
+
+```bash
+# Run from a checkout with release files under ./dist.
+(cd dist && sha256sum app.tar.zst model.bin release.json > SHA256SUMS)
+release=(--checksums ./dist/SHA256SUMS --dest /srv/releases/v42)
+hosts=(deploy@edge1 deploy@edge2 deploy@edge3)
+
+node skills/atp/scripts/fleet-seed.mjs "${release[@]}" --inventory "${hosts[@]}"
+node skills/atp/scripts/fleet-seed.mjs "${release[@]}" --source-dir ./dist "${hosts[@]}"
+```
+
+The list replaces `--file` and `--sha256`. Supply `--source-dir` in place
+of `--source` to make local artifacts available for seeding. Without a
+local directory, the fleet must already hold a verified copy of each file.
+For outbound SSH only, combine `--source-dir` with `--controller-only`.
+The controller inspects recipients even with explicit `--seed` hosts.
+
+The controller validates the entire UTF-8 list before contacting any host.
+Use one regular checksum file up to 8 MiB with standard unescaped GNU
+text or binary rows. Each filename must be a single basename of at most
+255 UTF-8 bytes. Absolute paths, path components, backslashes, control
+characters and duplicate destinations are rejected. The final
+`checksums_sha256` identifies the list used. Verify its provenance before
+running the command.
+
+Files run in list order. For each file the controller verifies the local
+snapshot if supplied and schedules up to `--jobs` concurrent recipients.
+This bounds local staging to one file and keeps `--max-bytes` a per-file
+limit. A conflict or failed transfer leaves other files eligible. Every
+event identifies the destination file and its digest. The final
+`atp_fleet_release_complete` record counts file/host pairs and lists
+`failed_files`. Cancellation or a failure to clean up a snapshot stops
+further files. Any failure or unstarted work produces a nonzero exit.
+
+Publication is per file. Use a fresh versioned release directory and wait
+for a successful summary before switching consumers to it. After ensuring
+remote writers have stopped, repeat the command to reuse completed files.
+
 ### Prepare a piped upload for later delivery (Unix source builds)
 
 `checkpoint prepare` can read standard input through EOF, verify its size

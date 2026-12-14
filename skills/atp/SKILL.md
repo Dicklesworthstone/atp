@@ -215,6 +215,15 @@ by omitting recipients. `--bwlimit` applies to later bonded transfers, not
 these initial uploads. Seed outcomes are reported separately; a failed or
 unstarted seed produces a failure exit even if healthy seeds finish recipients.
 
+For a multi-file release, replace `--file` and `--sha256` with
+`--checksums ./dist/SHA256SUMS --dest /srv/releases/v42`. Use a trusted
+UTF-8 GNU checksum list of basenames. With `--inventory` each artifact gets
+a read-only scan. Supply `--source-dir ./dist` for local seeding or let
+verified remote copies supply each file. Files run in order with bounded
+concurrency per file. Check `failed_files` and `unstarted` in the final
+`atp_fleet_release_complete` record before activating the release.
+Publication is per file. A repeat run reuses verified copies.
+
 After interruption, first ensure remote transfers have stopped, then rerun
 the same list with `--resume`. This requires Python 3 on recipients. Fresh
 read-only inspection skips exact matching regular files and admits those hosts
